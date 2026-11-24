@@ -1,7 +1,7 @@
 //! On-disk magic values, format epoch, and size bounds shared by codec and journal files.
-
+// TODO: reset versions before merge
 /// Bump on incompatible codec envelope or native payload-schema changes.
-pub const FORMAT_EPOCH: u32 = 3;
+pub const FORMAT_EPOCH: u32 = 4;
 
 pub const CODEC_MAGIC: [u8; 4] = *b"TSCB";
 pub const JOURNAL_MAGIC: [u8; 4] = *b"TSJL";
@@ -10,7 +10,7 @@ pub const FRAME_MAGIC: [u8; 4] = *b"TSFR";
 pub const LOCK_FILE_NAME: &str = ".storage.lock";
 
 /// Bump on incompatible journal envelope or accepted-record schema changes.
-pub const JOURNAL_FORMAT_VERSION: u32 = 4;
+pub const JOURNAL_FORMAT_VERSION: u32 = 5;
 
 /// `TSJL` + `JOURNAL_FORMAT_VERSION` + monotonic `generation` (`u64`).
 pub const JOURNAL_HEADER_LEN: usize = 16;

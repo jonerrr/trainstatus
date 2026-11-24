@@ -8,8 +8,12 @@ use crate::{
             AcceptedPoll, ActiveState, PreparedPoll, apply_accepted, apply_prepared, prepare_poll,
         },
         identity::{RunId, RunRef},
+        native_state::SourceState,
         types::{
-            position::{NjtBusPositionData, PositionData, VehicleObservation},
+            position::{
+                NjtBusPositionData, NjtBusSampleData, OccupancyStatus, PositionData, SampleData,
+                VehicleObservation,
+            },
             trip::{NjtBusData, TripData, TripRun},
         },
     },
@@ -25,15 +29,24 @@ struct Replay {
 }
 
 impl Replay {
-    fn accept(&mut self, vehicle: &str, time: DateTime<Utc>, point: geo::Point<f64>) {
+    fn accept(
+        &mut self,
+        vehicle: &str,
+        time: DateTime<Utc>,
+        point: geo::Point<f64>,
+        occupancy_status: OccupancyStatus,
+        deviation: Option<i32>,
+    ) {
+        self.trip.data = TripData::NjtBus(NjtBusData {
+            deviation,
+            headsign: "Terminus".into(),
+        });
         let position = VehicleObservation {
             vehicle_id: vehicle.into(),
             trip_id: Some(RunRef::from(&self.trip)),
             stop_id: None,
             updated_at: time,
-            data: PositionData::NjtBus(NjtBusPositionData {
-                occupancy_status: Default::default(),
-            }),
+            data: PositionData::NjtBus(NjtBusPositionData { occupancy_status }),
             geom: Some(point.into()),
         };
         let PreparedPoll { frame, .. } = prepare_poll(
@@ -87,52 +100,82 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
             "bus",
             at + Duration::seconds(offset),
             geo::Point::new(-74.0 + offset as f64 / 1_000_000.0, 40.7),
+            OccupancyStatus::ManySeatsAvailable,
+            Some(offset as i32),
         );
     }
     let late_at = at + Duration::milliseconds(300_500);
     let late_point = geo::Point::new(-73.5, 40.8);
-    replay.accept("late-report", late_at, late_point);
+    replay.accept(
+        "late-report",
+        late_at,
+        late_point,
+        OccupancyStatus::StandingRoomOnly,
+        Some(999),
+    );
     for offset in 513..769 {
         replay.accept(
             "bus",
             at + Duration::seconds(offset),
             geo::Point::new(-74.0 + offset as f64 / 1_000_000.0, 40.7),
+            OccupancyStatus::Full,
+            Some(offset as i32),
         );
     }
-    // A third vehicle cannot rewrite a coordinate already present in an overlapping sealed page.
-    replay.accept("duplicate-report", late_at, geo::Point::new(-72.0, 42.0));
+    // A third vehicle cannot rewrite coordinates or telemetry already present in an overlapping sealed page.
+    replay.accept(
+        "duplicate-report",
+        late_at,
+        geo::Point::new(-72.0, 42.0),
+        OccupancyStatus::Empty,
+        Some(0),
+    );
     let mut recovered = context.active(Source::NjtBus);
     for frame in replay.frames {
         let frame: AcceptedPoll = ciborium::de::from_reader(frame.as_slice()).unwrap();
         apply_accepted(&mut recovered, &frame, &[]).unwrap();
     }
-    let series = &recovered.gps_by_run[&id];
+    let SourceState::NjtBus(state) = &recovered.state else {
+        panic!("expected NJT bus state");
+    };
+    let series = &state.samples[&id];
     let mut expected: Vec<_> = (0..769)
         .map(|offset| at + Duration::seconds(offset))
         .collect();
     expected.push(late_at);
     expected.sort_unstable();
+    let all = recovered.sample_store.all(series).unwrap();
     assert_eq!(
-        recovered
-            .gps_store
-            .all(series)
-            .unwrap()
-            .iter()
+        all.iter()
             .map(|sample| sample.observed_at)
             .collect::<Vec<_>>(),
         expected
     );
+    let late_sample = all
+        .iter()
+        .find(|sample| sample.observed_at == late_at)
+        .unwrap();
+    assert_eq!(late_sample.vehicle_id, "late-report");
+    assert_eq!(late_sample.point, Some(late_point));
+    assert_eq!(
+        late_sample.data,
+        SampleData::NjtBus(NjtBusSampleData {
+            deviation: Some(999),
+            occupancy_status: OccupancyStatus::StandingRoomOnly,
+        })
+    );
+
     let late = recovered
-        .gps_store
-        .latest(series, late_at)
+        .sample_store
+        .latest_anchor(series, late_at)
         .unwrap()
         .unwrap();
     assert_eq!(late.observed_at, late_at);
     assert_eq!(late.point, late_point);
     assert_eq!(
         recovered
-            .gps_store
-            .latest(series, late_at - Duration::microseconds(1))
+            .sample_store
+            .latest_anchor(series, late_at - Duration::microseconds(1))
             .unwrap()
             .unwrap()
             .observed_at,
@@ -140,8 +183,8 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     );
     assert_eq!(
         recovered
-            .gps_store
-            .latest(series, at + Duration::seconds(400))
+            .sample_store
+            .latest_anchor(series, at + Duration::seconds(400))
             .unwrap()
             .unwrap()
             .observed_at,
@@ -149,8 +192,8 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     );
     assert!(
         recovered
-            .gps_store
-            .latest(series, at - Duration::microseconds(1))
+            .sample_store
+            .latest_anchor(series, at - Duration::microseconds(1))
             .unwrap()
             .is_none()
     );

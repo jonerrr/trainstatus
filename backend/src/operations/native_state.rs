@@ -1,14 +1,16 @@
 //! Source-specialized active runs and observations.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 
 use super::active::{ArchivedRun, ShapeBinding};
-use super::gps::GpsSeries;
+use super::history::{GpsSample, ObservationSample};
 use super::identity::RunId;
 use super::native_types::{MtaBus, MtaSubway, NjtBus, Observation, Run, SourceSpec};
+use super::samples::{SampleSeries, SampleStore};
 #[cfg(test)]
 use super::source::CollectedObservation;
 use super::types::position::VehicleObservation;
@@ -19,6 +21,7 @@ use crate::source::Source;
 pub struct State<S: SourceSpec> {
     pub runs: HashMap<RunId, Run<S>>,
     pub positions: HashMap<String, Observation<S>>,
+    pub samples: HashMap<RunId, Arc<SampleSeries<S>>>,
 }
 
 impl<S: SourceSpec> Default for State<S> {
@@ -26,6 +29,7 @@ impl<S: SourceSpec> Default for State<S> {
         Self {
             runs: HashMap::new(),
             positions: HashMap::new(),
+            samples: HashMap::new(),
         }
     }
 }
@@ -94,10 +98,11 @@ impl<S: SourceSpec> State<S> {
         ids.into_iter()
             .filter_map(|id| self.runs.get(&id))
             .flat_map(|run| {
+                let run_updated_at = run.metadata.updated_at;
                 run.visits
                     .values()
                     .cloned()
-                    .map(move |visit| visit.into_edge(run.id))
+                    .map(move |visit| visit.into_edge(run.id, run_updated_at))
             })
             .collect()
     }
@@ -124,33 +129,43 @@ impl<S: SourceSpec> State<S> {
         trips
     }
 
-    /// Project passenger fields while keeping immutable GPS pages shared.
-    pub fn archive_run(&self, trip: &TripRun, gps: GpsSeries) -> Option<ArchivedRun> {
+    /// Project passenger fields while keeping immutable sample pages shared.
+    pub fn archive_run(&self, trip: &TripRun) -> Option<ArchivedRun> {
         let run = self.runs.get(&trip.id)?;
+        let run_updated_at = run.metadata.updated_at;
         let visits: Vec<_> = run
             .visits
             .values()
             .cloned()
-            .map(|visit| visit.into_edge(run.id))
+            .map(|visit| visit.into_edge(run.id, run_updated_at))
             .collect();
         let (min_call, max_call) = run.bounds.map_or(
             (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MIN_UTC),
             |bounds| (bounds.min_call, bounds.max_call),
         );
+        let samples = self
+            .samples
+            .get(&trip.id)
+            .map(|series| (**series).clone())
+            .unwrap_or_default();
         Some(ArchivedRun {
             trip: run.to_trip(),
             visits,
-            gps,
+            samples: S::series_into_edge(samples),
             shapes: run.geometry.bindings().to_vec(),
             min_call,
             max_call,
         })
     }
 
-    /// Replace a run from an archive snapshot after validating its source and visits.
-    /// GPS is handled separately by the caller.
-    pub fn restore(&mut self, archived: &ArchivedRun) -> Result<()> {
+    /// Replace a run and its sample descriptor from an archive snapshot.
+    pub fn restore(&mut self, archived: &ArchivedRun, store: &SampleStore) -> Result<()> {
         let run = Run::<S>::from_archived(archived)?;
+        let series = S::series_from_edge(archived.samples.clone())?;
+        store.track_series(&series);
+        self.samples
+            .entry(run.id)
+            .or_insert_with(|| Arc::new(series));
         self.runs.insert(run.id, run);
         Ok(())
     }
@@ -176,6 +191,7 @@ impl<S: SourceSpec> State<S> {
 
     pub fn drop_run(&mut self, id: &RunId) {
         self.runs.remove(id);
+        self.samples.remove(id);
     }
 
     pub fn prune_stale_positions(&mut self, now: DateTime<Utc>) {
@@ -326,11 +342,11 @@ impl SourceState {
         }
     }
 
-    pub fn archive_run(&self, trip: &TripRun, gps: GpsSeries) -> Option<ArchivedRun> {
+    pub fn archive_run(&self, trip: &TripRun) -> Option<ArchivedRun> {
         match self {
-            Self::MtaBus(state) => state.archive_run(trip, gps),
-            Self::MtaSubway(state) => state.archive_run(trip, gps),
-            Self::NjtBus(state) => state.archive_run(trip, gps),
+            Self::MtaBus(state) => state.archive_run(trip),
+            Self::MtaSubway(state) => state.archive_run(trip),
+            Self::NjtBus(state) => state.archive_run(trip),
         }
     }
 
@@ -367,11 +383,88 @@ impl SourceState {
         }
     }
 
-    pub fn restore(&mut self, archived: &ArchivedRun) -> Result<()> {
+    pub fn restore(&mut self, archived: &ArchivedRun, store: &SampleStore) -> Result<()> {
         match self {
-            Self::MtaBus(state) => state.restore(archived),
-            Self::MtaSubway(state) => state.restore(archived),
-            Self::NjtBus(state) => state.restore(archived),
+            Self::MtaBus(state) => state.restore(archived, store),
+            Self::MtaSubway(state) => state.restore(archived, store),
+            Self::NjtBus(state) => state.restore(archived, store),
+        }
+    }
+
+    /// Clones `Arc` handles to hot sample series for O(1) lock-free anchor reads.
+    pub fn clone_series(&self, ids: &[RunId]) -> Vec<(RunId, HotSampleSeries)> {
+        match self {
+            Self::MtaBus(state) => clone_typed(ids, &state.samples, HotSampleSeries::MtaBus),
+            Self::MtaSubway(state) => clone_typed(ids, &state.samples, HotSampleSeries::MtaSubway),
+            Self::NjtBus(state) => clone_typed(ids, &state.samples, HotSampleSeries::NjtBus),
+        }
+    }
+
+    /// Clones one hot sample series if the run is currently resident in active state.
+    pub fn clone_run_series(&self, id: &RunId) -> Option<HotSampleSeries> {
+        match self {
+            Self::MtaBus(state) => state.samples.get(id).cloned().map(HotSampleSeries::MtaBus),
+            Self::MtaSubway(state) => state
+                .samples
+                .get(id)
+                .cloned()
+                .map(HotSampleSeries::MtaSubway),
+            Self::NjtBus(state) => state.samples.get(id).cloned().map(HotSampleSeries::NjtBus),
+        }
+    }
+}
+
+fn clone_typed<S: SourceSpec>(
+    ids: &[RunId],
+    samples: &HashMap<RunId, Arc<SampleSeries<S>>>,
+    wrap: impl Fn(Arc<SampleSeries<S>>) -> HotSampleSeries,
+) -> Vec<(RunId, HotSampleSeries)> {
+    ids.iter()
+        .filter_map(|id| samples.get(id).cloned().map(|series| (*id, wrap(series))))
+        .collect()
+}
+
+/// Shared handle to one hot run's sample series for reading outside the writer lock.
+pub enum HotSampleSeries {
+    MtaBus(Arc<SampleSeries<MtaBus>>),
+    MtaSubway(Arc<SampleSeries<MtaSubway>>),
+    NjtBus(Arc<SampleSeries<NjtBus>>),
+}
+
+impl HotSampleSeries {
+    /// Reads the latest located GPS anchor in `[at - 5 min, at]`.
+    pub fn latest_anchor(
+        &self,
+        store: &SampleStore,
+        at: DateTime<Utc>,
+    ) -> Result<Option<GpsSample>> {
+        match self {
+            Self::MtaBus(series) => store.latest_anchor(series, at),
+            Self::MtaSubway(series) => store.latest_anchor(series, at),
+            Self::NjtBus(series) => store.latest_anchor(series, at),
+        }
+    }
+
+    /// Reads all observation samples retained in this hot series.
+    pub fn all(&self, store: &SampleStore) -> Result<Vec<ObservationSample>> {
+        match self {
+            Self::MtaBus(series) => store.all(series),
+            Self::MtaSubway(series) => store.all(series),
+            Self::NjtBus(series) => store.all(series),
+        }
+    }
+
+    /// Reads all observation samples in inclusive `[start, end]`.
+    pub fn window(
+        &self,
+        store: &SampleStore,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<ObservationSample>> {
+        match self {
+            Self::MtaBus(series) => store.window(series, start, end),
+            Self::MtaSubway(series) => store.window(series, start, end),
+            Self::NjtBus(series) => store.window(series, start, end),
         }
     }
 }

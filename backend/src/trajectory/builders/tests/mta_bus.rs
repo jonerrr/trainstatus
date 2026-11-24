@@ -7,7 +7,7 @@ use super::*;
 use crate::network::types::stop::{CompassDirection, MtaBusStopData};
 use crate::operations::types::{
     position::{MtaBusPositionData, PositionData, VehicleObservation},
-    trip::StopTimeData,
+    trip::{BusStopTimeData, StopTimeData},
 };
 use geo::LineString;
 
@@ -17,7 +17,7 @@ fn make_stop(stop_id: &str, arrival_unix: f64, stop_distance_m: f64) -> Trajecto
         arrival_unix,
         departure_unix: arrival_unix, // same in the feed
         stop_distance_m,
-        stop_time_data: StopTimeData::MtaBus,
+        stop_time_data: StopTimeData::MtaBus(BusStopTimeData::default()),
         stop_data: StopData::MtaBus(MtaBusStopData {
             bearing: None,
             is_boardable: true,

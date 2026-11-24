@@ -11,7 +11,7 @@ use crate::operations::{
     },
     types::{
         position::{MtaBusPositionData, PositionData},
-        trip::{MtaBusData, StopTimeData, TripData},
+        trip::{BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, TripData},
     },
 };
 use crate::source::Source;
@@ -222,7 +222,12 @@ impl MtaBusRealtime {
                     stop_id,
                     arrival,
                     departure,
-                    data: StopTimeData::MtaBus,
+                    updated_at: trip.updated_at,
+                    data: StopTimeData::MtaBus(BusStopTimeData {
+                        schedule_relationship: StopScheduleRelationship::from_provider(
+                            st.schedule_relationship,
+                        ),
+                    }),
                 })
             })
             .collect();

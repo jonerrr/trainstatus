@@ -12,7 +12,10 @@ use backend::{
         source::CollectedSnapshot,
         types::{
             position::VehicleObservation,
-            trip::{StopVisit, TripRun},
+            trip::{
+                BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, StopVisit, SubwayStopStatus,
+                TripRun,
+            },
         },
     },
     source::Source,
@@ -101,11 +104,15 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
                 stop_id: stop_id.into(),
                 arrival: now + Duration::minutes(10),
                 departure: now + Duration::minutes(11),
-                data: serde_json::from_value(
-                    serde_json::json!({"source": tag, "scheduled_track": null,
-                "actual_track": null, "platform_edges": []}),
-                )
-                .unwrap(),
+                updated_at: now,
+                data: match source {
+                    Source::MtaSubway => StopTimeData::MtaSubway(MtaSubwayStopTimeData {
+                        status: SubwayStopStatus::EnRoute,
+                        platform_edges: vec![],
+                    }),
+                    Source::MtaBus => StopTimeData::MtaBus(BusStopTimeData::default()),
+                    Source::NjtBus => StopTimeData::NjtBus(BusStopTimeData::default()),
+                },
             })
             .collect();
         s.positions.push(VehicleObservation {

@@ -1,7 +1,9 @@
 use crate::operations::identity::RunId;
 use crate::operations::owner::select_poll_run_winner;
 use crate::operations::source::CollectedVisit;
-use crate::operations::types::trip::{NjtBusData, StopTimeData, TripData, TripRun};
+use crate::operations::types::trip::{
+    BusStopTimeData, NjtBusData, StopTimeData, TripData, TripRun,
+};
 use crate::source::Source;
 use chrono::{NaiveDate, TimeZone, Utc};
 
@@ -33,7 +35,8 @@ fn trip(
             stop_sequence: 1,
             arrival: updated_at,
             departure: updated_at,
-            data: StopTimeData::NjtBus,
+            updated_at,
+            data: StopTimeData::NjtBus(BusStopTimeData::default()),
         }],
     )
 }

@@ -1,7 +1,10 @@
 use crate::operations::active::ArchivedRun;
 use crate::operations::archive::ArchiveStore;
 use crate::operations::identity::RunId;
-use crate::operations::types::trip::{NjtBusData, StopTimeData, StopVisit, TripData, TripRun};
+use crate::operations::samples::SourceSampleSeries;
+use crate::operations::types::trip::{
+    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
+};
 use crate::source::Source;
 use chrono::{NaiveDate, TimeZone, Utc};
 use std::collections::HashMap;
@@ -28,12 +31,13 @@ fn archived_trip(id: RunId, partition: NaiveDate, call: chrono::DateTime<Utc>) -
         stop_sequence: 1,
         arrival: call,
         departure: call + chrono::Duration::hours(2),
-        data: StopTimeData::NjtBus,
+        updated_at: call,
+        data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
     ArchivedRun {
         trip: trip.clone(),
         visits: vec![visit],
-        gps: Default::default(),
+        samples: SourceSampleSeries::empty(Source::NjtBus),
         shapes: vec![],
         min_call: call,
         max_call: call + chrono::Duration::hours(2),
@@ -47,9 +51,9 @@ fn archived_gps_uses_its_own_window_even_when_all_calls_are_in_the_future() {
     let id = RunId::scheduled_bus(Source::NjtBus, "gps-window", at.date_naive());
     let mut run = archived_trip(id, at.date_naive(), at + chrono::Duration::hours(2));
     let expected_at = at - chrono::Duration::minutes(3);
-    let gps_store = crate::operations::gps::GpsStore::open(dir.join("blocks")).unwrap();
-    run.gps = super::support::series(
-        &gps_store,
+    let sample_store = crate::operations::samples::SampleStore::open(dir.join("blocks")).unwrap();
+    run.samples = super::support::njt_series(
+        &sample_store,
         [
             crate::operations::history::GpsSample {
                 observed_at: at - chrono::Duration::minutes(6),
@@ -66,7 +70,7 @@ fn archived_gps_uses_its_own_window_even_when_all_calls_are_in_the_future() {
         ],
     );
     let trip = run.trip.clone();
-    let mut store = ArchiveStore::open(dir.clone(), Source::NjtBus, gps_store).unwrap();
+    let mut store = ArchiveStore::open(dir.clone(), Source::NjtBus, sample_store).unwrap();
     store
         .append_batch(crate::operations::archive::ArchiveBatch {
             source: Source::NjtBus,

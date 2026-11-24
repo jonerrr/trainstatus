@@ -15,8 +15,8 @@ use backend::{
                 PositionData, VehicleObservation,
             },
             trip::{
-                MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData, StopVisit,
-                TripData, TripRun,
+                BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+                StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
             },
         },
     },
@@ -67,9 +67,9 @@ fn snapshot() -> CollectedSnapshot {
             stop_id: stop_id.into(),
             arrival: now + Duration::minutes(5),
             departure: now + Duration::minutes(6),
+            updated_at: now,
             data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                scheduled_track: None,
-                actual_track: None,
+                status: SubwayStopStatus::EnRoute,
                 platform_edges: vec![],
             }),
         })
@@ -491,7 +491,7 @@ async fn equal_time_oba_recovery_updates_status_without_replacing_gps() {
     input.trips[0].0.data = TripData::MtaBus(MtaBusData { deviation: None });
     input.trips[0].1.truncate(1);
     input.trips[0].1[0].stop_id = stop_id;
-    input.trips[0].1[0].data = StopTimeData::MtaBus;
+    input.trips[0].1[0].data = StopTimeData::MtaBus(BusStopTimeData::default());
     input.positions[0].stop_id = None;
     input.positions[0].geom = Some(Geom::from(geo::Point::new(-73.99, 40.75)));
     input.positions[0].data = PositionData::MtaBus(MtaBusPositionData {
@@ -879,4 +879,412 @@ async fn reused_provider_shape_names_do_not_reinterpret_accepted_live_or_histori
             trip.shape_ids
         );
     }
+}
+
+#[tokio::test]
+async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() {
+    let ctx = TestContext::new();
+    let base = Utc::now().trunc_subsecs(0) - Duration::hours(4);
+    let t1 = base;
+    let t2 = base + Duration::minutes(1);
+    let t3 = base + Duration::minutes(2);
+    let source = Source::MtaBus;
+
+    let stores = support::test_owners(ctx.storage());
+    let dataset = mta_bus_dataset();
+    let route_id = dataset.routes[0].id.clone();
+    let stop1 = dataset.stops[0].id.clone();
+    let stop2 = dataset.stops[1].id.clone();
+    stores.network.persist(dataset).await.unwrap();
+
+    let run_id = RunId::scheduled_bus(source, "freeze-e2e", eastern_service_date(t1));
+    let make_snapshot = |updated_at, include_first: bool| {
+        let trip = TripRun {
+            id: run_id,
+            original_id: "freeze-e2e".into(),
+            vehicle_id: "bus-freeze".into(),
+            route_id: route_id.clone(),
+            shape_ids: vec![],
+            direction: 0,
+            created_at: t1,
+            updated_at,
+            partition_date: eastern_service_date(t1),
+            data: TripData::MtaBus(MtaBusData { deviation: Some(0) }),
+        };
+        let mut stops = Vec::new();
+        if include_first {
+            stops.push(StopVisit {
+                trip_id: run_id,
+                stop_sequence: 1,
+                stop_id: stop1.clone(),
+                arrival: t1,
+                departure: t1,
+                updated_at,
+                data: StopTimeData::MtaBus(BusStopTimeData::default()),
+            });
+        }
+        stops.push(StopVisit {
+            trip_id: run_id,
+            stop_sequence: 2,
+            stop_id: stop2.clone(),
+            arrival: t1 + Duration::minutes(5),
+            departure: t1 + Duration::minutes(5),
+            updated_at,
+            data: StopTimeData::MtaBus(BusStopTimeData::default()),
+        });
+        CollectedSnapshot {
+            source,
+            network_revision: None,
+            renormalize: None,
+            trips: vec![(trip, stops)],
+            positions: vec![],
+        }
+    };
+
+    stores
+        .ingestor
+        .ingest(make_snapshot(t1, true))
+        .await
+        .unwrap();
+    stores
+        .ingestor
+        .ingest(make_snapshot(t2, false))
+        .await
+        .unwrap();
+    // An aged run (updated_at > 2h ago and max_departure <= now) retires into ArchiveStore on commit.
+    let loaded_before = stores
+        .ingestor
+        .history()
+        .load(source, t1, None)
+        .await
+        .unwrap();
+    assert_eq!(loaded_before.stop_times.len(), 2);
+    assert_eq!(loaded_before.stop_times[0].updated_at, t1);
+    assert_eq!(loaded_before.stop_times[1].updated_at, t2);
+    drop(stores);
+
+    // Reopen storage and verify frozen visit timestamp survives archive/reopen and can unfreeze.
+    let reopened = support::test_owners(ctx.storage());
+    let loaded_after = reopened
+        .ingestor
+        .history()
+        .load(source, t1, None)
+        .await
+        .unwrap();
+    assert_eq!(loaded_after.stop_times[0].updated_at, t1);
+    assert_eq!(loaded_after.stop_times[1].updated_at, t2);
+
+    reopened
+        .ingestor
+        .ingest(make_snapshot(t3, true))
+        .await
+        .unwrap();
+    let unfrozen = reopened
+        .ingestor
+        .history()
+        .load(source, t1, None)
+        .await
+        .unwrap();
+    assert_eq!(unfrozen.stop_times[0].updated_at, t3);
+    assert_eq!(unfrozen.stop_times[1].updated_at, t3);
+}
+
+#[tokio::test]
+async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state() {
+    use backend::operations::types::position::{
+        MtaBusSampleData, MtaSubwaySampleData, NjtBusSampleData, SampleData,
+    };
+
+    let ctx = TestContext::new();
+    let stores = support::test_owners(ctx.storage());
+    stores.network.persist(mta_bus_dataset()).await.unwrap();
+    stores
+        .network
+        .persist(support::njt_bus_dataset())
+        .await
+        .unwrap();
+    stores
+        .network
+        .persist(support::mta_subway_dataset())
+        .await
+        .unwrap();
+
+    // 1. MTA Bus: aged run so it retires to archive after ingest, testing crowding/deviation/swaps.
+    let bus_t0 = Utc::now().trunc_subsecs(0) - Duration::hours(5);
+    let bus_t1 = bus_t0 + Duration::seconds(30);
+    let bus_dataset = mta_bus_dataset();
+    let bus_route = bus_dataset.routes[0].id.clone();
+    let bus_stop1 = bus_dataset.stops[0].id.clone();
+    let bus_stop2 = bus_dataset.stops[1].id.clone();
+    let bus_id = RunId::scheduled_bus(
+        Source::MtaBus,
+        "bus-telemetry",
+        eastern_service_date(bus_t0),
+    );
+    let mut bus_trip = TripRun {
+        id: bus_id,
+        original_id: "bus-telemetry".into(),
+        vehicle_id: "7113".into(),
+        route_id: bus_route,
+        shape_ids: vec![],
+        direction: 0,
+        created_at: bus_t0,
+        updated_at: bus_t0,
+        partition_date: eastern_service_date(bus_t0),
+        data: TripData::MtaBus(MtaBusData {
+            deviation: Some(-10),
+        }),
+    };
+    let bus_visit = StopVisit {
+        trip_id: bus_id,
+        stop_sequence: 1,
+        stop_id: bus_stop1.clone(),
+        arrival: bus_t0,
+        departure: bus_t0,
+        updated_at: bus_t0,
+        data: StopTimeData::MtaBus(BusStopTimeData::default()),
+    };
+    stores
+        .ingestor
+        .ingest(CollectedSnapshot {
+            source: Source::MtaBus,
+            network_revision: None,
+            renormalize: None,
+            trips: vec![(bus_trip.clone(), vec![bus_visit.clone()])],
+            positions: vec![VehicleObservation {
+                vehicle_id: "7113".into(),
+                trip_id: Some((&bus_trip).into()),
+                stop_id: Some(bus_stop1.clone()),
+                updated_at: bus_t0,
+                data: PositionData::MtaBus(MtaBusPositionData {
+                    bearing: 90.5,
+                    passengers: Some(14),
+                    capacity: Some(60),
+                    status: Some("default".into()),
+                    phase: Some("in_progress".into()),
+                }),
+                geom: Some(Geom::from(geo::Point::new(-73.98, 40.74))),
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Second poll: swap vehicle, update crowding, deviation, and bearing.
+    bus_trip.vehicle_id = "7114".into();
+    bus_trip.updated_at = bus_t1;
+    bus_trip.data = TripData::MtaBus(MtaBusData {
+        deviation: Some(180),
+    });
+    stores
+        .ingestor
+        .ingest(CollectedSnapshot {
+            source: Source::MtaBus,
+            network_revision: None,
+            renormalize: None,
+            trips: vec![(bus_trip.clone(), vec![bus_visit])],
+            positions: vec![VehicleObservation {
+                vehicle_id: "7114".into(),
+                trip_id: Some((&bus_trip).into()),
+                stop_id: Some(bus_stop2.clone()),
+                updated_at: bus_t1,
+                data: PositionData::MtaBus(MtaBusPositionData {
+                    bearing: 185.25,
+                    passengers: Some(39),
+                    capacity: Some(60),
+                    status: Some("blockInf+deviated".into()),
+                    phase: Some("layover_during".into()),
+                }),
+                geom: Some(Geom::from(geo::Point::new(-73.97, 40.75))),
+            }],
+        })
+        .await
+        .unwrap();
+
+    let history = stores.ingestor.history();
+    let bus_samples = history
+        .load_all_run_samples(Source::MtaBus, bus_id, bus_trip.partition_date)
+        .await
+        .unwrap();
+    assert_eq!(bus_samples.len(), 2);
+    assert_eq!(bus_samples[0].vehicle_id, "7113");
+    assert_eq!(bus_samples[0].stop_id.as_deref(), Some(bus_stop1.as_str()));
+    assert_eq!(
+        bus_samples[0].data,
+        SampleData::MtaBus(MtaBusSampleData {
+            deviation: Some(-10),
+            bearing: 90.5,
+            passengers: Some(14),
+            capacity: Some(60),
+            status: Some("default".into()),
+            phase: Some("in_progress".into()),
+        })
+    );
+    assert_eq!(bus_samples[1].vehicle_id, "7114");
+    assert_eq!(bus_samples[1].stop_id.as_deref(), Some(bus_stop2.as_str()));
+    assert_eq!(
+        bus_samples[1].data,
+        SampleData::MtaBus(MtaBusSampleData {
+            deviation: Some(180),
+            bearing: 185.25,
+            passengers: Some(39),
+            capacity: Some(60),
+            status: Some("blockInf+deviated".into()),
+            phase: Some("layover_during".into()),
+        })
+    );
+
+    // 2. NJT Bus (hot): occupancy_status and deviation over time.
+    let njt_t0 = Utc::now().trunc_subsecs(0);
+    let njt_t1 = njt_t0 + Duration::seconds(20);
+    let njt_dataset = support::njt_bus_dataset();
+    let njt_route = njt_dataset.routes[0].id.clone();
+    let njt_stop = njt_dataset.stops[0].id.clone();
+    let njt_id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "njt-telemetry",
+        eastern_service_date(njt_t0),
+    );
+    let mut njt_trip = TripRun {
+        id: njt_id,
+        original_id: "njt-telemetry".into(),
+        vehicle_id: "17113".into(),
+        route_id: njt_route,
+        shape_ids: vec![],
+        direction: 0,
+        created_at: njt_t0,
+        updated_at: njt_t0,
+        partition_date: eastern_service_date(njt_t0),
+        data: TripData::NjtBus(backend::operations::types::trip::NjtBusData {
+            deviation: Some(30),
+            headsign: "Terminus".into(),
+        }),
+    };
+    let njt_visit = StopVisit {
+        trip_id: njt_id,
+        stop_sequence: 1,
+        stop_id: njt_stop.clone(),
+        arrival: njt_t0,
+        departure: njt_t0,
+        updated_at: njt_t0,
+        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+    };
+    stores
+        .ingestor
+        .ingest(CollectedSnapshot {
+            source: Source::NjtBus,
+            network_revision: None,
+            renormalize: None,
+            trips: vec![(njt_trip.clone(), vec![njt_visit.clone()])],
+            positions: vec![VehicleObservation {
+                vehicle_id: "17113".into(),
+                trip_id: Some((&njt_trip).into()),
+                stop_id: Some(njt_stop.clone()),
+                updated_at: njt_t0,
+                data: PositionData::NjtBus(NjtBusPositionData {
+                    occupancy_status: OccupancyStatus::ManySeatsAvailable,
+                }),
+                geom: Some(Geom::from(geo::Point::new(-74.1, 40.7))),
+            }],
+        })
+        .await
+        .unwrap();
+    njt_trip.updated_at = njt_t1;
+    njt_trip.data = TripData::NjtBus(backend::operations::types::trip::NjtBusData {
+        deviation: Some(95),
+        headsign: "Terminus".into(),
+    });
+    stores
+        .ingestor
+        .ingest(CollectedSnapshot {
+            source: Source::NjtBus,
+            network_revision: None,
+            renormalize: None,
+            trips: vec![(njt_trip.clone(), vec![njt_visit])],
+            positions: vec![VehicleObservation {
+                vehicle_id: "17113".into(),
+                trip_id: Some((&njt_trip).into()),
+                stop_id: Some(njt_stop),
+                updated_at: njt_t1,
+                data: PositionData::NjtBus(NjtBusPositionData {
+                    occupancy_status: OccupancyStatus::StandingRoomOnly,
+                }),
+                geom: Some(Geom::from(geo::Point::new(-74.09, 40.71))),
+            }],
+        })
+        .await
+        .unwrap();
+    let njt_samples = history
+        .load_run_samples(
+            Source::NjtBus,
+            njt_id,
+            njt_trip.partition_date,
+            njt_t0,
+            njt_t1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(njt_samples.len(), 2);
+    assert_eq!(
+        njt_samples[0].data,
+        SampleData::NjtBus(NjtBusSampleData {
+            deviation: Some(30),
+            occupancy_status: OccupancyStatus::ManySeatsAvailable,
+        })
+    );
+    assert_eq!(
+        njt_samples[1].data,
+        SampleData::NjtBus(NjtBusSampleData {
+            deviation: Some(95),
+            occupancy_status: OccupancyStatus::StandingRoomOnly,
+        })
+    );
+
+    // 3. MTA Subway: located sample followed by geom: None sample does not pollute trajectory anchor.
+    let mut sub = snapshot();
+    let sub_t0 = sub.positions[0].updated_at;
+    let sub_t1 = sub_t0 + Duration::seconds(25);
+    let sub_id = sub.trips[0].0.id;
+    let sub_date = sub.trips[0].0.partition_date;
+    let sub_point = geo::Point::new(-73.99, 40.75);
+    sub.positions[0].geom = Some(Geom::from(sub_point));
+    sub.positions[0].data = PositionData::MtaSubway(MtaSubwayPositionData {
+        assigned: true,
+        status: Some("AT_STOP".into()),
+    });
+    stores.ingestor.ingest(sub.clone()).await.unwrap();
+    sub.positions[0].updated_at = sub_t1;
+    sub.positions[0].geom = None;
+    sub.positions[0].data = PositionData::MtaSubway(MtaSubwayPositionData {
+        assigned: true,
+        status: Some("EN_ROUTE".into()),
+    });
+    stores.ingestor.ingest(sub).await.unwrap();
+
+    let sub_samples = history
+        .load_all_run_samples(Source::MtaSubway, sub_id, sub_date)
+        .await
+        .unwrap();
+    assert_eq!(sub_samples.len(), 2);
+    assert_eq!(sub_samples[0].point, Some(sub_point));
+    assert_eq!(
+        sub_samples[0].data,
+        SampleData::MtaSubway(MtaSubwaySampleData {
+            assigned: true,
+            status: Some(SubwayStopStatus::AtStation),
+        })
+    );
+    assert_eq!(sub_samples[1].point, None);
+    assert_eq!(
+        sub_samples[1].data,
+        SampleData::MtaSubway(MtaSubwaySampleData {
+            assigned: true,
+            status: Some(SubwayStopStatus::EnRoute),
+        })
+    );
+    let trajectories = history
+        .load_trajectories(Source::MtaSubway, sub_t1)
+        .await
+        .unwrap();
+    assert_eq!(trajectories.anchors[&sub_id].observed_at, sub_t0);
+    assert_eq!(trajectories.anchors[&sub_id].point, sub_point);
 }

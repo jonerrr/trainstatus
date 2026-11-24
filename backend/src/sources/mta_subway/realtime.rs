@@ -10,7 +10,8 @@ use crate::operations::{
     types::{
         position::{MtaSubwayPositionData, PositionData},
         trip::{
-            Consist, ConsistCar, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData, TripData,
+            Consist, ConsistCar, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
+            SubwayStopStatus, TripData,
         },
     },
 };
@@ -206,9 +207,9 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
                     stop_id: stop.station_id.to_string(),
                     arrival,
                     departure: arrival,
+                    updated_at,
                     data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                        scheduled_track: None,
-                        actual_track: None,
+                        status: SubwayStopStatus::from_provider(&stop.stop_status),
                         platform_edges: stop.platform_edges.clone(),
                     }),
                 })

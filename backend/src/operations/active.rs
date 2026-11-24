@@ -1,13 +1,13 @@
 //! Source-homogeneous active state and accepted operation deltas.
 
 use super::archive::ArchiveRunRef;
-use super::gps::{GpsRead, GpsSeries, GpsStore};
 use super::history::GpsSample;
 use super::identity::RunId;
 use super::ingestor::IngestionChanges;
 use super::native_poll::Delta;
 use super::native_state::{RunSummary, SourceState};
 use super::native_types::{MtaBus, MtaSubway, NjtBus};
+use super::samples::{SampleRead, SampleStore, SourceSampleSeries};
 use super::source::{CollectedObservation, CollectedVisit};
 use super::types::{
     position::VehicleObservation,
@@ -40,7 +40,7 @@ impl ShapeBinding {
 pub struct ArchivedRun {
     pub trip: TripRun,
     pub visits: Vec<StopVisit>,
-    pub gps: GpsSeries,
+    pub samples: SourceSampleSeries,
     pub shapes: Vec<ShapeBinding>,
     pub min_call: DateTime<Utc>,
     pub max_call: DateTime<Utc>,
@@ -55,16 +55,14 @@ pub struct RetainedDictionary {
 #[derive(Clone)]
 pub struct ActiveState {
     pub state: SourceState,
-    pub gps_by_run: HashMap<RunId, std::sync::Arc<GpsSeries>>,
-    pub gps_store: GpsStore,
+    pub sample_store: SampleStore,
 }
 
 impl ActiveState {
-    pub fn new(source: Source, gps_store: GpsStore) -> Self {
+    pub fn new(source: Source, sample_store: SampleStore) -> Self {
         Self {
             state: SourceState::new(source),
-            gps_by_run: HashMap::new(),
-            gps_store,
+            sample_store,
         }
     }
 
@@ -166,9 +164,9 @@ pub fn prepare_poll(
         SourceState::MtaBus(s) => {
             let prepared = super::native_poll::prepare(
                 s,
-                GpsRead {
-                    series: &state.gps_by_run,
-                    store: &state.gps_store,
+                SampleRead {
+                    series: &s.samples,
+                    store: &state.sample_store,
                 },
                 inputs,
                 positions,
@@ -188,9 +186,9 @@ pub fn prepare_poll(
         SourceState::MtaSubway(s) => {
             let prepared = super::native_poll::prepare(
                 s,
-                GpsRead {
-                    series: &state.gps_by_run,
-                    store: &state.gps_store,
+                SampleRead {
+                    series: &s.samples,
+                    store: &state.sample_store,
                 },
                 inputs,
                 positions,
@@ -210,9 +208,9 @@ pub fn prepare_poll(
         SourceState::NjtBus(s) => {
             let prepared = super::native_poll::prepare(
                 s,
-                GpsRead {
-                    series: &state.gps_by_run,
-                    store: &state.gps_store,
+                SampleRead {
+                    series: &s.samples,
+                    store: &state.sample_store,
                 },
                 inputs,
                 positions,
@@ -299,15 +297,9 @@ pub fn apply_accepted(
 
 pub fn apply_prepared(state: &mut ActiveState, frame: AcceptedPoll) {
     match (&mut state.state, frame.payload) {
-        (SourceState::MtaBus(s), DeltaPayload::MtaBus(d)) => {
-            d.apply(s, &mut state.gps_by_run, &state.gps_store)
-        }
-        (SourceState::MtaSubway(s), DeltaPayload::MtaSubway(d)) => {
-            d.apply(s, &mut state.gps_by_run, &state.gps_store)
-        }
-        (SourceState::NjtBus(s), DeltaPayload::NjtBus(d)) => {
-            d.apply(s, &mut state.gps_by_run, &state.gps_store)
-        }
+        (SourceState::MtaBus(s), DeltaPayload::MtaBus(d)) => d.apply(s, &state.sample_store),
+        (SourceState::MtaSubway(s), DeltaPayload::MtaSubway(d)) => d.apply(s, &state.sample_store),
+        (SourceState::NjtBus(s), DeltaPayload::NjtBus(d)) => d.apply(s, &state.sample_store),
         _ => unreachable!("prepared poll source was validated before append"),
     }
 }
@@ -321,12 +313,7 @@ pub fn apply_archived_shadow(
         if state.contains_run(id) {
             continue;
         }
-        state.state.restore(run)?;
-        state.gps_store.track_series(&run.gps);
-        state
-            .gps_by_run
-            .entry(*id)
-            .or_insert_with(|| std::sync::Arc::new(run.gps.clone()));
+        state.state.restore(run, &state.sample_store)?;
     }
     Ok(())
 }
@@ -438,31 +425,20 @@ pub fn gps_anchors(
     at: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<RunId, GpsSample>> {
     let mut anchors = HashMap::new();
-    for trip_id in trip_ids {
-        if let Some(series) = state.gps_by_run.get(trip_id)
-            && let Some(sample) = state.gps_store.latest(series, at)?
-        {
-            anchors.insert(*trip_id, sample);
+    for (id, series) in state.state.clone_series(trip_ids) {
+        if let Some(sample) = series.latest_anchor(&state.sample_store, at)? {
+            anchors.insert(id, sample);
         }
     }
     Ok(anchors)
 }
 
 pub fn materialize_run(state: &ActiveState, trip: &TripRun) -> ArchivedRun {
-    let gps = state
-        .gps_by_run
-        .get(&trip.id)
-        .map(|series| (**series).clone())
-        .unwrap_or_default();
-    state
-        .state
-        .archive_run(trip, gps)
-        .expect("run must be active")
+    state.state.archive_run(trip).expect("run must be active")
 }
 
 pub fn drop_run(state: &mut ActiveState, trip_id: RunId) {
     state.state.drop_run(&trip_id);
-    state.gps_by_run.remove(&trip_id);
 }
 
 pub fn prune_stale_positions(state: &mut ActiveState, now: DateTime<Utc>) {

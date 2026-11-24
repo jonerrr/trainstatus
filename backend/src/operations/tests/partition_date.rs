@@ -32,7 +32,7 @@ fn metadata_corrections_preserve_gtfs_partition_and_run_identity() {
     let assets = ShapeAssets::open_root(&root, Source::NjtBus).unwrap();
     let mut state = ActiveState::new(
         Source::NjtBus,
-        crate::operations::gps::GpsStore::open(root.join("blocks")).unwrap(),
+        crate::operations::samples::SampleStore::open(root.join("blocks")).unwrap(),
     );
     let PreparedPoll { frame, .. } = prepare_poll(
         &state,

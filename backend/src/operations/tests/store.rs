@@ -10,7 +10,7 @@ use crate::operations::{
     source::CollectedSnapshot,
     types::{
         position::{NjtBusPositionData, PositionData, VehicleObservation},
-        trip::{StopTimeData, StopVisit, TripData, TripRun},
+        trip::{BusStopTimeData, StopTimeData, StopVisit, TripData, TripRun},
     },
 };
 use crate::source::Source;
@@ -85,7 +85,8 @@ async fn ingest_persists_runs_and_history_reloads_after_restart() {
                 stop_id: "STOP1".into(),
                 arrival: now,
                 departure: now,
-                data: StopTimeData::NjtBus,
+                updated_at: now,
+                data: StopTimeData::NjtBus(BusStopTimeData::default()),
             }],
         )],
         positions: vec![VehicleObservation {

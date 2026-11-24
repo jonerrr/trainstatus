@@ -1,6 +1,7 @@
+use anyhow::bail;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::America::New_York;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::warn;
 use utoipa::ToSchema;
 
@@ -103,16 +104,134 @@ pub struct StopVisit<I = RunId> {
     pub stop_id: String,
     pub arrival: DateTime<Utc>,
     pub departure: DateTime<Utc>,
+    /// Feed timestamp when this stop visit was last seen in the provider update.
+    pub updated_at: DateTime<Utc>,
     pub data: StopTimeData,
+}
+
+/// Stop-level status reported by MTA Helium subway feeds.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+pub enum SubwayStopStatus {
+    EnRoute,
+    Arriving,
+    AtStation,
+    Departed,
+    PresumedDeparted,
+    Other(String),
+}
+
+impl SubwayStopStatus {
+    /// Normalizes a provider stop-status string into a compact enum variant.
+    pub fn from_provider(raw: &str) -> Self {
+        match raw {
+            "EN_ROUTE" => Self::EnRoute,
+            "ARRIVING" => Self::Arriving,
+            "AT_STATION" | "AT_STOP" => Self::AtStation,
+            "DEPARTED" => Self::Departed,
+            "PRESUMED_DEPARTED" => Self::PresumedDeparted,
+            _ => Self::Other(raw.to_owned()),
+        }
+    }
+
+    /// Returns the provider status string representation.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::EnRoute => "EN_ROUTE",
+            Self::Arriving => "ARRIVING",
+            Self::AtStation => "AT_STATION",
+            Self::Departed => "DEPARTED",
+            Self::PresumedDeparted => "PRESUMED_DEPARTED",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+
+    /// Returns the compact byte code for known variants, or the raw string for `Other`.
+    pub fn to_code(&self) -> Result<u8, &str> {
+        match self {
+            Self::EnRoute => Ok(0),
+            Self::Arriving => Ok(1),
+            Self::AtStation => Ok(2),
+            Self::Departed => Ok(3),
+            Self::PresumedDeparted => Ok(4),
+            Self::Other(other) => Err(other.as_str()),
+        }
+    }
+
+    /// Decodes a compact byte code into a known `SubwayStopStatus` variant.
+    pub fn from_code(code: u8) -> anyhow::Result<Self> {
+        match code {
+            0 => Ok(Self::EnRoute),
+            1 => Ok(Self::Arriving),
+            2 => Ok(Self::AtStation),
+            3 => Ok(Self::Departed),
+            4 => Ok(Self::PresumedDeparted),
+            other => bail!("invalid subway stop status code {other}"),
+        }
+    }
+}
+
+impl Serialize for SubwayStopStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SubwayStopStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| SubwayStopStatus::from_provider(&value))
+    }
+}
+
+/// GTFS-Realtime `StopTimeUpdate.ScheduleRelationship`.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StopScheduleRelationship {
+    #[default]
+    Scheduled = 0,
+    Skipped = 1,
+    NoData = 2,
+    Unscheduled = 3,
+}
+
+impl StopScheduleRelationship {
+    /// Normalizes a GTFS-RT `StopTimeUpdate.schedule_relationship` integer.
+    pub fn from_provider(value: Option<i32>) -> Self {
+        match value {
+            Some(1) => Self::Skipped,
+            Some(2) => Self::NoData,
+            Some(3) => Self::Unscheduled,
+            _ => Self::Scheduled,
+        }
+    }
+
+    /// Returns the compact discriminant byte (`0..=3`).
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a compact discriminant byte (`0..=3`).
+    pub fn from_u8(value: u8) -> anyhow::Result<Self> {
+        match value {
+            0 => Ok(Self::Scheduled),
+            1 => Ok(Self::Skipped),
+            2 => Ok(Self::NoData),
+            3 => Ok(Self::Unscheduled),
+            other => bail!("invalid stop schedule relationship code {other}"),
+        }
+    }
+}
+
+/// Bus stop-time metadata represented by its schedule relationship.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BusStopTimeData {
+    pub schedule_relationship: StopScheduleRelationship,
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Hash, Eq)]
 pub struct MtaSubwayStopTimeData {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scheduled_track: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub actual_track: Option<String>,
-    #[serde(default)]
+    pub status: SubwayStopStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platform_edges: Vec<String>,
 }
 
@@ -120,8 +239,8 @@ pub struct MtaSubwayStopTimeData {
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum StopTimeData {
     MtaSubway(MtaSubwayStopTimeData),
-    MtaBus,
-    NjtBus,
+    MtaBus(BusStopTimeData),
+    NjtBus(BusStopTimeData),
 }
 
 impl<I> TripRun<I> {
@@ -149,6 +268,7 @@ impl<I> StopVisit<I> {
             stop_id: self.stop_id,
             arrival: self.arrival,
             departure: self.departure,
+            updated_at: self.updated_at,
             data: self.data,
         }
     }
@@ -168,8 +288,8 @@ impl StopTimeData {
     pub fn source(&self) -> crate::source::Source {
         match self {
             Self::MtaSubway(_) => crate::source::Source::MtaSubway,
-            Self::MtaBus => crate::source::Source::MtaBus,
-            Self::NjtBus => crate::source::Source::NjtBus,
+            Self::MtaBus(_) => crate::source::Source::MtaBus,
+            Self::NjtBus(_) => crate::source::Source::NjtBus,
         }
     }
 }

@@ -1,7 +1,13 @@
 use crate::support::fixture_root;
 use backend::{
     fixtures::{self, FixtureKind},
-    operations::{source::CollectedSnapshot, types::position::PositionData},
+    operations::{
+        source::CollectedSnapshot,
+        types::{
+            position::PositionData,
+            trip::{StopScheduleRelationship, StopTimeData},
+        },
+    },
     source::Source,
     sources::mta_bus::realtime::MtaBusRealtime,
 };
@@ -49,7 +55,13 @@ fn realtime_fixture_maps_trips_and_merges_oba_positions() {
         assert!(trip.direction == 0 || trip.direction == 1);
         for stop_time in stop_times {
             assert_eq!(stop_time.trip_id, trip.id);
+            assert_eq!(stop_time.updated_at, trip.updated_at);
             assert!(!stop_time.stop_id.is_empty());
+            assert!(matches!(
+                stop_time.data,
+                StopTimeData::MtaBus(data)
+                    if data.schedule_relationship == StopScheduleRelationship::Scheduled
+            ));
         }
     }
     assert!(!snapshot.positions.is_empty());

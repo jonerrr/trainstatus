@@ -3,7 +3,7 @@ use backend::{
     operations::{
         identity::RunId,
         source::CollectedSnapshot,
-        types::trip::{MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
+        types::trip::{BusStopTimeData, MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
     },
     source::Source,
 };
@@ -45,7 +45,8 @@ fn collected_trip(route_id: &str, stop_ids: &[&str]) -> CollectedSnapshot {
                 stop_id: (*stop).into(),
                 arrival,
                 departure: arrival,
-                data: StopTimeData::MtaBus,
+                updated_at: now,
+                data: StopTimeData::MtaBus(BusStopTimeData::default()),
             }
         })
         .collect();

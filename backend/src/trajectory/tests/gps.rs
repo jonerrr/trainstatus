@@ -10,7 +10,7 @@ use crate::{
     network::types::stop::{CompassDirection, MtaBusStopData, StopData},
     operations::types::{
         position::{MtaBusPositionData, NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::StopTimeData,
+        trip::{BusStopTimeData, StopTimeData},
     },
 };
 fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
@@ -137,7 +137,7 @@ fn stop(id: &str, time: f64, distance: f64) -> TrajectoryStop {
         arrival_unix: time,
         departure_unix: time,
         stop_distance_m: distance,
-        stop_time_data: StopTimeData::MtaBus,
+        stop_time_data: StopTimeData::MtaBus(BusStopTimeData::default()),
         stop_data: StopData::MtaBus(MtaBusStopData {
             bearing: None,
             is_boardable: true,
@@ -307,7 +307,7 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             };
             let mut next_stop = stop("C", 1031.0, present_distance + 200.0);
             if source == Source::NjtBus {
-                next_stop.stop_time_data = StopTimeData::NjtBus;
+                next_stop.stop_time_data = StopTimeData::NjtBus(BusStopTimeData::default());
                 next_stop.stop_data =
                     StopData::NjtBus(crate::network::types::stop::NjtBusStopData {
                         stop_code: "C".into(),

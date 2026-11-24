@@ -8,12 +8,13 @@ use chrono::SubsecRound;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::active::{ArchivedRun, ShapeBinding, choose_shapes};
-use super::gps::{GpsRead, GpsSeal, GpsSeries, GpsStore};
-use super::history::GpsSample;
 use super::identity::RunId;
 use super::ingestor::IngestionChanges;
 use super::native_state::State;
-use super::native_types::{Observation, Run, RunGeometry, RunMetadata, SourceSpec, Visit};
+use super::native_types::{
+    FrozenVisit, Observation, Run, RunGeometry, RunMetadata, RunSample, SourceSpec, Visit,
+};
+use super::samples::{PointE7, SamplePageCodec, SampleRead, SampleSeal, SampleSeries, SampleStore};
 use super::source::{CollectedObservation, CollectedVisit};
 use super::types::{
     position::VehicleObservation,
@@ -41,39 +42,41 @@ pub struct RunDelta<S: SourceSpec> {
     pub id: RunId,
     pub metadata: Option<RunMetadata<S>>,
     pub visits: Vec<Visit<S>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_visits: Vec<FrozenVisit>,
     pub geometry: Option<RunGeometry>,
 }
 
 /// Baselines are transient; the journal carries exact archive references instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound(
-    serialize = "S::Trip: Serialize, S::Visit: Serialize, S::Position: Serialize",
-    deserialize = "S::Trip: DeserializeOwned, S::Visit: DeserializeOwned, S::Position: DeserializeOwned"
+    serialize = "S::Trip: Serialize, S::Visit: Serialize, S::Position: Serialize, S::Sample: Serialize",
+    deserialize = "S::Trip: DeserializeOwned, S::Visit: DeserializeOwned, S::Position: DeserializeOwned, S::Sample: DeserializeOwned"
 ))]
 pub struct Delta<S: SourceSpec> {
     #[serde(skip)]
     pub shadows: Vec<Run<S>>,
     #[serde(skip)]
-    pub gps_baselines: Vec<(RunId, GpsSeries)>,
+    pub sample_baselines: Vec<(RunId, SampleSeries<S>)>,
     pub runs: Vec<RunDelta<S>>,
     pub positions: Vec<Observation<S>>,
-    pub gps: Vec<(RunId, GpsSample)>,
-    pub seals: Vec<GpsSeal>,
+    pub samples: Vec<(RunId, RunSample<S>)>,
+    pub seals: Vec<SampleSeal<S>>,
 }
 
 impl<S: SourceSpec> Delta<S> {
     pub fn restore_shadows(&mut self, archived: &[ArchivedRun]) -> Result<()> {
         let mut runs = Vec::with_capacity(archived.len());
-        let mut samples = Vec::with_capacity(archived.len());
+        let mut series_list = Vec::with_capacity(archived.len());
         let mut ids = HashSet::new();
         for shadow in archived {
             let id = shadow.trip.id;
             ensure!(ids.insert(id), "duplicate shadow run");
             runs.push(Run::<S>::from_archived(shadow)?);
-            samples.push((id, shadow.gps.clone()));
+            series_list.push((id, S::series_from_edge(shadow.samples.clone())?));
         }
         self.shadows = runs;
-        self.gps_baselines = samples;
+        self.sample_baselines = series_list;
         Ok(())
     }
 
@@ -99,6 +102,13 @@ impl<S: SourceSpec> Delta<S> {
                     .all(|visit| sequences.insert(visit.stop_sequence)),
                 "duplicate visit delta"
             );
+            ensure!(
+                change
+                    .frozen_visits
+                    .iter()
+                    .all(|frozen| sequences.insert(frozen.stop_sequence)),
+                "duplicate or conflicting frozen visit sequence"
+            );
         }
         let mut vehicles = HashSet::new();
         ensure!(
@@ -107,6 +117,11 @@ impl<S: SourceSpec> Delta<S> {
                 .all(|position| vehicles.insert(&position.vehicle_id)),
             "duplicate observation delta"
         );
+        for (_, sample) in &self.samples {
+            if let Some(point) = sample.point {
+                point.validate()?;
+            }
+        }
         Ok(())
     }
 
@@ -116,23 +131,21 @@ impl<S: SourceSpec> Delta<S> {
         // Eviction is not journaled. Replay can already hold the predecessor of
         // an archived baseline, in which case that hot predecessor wins.
         for change in &self.runs {
+            let exists = state.runs.contains_key(&change.id) || shadows.contains(&change.id);
             ensure!(
-                state.runs.contains_key(&change.id)
-                    || shadows.contains(&change.id)
-                    || (change.metadata.is_some() && change.geometry.is_some()),
+                exists || (change.metadata.is_some() && change.geometry.is_some()),
                 "new run delta lacks metadata or geometry"
+            );
+            ensure!(
+                exists || change.frozen_visits.is_empty(),
+                "new run delta cannot contain frozen visits"
             );
         }
         Ok(())
     }
 
     /// A validated commit applies without allocation-heavy aggregate replacement or IO.
-    pub fn apply(
-        self,
-        state: &mut State<S>,
-        gps: &mut HashMap<RunId, Arc<GpsSeries>>,
-        store: &GpsStore,
-    ) {
+    pub fn apply(self, state: &mut State<S>, store: &SampleStore) {
         for run in self.shadows {
             state.runs.entry(run.id).or_insert(run);
         }
@@ -153,9 +166,14 @@ impl<S: SourceSpec> Delta<S> {
             if let Some(geometry) = change.geometry {
                 run.geometry = geometry;
             }
-            if !change.visits.is_empty() {
+            if !change.visits.is_empty() || !change.frozen_visits.is_empty() {
                 for visit in change.visits {
                     run.visits.insert(visit.stop_sequence, visit);
+                }
+                for frozen in change.frozen_visits {
+                    if let Some(visit) = run.visits.get_mut(&frozen.stop_sequence) {
+                        visit.last_seen_at = Some(frozen.last_seen_at);
+                    }
                 }
                 run.refresh_bounds();
             }
@@ -165,51 +183,56 @@ impl<S: SourceSpec> Delta<S> {
                 .positions
                 .insert(position.vehicle_id.clone(), position);
         }
-        for (id, series) in self.gps_baselines {
+        for (id, series) in self.sample_baselines {
             store.track_series(&series);
-            gps.entry(id).or_insert_with(|| Arc::new(series));
+            state.samples.entry(id).or_insert_with(|| Arc::new(series));
         }
-        for (id, sample) in self.gps {
-            Arc::make_mut(gps.entry(id).or_default()).insert(sample);
+        for (id, sample) in self.samples {
+            Arc::make_mut(state.samples.entry(id).or_default()).insert(sample);
         }
         for seal in self.seals {
-            store.apply_seal(Arc::make_mut(gps.entry(seal.run).or_default()), seal);
+            store.apply_seal(
+                Arc::make_mut(state.samples.entry(seal.run).or_default()),
+                seal,
+            );
         }
     }
 }
 
-pub fn prepare<S: SourceSpec>(
+pub fn prepare<S: SamplePageCodec>(
     state: &State<S>,
-    history: GpsRead<'_>,
+    history: SampleRead<'_, S>,
     inputs: &[(TripRun, Vec<CollectedVisit>)],
     positions: Vec<CollectedObservation>,
     revision: &NetworkRevision,
     shadows: &HashMap<RunId, ArchivedRun>,
     assets: &ShapeAssets,
 ) -> Result<Prepared<S>> {
-    let GpsRead {
-        series: gps,
-        store: gps_store,
+    let SampleRead {
+        series: samples,
+        store: sample_store,
     } = history;
     ensure!(revision.source == S::SOURCE, "network source mismatch");
     let mut delta = Delta {
         shadows: Vec::new(),
-        gps_baselines: Vec::new(),
+        sample_baselines: Vec::new(),
         runs: Vec::new(),
         positions: Vec::new(),
-        gps: Vec::new(),
+        samples: Vec::new(),
         seals: Vec::new(),
     };
     let mut changes = IngestionChanges::default();
     let mut baselines = HashMap::new();
-    let mut gps_seen = HashSet::new();
+    let mut samples_seen = HashSet::new();
     for (id, shadow) in shadows {
         if state.runs.contains_key(id) {
             continue;
         }
         ensure!(shadow.trip.id == *id, "shadow run id mismatch");
         let run = Run::<S>::from_archived(shadow)?;
-        delta.gps_baselines.push((*id, shadow.gps.clone()));
+        delta
+            .sample_baselines
+            .push((*id, S::series_from_edge(shadow.samples.clone())?));
         baselines.insert(*id, delta.shadows.len());
         delta.shadows.push(run);
     }
@@ -245,7 +268,8 @@ pub fn prepare<S: SourceSpec>(
             visit.stop_id = visit.stop_id.to_uppercase();
             visit.arrival = visit.arrival.trunc_subsecs(6);
             visit.departure = visit.departure.trunc_subsecs(6);
-            let _ = Visit::<S>::from_edge(visit.clone(), trip.id)?;
+            visit.updated_at = visit.updated_at.trunc_subsecs(6);
+            let _ = Visit::<S>::from_edge(visit.clone(), trip.id, trip.updated_at)?;
             match seen.entry((trip.id, visit.stop_sequence)) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     ensure!(entry.get() == &visit, "Conflicting visit sequence")
@@ -313,6 +337,10 @@ pub fn prepare<S: SourceSpec>(
                 .collect(),
         };
     }
+    let trip_payloads: HashMap<RunId, S::Trip> = candidates
+        .iter()
+        .map(|(&id, run)| (id, run.metadata.data.clone()))
+        .collect();
     for (id, candidate) in candidates {
         let prior = state
             .runs
@@ -329,19 +357,38 @@ pub fn prepare<S: SourceSpec>(
             changes.trips += 1;
         }
         let geometry_changed = prior.is_none_or(|run| run.geometry != candidate.geometry);
+        let mut present_sequences = HashSet::new();
         let mut changed_visits = Vec::new();
         for stop in stops_by_run.get(&id).into_iter().flatten() {
-            let visit = Visit::<S>::from_edge((*stop).clone(), id)?;
+            let visit = Visit::<S>::from_edge((*stop).clone(), id, candidate.metadata.updated_at)?;
+            present_sequences.insert(visit.stop_sequence);
             if prior.and_then(|run| run.visits.get(&visit.stop_sequence)) != Some(&visit) {
                 changes.stop_times += 1;
                 changed_visits.push(visit);
             }
         }
-        if metadata_changed || !changed_visits.is_empty() || geometry_changed {
+        let mut frozen_visits = Vec::new();
+        if let Some(prior) = prior {
+            for (&sequence, old_visit) in &prior.visits {
+                if !present_sequences.contains(&sequence) && old_visit.last_seen_at.is_none() {
+                    frozen_visits.push(FrozenVisit {
+                        stop_sequence: sequence,
+                        last_seen_at: prior.metadata.updated_at,
+                    });
+                }
+            }
+            frozen_visits.sort_unstable_by_key(|visit| visit.stop_sequence);
+        }
+        if metadata_changed
+            || !changed_visits.is_empty()
+            || !frozen_visits.is_empty()
+            || geometry_changed
+        {
             delta.runs.push(RunDelta {
                 id,
                 metadata: metadata_changed.then_some(candidate.metadata),
                 visits: changed_visits,
+                frozen_visits,
                 geometry: geometry_changed.then_some(candidate.geometry),
             });
         }
@@ -350,6 +397,12 @@ pub fn prepare<S: SourceSpec>(
     for mut position in positions {
         position.updated_at = position.updated_at.trunc_subsecs(6);
         position.stop_id = position.stop_id.map(|stop| stop.to_uppercase());
+        if let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|geom| &geom.0)
+            && PointE7::from_point(*point).is_none()
+        {
+            tracing::warn!(source = %S::SOURCE, "discarding invalid vehicle coordinates");
+            position.geom = None;
+        }
         let position = Observation::<S>::from_collected(position)?;
         match unique.entry(position.vehicle_id.clone()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -381,36 +434,51 @@ pub fn prepare<S: SourceSpec>(
             changes.positions += 1;
             delta.positions.push(position.clone());
         }
-        if let (Some(run), Some(geom)) = (position.run, position.geom.as_ref())
-            && let geo::Geometry::Point(point) = geom.0
-        {
+        if let Some(run) = position.run {
             let id = run.id;
-            let series = gps
-                .get(&id)
-                .map(Arc::as_ref)
-                .or_else(|| shadows.get(&id).map(|run| &run.gps));
+            let series = samples.get(&id).map(Arc::as_ref).or_else(|| {
+                baselines
+                    .get(&id)
+                    .map(|&index| &delta.sample_baselines[index].1)
+            });
             let exists = series
-                .map(|series| gps_store.contains(series, position.updated_at))
+                .map(|series| sample_store.contains(series, position.updated_at))
                 .transpose()?
                 .unwrap_or(false);
-            if !exists && gps_seen.insert((id, position.updated_at)) {
-                delta.gps.push((
+            if !exists && samples_seen.insert((id, position.updated_at)) {
+                let point = match position.geom.as_ref().map(|geom| &geom.0) {
+                    Some(geo::Geometry::Point(point)) => PointE7::from_point(*point),
+                    _ => None,
+                };
+                let trip_data = trip_payloads
+                    .get(&id)
+                    .or_else(|| state.runs.get(&id).map(|run| &run.metadata.data))
+                    .or_else(|| {
+                        baselines
+                            .get(&id)
+                            .map(|&index| &delta.shadows[index].metadata.data)
+                    });
+                let data = S::sample_from_observation(&position, trip_data);
+                delta.samples.push((
                     id,
-                    GpsSample {
+                    RunSample {
                         observed_at: position.updated_at,
                         point,
+                        vehicle_id: position.vehicle_id.clone(),
+                        stop_id: position.stop_id.clone(),
+                        data,
                     },
                 ));
             }
         }
         live_positions.push(position.into_edge());
     }
-    let baselines = delta
-        .gps_baselines
+    let sample_baselines = delta
+        .sample_baselines
         .iter()
         .map(|(id, series)| (*id, series))
         .collect();
-    delta.seals = gps_store.prepare_seals(gps, &baselines, &delta.gps)?;
+    delta.seals = sample_store.prepare_seals(samples, &sample_baselines, &delta.samples)?;
     delta.validate(state)?;
     Ok(Prepared {
         trips,

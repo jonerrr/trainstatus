@@ -8,9 +8,10 @@ use super::archive::{
     ArchiveBatch, ArchiveProjection, ArchiveStore, archived_path, build_dictionary,
 };
 use super::checkpoint;
-use super::history::{RetainedGeometry, RetainedService, RetainedTrajectories};
+use super::history::{ObservationSample, RetainedGeometry, RetainedService, RetainedTrajectories};
 use super::identity::{RunId, partition_key};
 use super::ingestor::{IngestionChanges, SourceSnapshot};
+use super::samples::SampleStore;
 use super::source::CollectedSnapshot;
 use super::types::trip::{StopVisit, TripRun};
 use crate::network::assets::ShapeAssets;
@@ -20,7 +21,7 @@ use crate::storage::content::ContentId;
 use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId, JournalWatermark};
 use crate::storage::store::Storage;
 use anyhow::Context;
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -270,23 +271,14 @@ impl OperationsOwner {
         let mut stop_times = stop_times_for(&trips, &writer.active);
         let hot_run_ids: HashSet<RunId> = writer.active.run_ids().collect();
         let hot_ids: Vec<_> = trips.iter().map(|trip| trip.id).collect();
-        let hot_gps: Vec<_> = hot_ids
-            .iter()
-            .filter_map(|id| {
-                writer
-                    .active
-                    .gps_by_run
-                    .get(id)
-                    .map(|series| (*id, Arc::clone(series)))
-            })
-            .collect();
-        let gps_store = writer.active.gps_store.clone();
+        let hot_series = writer.active.state.clone_series(&hot_ids);
+        let sample_store = writer.active.sample_store.clone();
         let archive = writer.archive.clone();
         let assets = writer.assets.clone();
         drop(writer);
         let mut anchors = HashMap::new();
-        for (id, series) in hot_gps {
-            if let Some(sample) = gps_store.latest(&series, at)? {
+        for (id, series) in hot_series {
+            if let Some(sample) = series.latest_anchor(&sample_store, at)? {
                 anchors.insert(id, sample);
             }
         }
@@ -317,6 +309,66 @@ impl OperationsOwner {
             network,
             anchors,
         })
+    }
+
+    /// Loads retained observation samples for `run_id` within inclusive `[start, end]`.
+    pub async fn load_run_samples(
+        &self,
+        source: Source,
+        run_id: RunId,
+        partition_date: NaiveDate,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            owner.load_run_samples_blocking(source, run_id, partition_date, Some((start, end)))
+        })
+        .await?
+    }
+
+    /// Loads all retained observation samples for `run_id`.
+    pub async fn load_all_run_samples(
+        &self,
+        source: Source,
+        run_id: RunId,
+        partition_date: NaiveDate,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            owner.load_run_samples_blocking(source, run_id, partition_date, None)
+        })
+        .await?
+    }
+
+    fn load_run_samples_blocking(
+        &self,
+        source: Source,
+        run_id: RunId,
+        partition_date: NaiveDate,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        let writer = self.sources[source.index()]
+            .lock()
+            .expect("operations source writer lock");
+        let is_hot = writer.active.contains_run(&run_id);
+        let hot_series = writer.active.state.clone_run_series(&run_id);
+        let sample_store = writer.active.sample_store.clone();
+        let archive = writer.archive.clone();
+        drop(writer);
+        if let Some(series) = hot_series {
+            return match window {
+                Some((start, end)) => series.window(&sample_store, start, end),
+                None => series.all(&sample_store),
+            };
+        }
+        if is_hot {
+            return Ok(Vec::new());
+        }
+        match window {
+            Some((start, end)) => archive.load_run_samples(run_id, partition_date, start, end),
+            None => archive.load_all_run_samples(run_id, partition_date),
+        }
     }
 
     fn ensure_static_references(
@@ -367,9 +419,9 @@ fn open_source_writer(
     let checkpoint_dir = source_dir.join("checkpoint");
     std::fs::create_dir_all(&checkpoint_dir)?;
     let journal_path = source_dir.join("journal");
-    let gps_store = super::gps::GpsStore::open(source_dir.join("blocks"))?;
+    let sample_store = SampleStore::open(source_dir.join("blocks"))?;
     let checkpoint::LoadedCheckpoint { mut active, head } =
-        checkpoint::load_active(&checkpoint_dir, source, gps_store.clone())?;
+        checkpoint::load_active(&checkpoint_dir, source, sample_store.clone())?;
     let watermark = head.as_ref().map(|head| head.watermark);
     let mut last_checkpoint_at = head.as_ref().map(|head| head.checkpointed_at);
     let journal_options = if head.is_some() {
@@ -384,7 +436,7 @@ fn open_source_writer(
     } else {
         JournalOpenOptions::default()
     };
-    let mut archive = ArchiveStore::open(archived_path(root, source), source, gps_store)?;
+    let mut archive = ArchiveStore::open(archived_path(root, source), source, sample_store)?;
     if let Some(head) = &head {
         anyhow::ensure!(
             archive.manifest_seq() >= head.archive_manifest_seq,
@@ -427,8 +479,8 @@ fn open_source_writer(
         )?;
         journal.reset()?;
         let mut live = archive.live_blocks(&checkpoint_dir)?;
-        active.gps_store.live_pinned_blocks(&mut live)?;
-        active.gps_store.blocks().collect_garbage(&live)?;
+        active.sample_store.live_pinned_blocks(&mut live)?;
+        active.sample_store.blocks().collect_garbage(&live)?;
         last_checkpoint_at = Some(checkpointed_at);
     } else if let Some(watermark_id) = watermark {
         let next = journal.next_record_id();
@@ -530,8 +582,8 @@ fn write_checkpoint(writer: &mut SourceWriter, watermark: JournalRecordId) -> an
     )?;
     writer.journal.reset()?;
     let mut live = writer.archive.live_blocks(&writer.checkpoint_dir)?;
-    writer.active.gps_store.live_pinned_blocks(&mut live)?;
-    writer.active.gps_store.blocks().collect_garbage(&live)?;
+    writer.active.sample_store.live_pinned_blocks(&mut live)?;
+    writer.active.sample_store.blocks().collect_garbage(&live)?;
     Ok(())
 }
 

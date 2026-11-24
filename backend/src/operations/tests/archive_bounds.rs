@@ -2,8 +2,10 @@ use super::*;
 use crate::geometry::Geom;
 use crate::operations::{
     active::ShapeBinding,
-    tests::support::series,
-    types::trip::{NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
+    native_types::NjtBus,
+    samples::{SampleSeries, SampleStore, SourceSampleSeries},
+    tests::support::{njt_sample, njt_series},
+    types::trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
 };
 use chrono::TimeZone;
 
@@ -13,12 +15,12 @@ fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
         &format!("bounded-{number}"),
         at.date_naive(),
     );
-    let mut gps = GpsSeries::default();
+    let mut samples = SampleSeries::<NjtBus>::default();
     for sample in 0..80 {
-        gps.insert(GpsSample {
+        samples.insert(njt_sample(GpsSample {
             observed_at: at + chrono::Duration::seconds(sample),
             point: geo::Point::new(-74.0 + number as f64 / 100.0, 40.0 + sample as f64 / 1000.0),
-        });
+        }));
     }
     ArchivedRun {
         trip: TripRun {
@@ -42,9 +44,10 @@ fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
             stop_sequence: 1,
             arrival: at,
             departure: at + chrono::Duration::minutes(1),
-            data: StopTimeData::NjtBus,
+            updated_at: at,
+            data: StopTimeData::NjtBus(BusStopTimeData::default()),
         }],
-        gps,
+        samples: SourceSampleSeries::NjtBus(samples),
         shapes: vec![ShapeBinding {
             provider_shape_id: "shape".into(),
             asset_id: ContentId::hash(b"asset"),
@@ -79,7 +82,7 @@ fn open(dir: &std::path::Path) -> ArchiveStore {
     ArchiveStore::open(
         dir.to_path_buf(),
         Source::NjtBus,
-        GpsStore::open(dir.join("blocks")).unwrap(),
+        SampleStore::open(dir.join("blocks")).unwrap(),
     )
     .unwrap()
 }
@@ -90,8 +93,8 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
     let mut store = open(&dir);
     let mut original = run(0, at);
-    original.gps = series(
-        &store.gps_store,
+    original.samples = njt_series(
+        &store.sample_store,
         (0..300).map(|offset| GpsSample {
             observed_at: at + chrono::Duration::seconds(offset),
             point: geo::Point::new(-74.0, 40.0 + offset as f64 / 1000.0),
@@ -122,17 +125,23 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         .remove(&id)
         .unwrap();
     assert_eq!(first.passenger.record, second.passenger.record);
-    let gps_store = store.gps_store.clone();
-    let gps_blocks = |gps: &GpsSeries| {
+    let sample_store = store.sample_store.clone();
+    let sample_blocks = |root: Option<&SampleRoot>| {
         let mut blocks = HashSet::new();
-        gps_store.live_blocks(gps, &mut blocks).unwrap();
+        sample_store.live_blocks_root(root, &mut blocks).unwrap();
         blocks
     };
-    assert_eq!(gps_blocks(&first.gps), gps_blocks(&second.gps));
-    original.gps.insert(GpsSample {
+    assert_eq!(
+        sample_blocks(first.samples.as_deref()),
+        sample_blocks(second.samples.as_deref())
+    );
+    let SourceSampleSeries::NjtBus(original_series) = &mut original.samples else {
+        panic!("expected NJT samples");
+    };
+    original_series.insert(njt_sample(GpsSample {
         observed_at: at + chrono::Duration::seconds(300),
         point: geo::Point::new(-73.0, 41.0),
-    });
+    }));
     store.append_batch(batch(vec![original.clone()])).unwrap();
     let third = store
         .load_head_page(&date)
@@ -142,8 +151,8 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         .remove(&id)
         .unwrap();
     assert_eq!(second.passenger.record, third.passenger.record);
-    let before = gps_blocks(&second.gps);
-    let after = gps_blocks(&third.gps);
+    let before = sample_blocks(second.samples.as_deref());
+    let after = sample_blocks(third.samples.as_deref());
     assert!(!before.is_disjoint(&after));
     assert_ne!(before, after);
     let selected = store
@@ -154,7 +163,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         .unwrap();
     assert_eq!(selected[&id].point, geo::Point::new(-73.0, 41.0));
     let pinned = store
-        .read_gps_window(
+        .read_sample_window(
             &baseline,
             at + chrono::Duration::seconds(299),
             at + chrono::Duration::seconds(300),
@@ -189,10 +198,13 @@ fn records_preserve_pinned_history_and_failed_publication() {
         .remove(&first_id)
         .unwrap();
     let mut replacement: Vec<_> = (0..4).map(|number| run(number, at)).collect();
-    replacement[0].gps.insert(GpsSample {
+    let SourceSampleSeries::NjtBus(first_samples) = &mut replacement[0].samples else {
+        panic!("expected NJT samples");
+    };
+    first_samples.insert(njt_sample(GpsSample {
         observed_at: at + chrono::Duration::seconds(90),
         point: geo::Point::new(-72.0, 42.0),
-    });
+    }));
     replacement[0].trip.updated_at = at + chrono::Duration::minutes(3);
     let expected = replacement.clone();
     store
@@ -215,9 +227,12 @@ fn records_preserve_pinned_history_and_failed_publication() {
         assert_eq!(actual.visits[0].arrival, expected.visits[0].arrival);
         assert_eq!(actual.shapes[0].asset_id, ContentId::hash(b"asset"));
         let samples = |run: &ArchivedRun| {
+            let SourceSampleSeries::NjtBus(series) = &run.samples else {
+                panic!("expected NJT samples");
+            };
             store
-                .gps_store
-                .all(&run.gps)
+                .sample_store
+                .all(series)
                 .unwrap()
                 .into_iter()
                 .map(|sample| (sample.observed_at, sample.point))
@@ -251,10 +266,13 @@ fn records_preserve_pinned_history_and_failed_publication() {
         geo::Point::new(-72.0, 42.0)
     );
     let prior = reopened.read_run_ref(&reference).unwrap();
+    let SourceSampleSeries::NjtBus(prior_series) = &prior.samples else {
+        panic!("expected NJT samples");
+    };
     assert_eq!(
         reopened
-            .gps_store
-            .all(&prior.gps)
+            .sample_store
+            .all(prior_series)
             .unwrap()
             .last()
             .unwrap()

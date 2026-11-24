@@ -9,7 +9,10 @@ use crate::operations::active::{
     runs_for_window,
 };
 use crate::operations::identity::RunId;
-use crate::operations::types::trip::{NjtBusData, StopTimeData, StopVisit, TripData, TripRun};
+use crate::operations::samples::SourceSampleSeries;
+use crate::operations::types::trip::{
+    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
+};
 use crate::source::Source;
 
 #[test]
@@ -18,7 +21,7 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
     let root = std::env::temp_dir().join(format!("ops-time-index-{}", uuid::Uuid::new_v4()));
     let mut state = ActiveState::new(
         Source::NjtBus,
-        crate::operations::gps::GpsStore::open(root.join("blocks")).unwrap(),
+        crate::operations::samples::SampleStore::open(root.join("blocks")).unwrap(),
     );
     let trips: Vec<_> = ["corrected", "untouched"]
         .into_iter()
@@ -44,7 +47,8 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
         stop_id: "STOP".into(),
         arrival: time,
         departure: time,
-        data: StopTimeData::NjtBus,
+        updated_at: at,
+        data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
     let shadows: HashMap<_, _> = trips
         .iter()
@@ -54,7 +58,7 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
                 ArchivedRun {
                     trip: trip.clone(),
                     visits: vec![visit(trip, at)],
-                    gps: Default::default(),
+                    samples: SourceSampleSeries::empty(Source::NjtBus),
                     shapes: vec![],
                     min_call: at,
                     max_call: at,

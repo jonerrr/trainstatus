@@ -6,7 +6,7 @@ use backend::{
         source::CollectedSnapshot,
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
-            trip::{MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
+            trip::{BusStopTimeData, MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
         },
     },
     source::Source,
@@ -41,7 +41,8 @@ fn collected_trip(route_id: &str, stop_ids: &[&str]) -> CollectedSnapshot {
                 stop_id: (*stop).into(),
                 arrival,
                 departure: arrival,
-                data: StopTimeData::MtaBus,
+                updated_at: now,
+                data: StopTimeData::MtaBus(BusStopTimeData::default()),
             }
         })
         .collect();

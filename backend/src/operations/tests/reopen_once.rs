@@ -15,7 +15,7 @@ use crate::{
         identity::RunRef,
         types::{
             position::{NjtBusPositionData, PositionData, VehicleObservation},
-            trip::{NjtBusData, StopTimeData, TripData},
+            trip::{BusStopTimeData, NjtBusData, StopTimeData, TripData},
         },
     },
 };
@@ -68,7 +68,8 @@ fn poll(at: DateTime<Utc>) -> CollectedSnapshot {
             stop_sequence: index as i32 + 1,
             arrival: at,
             departure: at,
-            data: StopTimeData::NjtBus,
+            updated_at: at,
+            data: StopTimeData::NjtBus(BusStopTimeData::default()),
         })
         .collect();
     CollectedSnapshot {
@@ -96,8 +97,8 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         .unwrap();
     {
         let mut writer = owner.sources[source.index()].lock().unwrap();
-        let gps = crate::operations::tests::support::series(
-            &writer.active.gps_store,
+        let samples = crate::operations::tests::support::njt_series(
+            &writer.active.sample_store,
             [GpsSample {
                 observed_at: at,
                 point: geo::Point::new(-74.0, 40.7),
@@ -110,7 +111,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
                 runs: vec![ArchivedRun {
                     trip: input.trips[0].0.clone(),
                     visits: input.trips[0].1.clone(),
-                    gps,
+                    samples,
                     shapes: vec![],
                     min_call: at,
                     max_call: at,
@@ -171,7 +172,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
     assert!(
         delta.runs.is_empty()
             && delta.positions.is_empty()
-            && delta.gps.is_empty()
+            && delta.samples.is_empty()
             && delta.seals.is_empty()
     );
     drop(owner);
@@ -219,8 +220,8 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         .unwrap();
     {
         let mut writer = owner.sources[source.index()].lock().unwrap();
-        let gps = crate::operations::tests::support::series(
-            &writer.active.gps_store,
+        let samples = crate::operations::tests::support::njt_series(
+            &writer.active.sample_store,
             [GpsSample {
                 observed_at: at,
                 point: geo::Point::new(-74.0, 40.7),
@@ -233,7 +234,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
                 runs: vec![ArchivedRun {
                     trip: input.trips[0].0.clone(),
                     visits: input.trips[0].1.clone(),
-                    gps,
+                    samples,
                     shapes: vec![],
                     min_call: at,
                     max_call: observed_at,

@@ -19,7 +19,7 @@ use crate::operations::{
     },
     types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::{NjtBusData, StopTimeData, TripData},
+        trip::{BusStopTimeData, NjtBusData, StopScheduleRelationship, StopTimeData, TripData},
     },
 };
 use crate::source::Source;
@@ -250,7 +250,12 @@ impl NjtBusRealtime {
                     stop_id,
                     arrival,
                     departure,
-                    data: StopTimeData::NjtBus,
+                    updated_at: trip.updated_at,
+                    data: StopTimeData::NjtBus(BusStopTimeData {
+                        schedule_relationship: StopScheduleRelationship::from_provider(
+                            st.schedule_relationship,
+                        ),
+                    }),
                 })
             })
             .collect();

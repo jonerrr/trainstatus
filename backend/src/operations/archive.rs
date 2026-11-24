@@ -1,9 +1,9 @@
 //! Immutable archive records with versioned service-date heads and a sealed manifest.
 
 use super::active::{ArchivedRun, RetainedDictionary};
-use super::gps::{GpsSeries, GpsStore};
-use super::history::GpsSample;
+use super::history::{GpsSample, ObservationSample};
 use super::identity::{RunId, partition_key};
+use super::samples::{SampleRoot, SampleStore, SourceSampleSeries};
 use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec::{read, write_atomic};
@@ -57,7 +57,8 @@ pub struct RunHeadEntry {
     route_id: String,
     passenger: HashedRecord,
     dictionary: RecordRef,
-    gps: GpsSeries,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    samples: Option<Arc<SampleRoot>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +114,7 @@ struct PassengerRecord {
 pub struct ArchiveStore {
     source: Source,
     blocks: BlockStore,
-    gps_store: GpsStore,
+    pub sample_store: SampleStore,
     manifest_path: PathBuf,
     manifest: Arc<ArchiveManifest>,
     roots: Arc<Mutex<Vec<Weak<ArchiveManifest>>>>,
@@ -171,8 +172,8 @@ impl ArchiveStore {
             let meta: super::checkpoint::SourceCheckpointMeta = read(&checkpoint)?;
             anyhow::ensure!(meta.source == self.source, "checkpoint source mismatch");
             live.extend(meta.runs.iter().map(|run| run.passenger.location.block));
-            for series in meta.gps.values() {
-                self.gps_store.live_blocks(series, &mut live)?;
+            for root in meta.samples.values() {
+                self.sample_store.live_blocks_root(Some(root), &mut live)?;
             }
         }
         let roots = {
@@ -189,7 +190,11 @@ impl ArchiveStore {
         Ok(live)
     }
 
-    pub fn open(archive_dir: PathBuf, source: Source, gps_store: GpsStore) -> anyhow::Result<Self> {
+    pub fn open(
+        archive_dir: PathBuf,
+        source: Source,
+        sample_store: SampleStore,
+    ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&archive_dir)?;
         let manifest_path = archive_dir.join("manifest.trst");
         let manifest: ArchiveManifest = if manifest_path.exists() {
@@ -207,10 +212,10 @@ impl ArchiveStore {
         );
         let manifest = Arc::new(manifest);
         let roots = Arc::new(Mutex::new(vec![Arc::downgrade(&manifest)]));
-        let blocks = gps_store.blocks().clone();
+        let blocks = sample_store.blocks().clone();
         Ok(Self {
             source,
-            gps_store,
+            sample_store,
             blocks,
             manifest_path,
             manifest,
@@ -384,12 +389,58 @@ impl ArchiveStore {
                 let Some(entry) = page.runs.get(&run_id) else {
                     continue;
                 };
-                if let Some(sample) = self.gps_store.latest(&entry.gps, at)? {
+                if let Some(sample) = self
+                    .sample_store
+                    .latest_anchor_sealed(entry.samples.as_deref(), at)?
+                {
                     anchors.insert(run_id, sample);
                 }
             }
         }
         Ok(anchors)
+    }
+
+    fn find_run_entry(
+        &self,
+        run_id: RunId,
+        partition_date: NaiveDate,
+    ) -> anyhow::Result<Option<RunHeadEntry>> {
+        let Some(page) =
+            self.load_selected_heads(&self.manifest, &partition_key(partition_date), |page| {
+                run_id >= page.first && run_id <= page.last
+            })?
+        else {
+            return Ok(None);
+        };
+        Ok(page.runs.get(&run_id).cloned())
+    }
+
+    /// Loads retained observation samples for one archived run in inclusive `[start, end]`.
+    pub fn load_run_samples(
+        &self,
+        run_id: RunId,
+        partition_date: NaiveDate,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        let Some(entry) = self.find_run_entry(run_id, partition_date)? else {
+            return Ok(Vec::new());
+        };
+        self.sample_store
+            .window_sealed(self.source, entry.samples.as_deref(), start, end)
+    }
+
+    /// Loads all retained observation samples for one archived run.
+    pub fn load_all_run_samples(
+        &self,
+        run_id: RunId,
+        partition_date: NaiveDate,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        let Some(entry) = self.find_run_entry(run_id, partition_date)? else {
+            return Ok(Vec::new());
+        };
+        self.sample_store
+            .all_sealed(self.source, entry.samples.as_deref())
     }
 
     pub fn append_batch(&mut self, batch: ArchiveBatch) -> anyhow::Result<()> {
@@ -405,22 +456,25 @@ impl ArchiveStore {
         if batch.runs.is_empty() {
             return Ok(());
         }
-        let mut gps: HashMap<_, _> = batch
+        anyhow::ensure!(batch.source == self.source, "archive source mismatch");
+        let sample_runs: Vec<_> = batch
             .runs
             .iter_mut()
-            .map(|run| (run.trip.id, Arc::new(std::mem::take(&mut run.gps))))
+            .map(|run| {
+                (
+                    run.trip.id,
+                    std::mem::replace(&mut run.samples, SourceSampleSeries::empty(self.source)),
+                )
+            })
             .collect();
-        for seal in self.gps_store.flush_tails(&gps)? {
-            self.gps_store.apply_seal(
-                Arc::make_mut(gps.get_mut(&seal.run).expect("retiring run exists")),
-                seal,
-            );
-        }
+        let mut sample_roots = self
+            .sample_store
+            .flush_source_tails(self.source, sample_runs)?;
         for run in &mut batch.runs {
-            run.gps = Arc::unwrap_or_clone(gps.remove(&run.trip.id).expect("retiring GPS exists"));
+            let root = sample_roots.remove(&run.trip.id).flatten();
+            run.samples = SourceSampleSeries::from_root(self.source, root);
         }
         let mut manifest_draft = (*self.manifest).clone();
-        anyhow::ensure!(batch.source == self.source, "archive source mismatch");
         let version = manifest_draft
             .sequence
             .checked_add(1)
@@ -474,7 +528,6 @@ impl ArchiveStore {
         for ((run, (date, passenger)), dictionary) in
             batch.runs.iter().zip(staged).zip(dictionary_refs)
         {
-            let gps = run.gps.clone();
             let entry = RunHeadEntry {
                 run_id: run.trip.id,
                 version,
@@ -484,7 +537,7 @@ impl ArchiveStore {
                 route_id: run.trip.route_id.clone(),
                 passenger: passenger.finish(&passenger_refs),
                 dictionary,
-                gps,
+                samples: run.samples.root().cloned(),
             };
             updates.entry(date).or_default().push(entry);
         }
@@ -661,7 +714,8 @@ impl ArchiveStore {
                 for entry in entries {
                     live.insert(entry.passenger.record.block);
                     live.insert(entry.dictionary.block);
-                    self.gps_store.live_blocks(&entry.gps, live)?;
+                    self.sample_store
+                        .live_blocks_root(entry.samples.as_deref(), live)?;
                 }
             }
             HeadNode::Branch(children) => {
@@ -774,7 +828,9 @@ impl ArchiveStore {
 
     fn read_passenger(&self, entry: &RunHeadEntry) -> anyhow::Result<ArchivedRun> {
         let record: PassengerRecord = self.blocks.read(&entry.passenger.record)?;
-        let mut run = record.run.into_archived(GpsSeries::default());
+        let mut run = record
+            .run
+            .into_archived(SourceSampleSeries::empty(self.source));
         run.min_call = record.min_call;
         run.max_call = record.max_call;
         anyhow::ensure!(
@@ -802,24 +858,27 @@ impl ArchiveStore {
     }
 
     /// Read baseline samples in an inclusive window without fetching unrelated chunks.
-    pub fn read_gps_window(
+    pub fn read_sample_window(
         &self,
         reference: &ArchiveRunRef,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> anyhow::Result<Vec<GpsSample>> {
+    ) -> anyhow::Result<Vec<ObservationSample>> {
         anyhow::ensure!(
             reference.source == self.source,
             "archive baseline source mismatch"
         );
-        anyhow::ensure!(start <= end, "invalid archive GPS window");
-        self.gps_store.window(&reference.head.gps, start, end)
+        anyhow::ensure!(start <= end, "invalid archive sample window");
+        self.sample_store
+            .window_sealed(self.source, reference.head.samples.as_deref(), start, end)
     }
 
     fn load_run(&self, entry: &RunHeadEntry) -> anyhow::Result<ArchivedRun> {
         let mut run = self.read_passenger(entry)?;
-        self.gps_store.validate_descriptor(&entry.gps)?;
-        run.gps = entry.gps.clone();
+        if let Some(root) = &entry.samples {
+            self.sample_store.validate_root(root)?;
+        }
+        run.samples = SourceSampleSeries::from_root(self.source, entry.samples.clone());
         Ok(run)
     }
 }

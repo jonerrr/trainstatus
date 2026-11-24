@@ -3,7 +3,7 @@ use super::super::{
     ingestor::IngestionChanges,
     types::{
         position::{MtaBusPositionData, PositionData},
-        trip::{MtaBusData, StopTimeData, TripData},
+        trip::{BusStopTimeData, MtaBusData, StopTimeData, SubwayStopStatus, TripData},
     },
 };
 use super::*;
@@ -39,7 +39,8 @@ fn call(trip: &TripRun, stop_sequence: i32, stop_id: &str, offset: i64) -> StopV
         stop_id: stop_id.into(),
         arrival: at(offset),
         departure: at(offset + 30),
-        data: StopTimeData::MtaBus,
+        updated_at: at(0),
+        data: StopTimeData::MtaBus(BusStopTimeData::default()),
     }
 }
 
@@ -263,8 +264,7 @@ fn subway_platform_assignments_follow_each_ordered_visit_including_repeated_stop
     let visit = |sequence, edges: Vec<&str>| {
         let mut visit = call(&train, sequence, "X", i64::from(sequence) * 60);
         visit.data = StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-            scheduled_track: None,
-            actual_track: None,
+            status: SubwayStopStatus::EnRoute,
             platform_edges: edges.into_iter().map(String::from).collect(),
         });
         visit

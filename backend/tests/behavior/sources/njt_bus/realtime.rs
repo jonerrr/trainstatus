@@ -2,7 +2,10 @@ use crate::support::fixture_root;
 use backend::{
     fixtures::{self, FixtureKind},
     network::{index::NetworkRevision, schedule::ScheduledTrip},
-    operations::source::CollectedSnapshot,
+    operations::{
+        source::CollectedSnapshot,
+        types::trip::{StopScheduleRelationship, StopTimeData},
+    },
     source::Source,
     sources::njt_bus::realtime::NjtBusRealtime,
 };
@@ -107,6 +110,12 @@ async fn realtime_infers_missing_service_date_from_schedule() {
     let prediction = &times[0];
     assert_eq!(prediction.stop_id, "31717");
     assert_eq!(prediction.arrival.timestamp(), 1_791_896_115);
+    assert_eq!(prediction.updated_at, trip.updated_at);
+    assert!(matches!(
+        prediction.data,
+        StopTimeData::NjtBus(data)
+            if data.schedule_relationship == StopScheduleRelationship::Scheduled
+    ));
     assert!(prediction.arrival <= prediction.departure);
     let position = snapshot
         .positions
@@ -143,6 +152,7 @@ async fn realtime_infers_missing_service_date_from_schedule() {
         assert!(!trip.original_id.is_empty());
         for stop_time in stop_times {
             assert_eq!(stop_time.trip_id, trip.id);
+            assert_eq!(stop_time.updated_at, trip.updated_at);
         }
     }
 }

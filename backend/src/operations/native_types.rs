@@ -8,15 +8,17 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::active::{ArchivedRun, ShapeBinding};
-use super::gps::GpsSeries;
 use super::identity::{RunId, RunRef};
+use super::samples::PointE7;
+use super::samples::{SampleSeries, SourceSampleSeries};
 use super::source::CollectedObservation;
 use super::types::position::{
-    MtaBusPositionData, MtaSubwayPositionData, NjtBusPositionData, PositionData, VehicleObservation,
+    MtaBusPositionData, MtaBusSampleData, MtaSubwayPositionData, MtaSubwaySampleData,
+    NjtBusPositionData, NjtBusSampleData, PositionData, SampleData, VehicleObservation,
 };
 use super::types::trip::{
-    MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, NjtBusData, StopTimeData, StopVisit,
-    TripData, TripRun,
+    BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, NjtBusData,
+    StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
 };
 use crate::geometry::Geom;
 use crate::source::Source;
@@ -25,8 +27,9 @@ use crate::source::Source;
 pub trait SourceSpec: Clone + Debug + PartialEq {
     const SOURCE: Source;
     type Trip: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
-    type Visit: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
+    type Visit: Clone + Debug + PartialEq + Serialize + DeserializeOwned + super::compact::Compact;
     type Position: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
+    type Sample: Clone + Debug + PartialEq + Serialize + DeserializeOwned + super::compact::Compact;
 
     fn trip_from_edge(data: TripData) -> Result<Self::Trip>;
     fn trip_into_edge(data: Self::Trip) -> TripData;
@@ -34,6 +37,14 @@ pub trait SourceSpec: Clone + Debug + PartialEq {
     fn visit_into_edge(data: Self::Visit) -> StopTimeData;
     fn position_from_edge(data: PositionData) -> Result<Self::Position>;
     fn position_into_edge(data: Self::Position) -> PositionData;
+    fn sample_from_observation(
+        observation: &Observation<Self>,
+        trip: Option<&Self::Trip>,
+    ) -> Self::Sample;
+    fn sample_from_edge(data: SampleData) -> Result<Self::Sample>;
+    fn sample_into_edge(data: Self::Sample) -> SampleData;
+    fn series_from_edge(series: SourceSampleSeries) -> Result<SampleSeries<Self>>;
+    fn series_into_edge(series: SampleSeries<Self>) -> SourceSampleSeries;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,14 +54,52 @@ pub struct MtaSubway;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NjtBus;
 
+fn mta_bus_sample(
+    observation: &Observation<MtaBus>,
+    trip: Option<&MtaBusData>,
+) -> MtaBusSampleData {
+    MtaBusSampleData {
+        deviation: trip.and_then(|data| data.deviation),
+        bearing: observation.data.bearing,
+        passengers: observation.data.passengers,
+        capacity: observation.data.capacity,
+        status: observation.data.status.clone(),
+        phase: observation.data.phase.clone(),
+    }
+}
+
+fn mta_subway_sample(
+    observation: &Observation<MtaSubway>,
+    _trip: Option<&MtaSubwayTripData>,
+) -> MtaSubwaySampleData {
+    MtaSubwaySampleData {
+        assigned: observation.data.assigned,
+        status: observation
+            .data
+            .status
+            .as_deref()
+            .map(SubwayStopStatus::from_provider),
+    }
+}
+
+fn njt_bus_sample(
+    observation: &Observation<NjtBus>,
+    trip: Option<&NjtBusData>,
+) -> NjtBusSampleData {
+    NjtBusSampleData {
+        deviation: trip.and_then(|data| data.deviation),
+        occupancy_status: observation.data.occupancy_status,
+    }
+}
+
 macro_rules! source_spec {
-    ($marker:ident, $source:ident, $trip:ty, $visit:ty, $position:ty,
-     $visit_pattern:pat => $visit_value:expr, $visit_arg:ident => $visit_edge:expr) => {
+    ($marker:ident, $source:ident, $trip:ty, $visit:ty, $position:ty, $sample:ty, $sample_fn:ident) => {
         impl SourceSpec for $marker {
             const SOURCE: Source = Source::$source;
             type Trip = $trip;
             type Visit = $visit;
             type Position = $position;
+            type Sample = $sample;
 
             fn trip_from_edge(data: TripData) -> Result<Self::Trip> {
                 match data {
@@ -67,7 +116,7 @@ macro_rules! source_spec {
             }
             fn visit_from_edge(data: StopTimeData) -> Result<Self::Visit> {
                 match data {
-                    $visit_pattern => Ok($visit_value),
+                    StopTimeData::$source(value) => Ok(value),
                     other => bail!(
                         "expected {} visit data, got {}",
                         Self::SOURCE,
@@ -75,8 +124,8 @@ macro_rules! source_spec {
                     ),
                 }
             }
-            fn visit_into_edge($visit_arg: Self::Visit) -> StopTimeData {
-                $visit_edge
+            fn visit_into_edge(data: Self::Visit) -> StopTimeData {
+                StopTimeData::$source(data)
             }
             fn position_from_edge(data: PositionData) -> Result<Self::Position> {
                 match data {
@@ -91,16 +140,69 @@ macro_rules! source_spec {
             fn position_into_edge(data: Self::Position) -> PositionData {
                 PositionData::$source(data)
             }
+            fn sample_from_observation(
+                observation: &Observation<Self>,
+                trip: Option<&Self::Trip>,
+            ) -> Self::Sample {
+                $sample_fn(observation, trip)
+            }
+            fn sample_from_edge(data: SampleData) -> Result<Self::Sample> {
+                match data {
+                    SampleData::$source(value) => Ok(value),
+                    other => bail!(
+                        "expected {} sample data, got {}",
+                        Self::SOURCE,
+                        other.source()
+                    ),
+                }
+            }
+            fn sample_into_edge(data: Self::Sample) -> SampleData {
+                SampleData::$source(data)
+            }
+            fn series_from_edge(series: SourceSampleSeries) -> Result<SampleSeries<Self>> {
+                match series {
+                    SourceSampleSeries::$source(value) => Ok(value),
+                    other => bail!(
+                        "expected {} sample series, got {}",
+                        Self::SOURCE,
+                        other.source()
+                    ),
+                }
+            }
+            fn series_into_edge(series: SampleSeries<Self>) -> SourceSampleSeries {
+                SourceSampleSeries::$source(series)
+            }
         }
     };
 }
 
-source_spec!(MtaBus, MtaBus, MtaBusData, (), MtaBusPositionData,
-    StopTimeData::MtaBus => (), _data => StopTimeData::MtaBus);
-source_spec!(MtaSubway, MtaSubway, MtaSubwayTripData, MtaSubwayStopTimeData, MtaSubwayPositionData,
-    StopTimeData::MtaSubway(value) => value, data => StopTimeData::MtaSubway(data));
-source_spec!(NjtBus, NjtBus, NjtBusData, (), NjtBusPositionData,
-    StopTimeData::NjtBus => (), _data => StopTimeData::NjtBus);
+source_spec!(
+    MtaBus,
+    MtaBus,
+    MtaBusData,
+    BusStopTimeData,
+    MtaBusPositionData,
+    MtaBusSampleData,
+    mta_bus_sample
+);
+source_spec!(
+    MtaSubway,
+    MtaSubway,
+    MtaSubwayTripData,
+    MtaSubwayStopTimeData,
+    MtaSubwayPositionData,
+    MtaSubwaySampleData,
+    mta_subway_sample
+);
+source_spec!(
+    NjtBus,
+    NjtBus,
+    NjtBusData,
+    BusStopTimeData,
+    NjtBusPositionData,
+    NjtBusSampleData,
+    njt_bus_sample
+);
 
 /// Mutable passenger metadata; the immutable run key lives on its aggregate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -235,7 +337,7 @@ impl<S: SourceSpec> Run<S> {
     pub fn from_archived(archived: &ArchivedRun) -> Result<Self> {
         let mut run = Self::from_trip(archived.trip.clone())?;
         for visit in &archived.visits {
-            let visit = Visit::<S>::from_edge(visit.clone(), run.id)?;
+            let visit = Visit::<S>::from_edge(visit.clone(), run.id, archived.trip.updated_at)?;
             ensure!(
                 run.visits.insert(visit.stop_sequence, visit).is_none(),
                 "duplicate visit sequence"
@@ -311,11 +413,11 @@ impl PassengerRecord {
         }
     }
 
-    pub fn into_archived(self, gps: GpsSeries) -> ArchivedRun {
+    pub fn into_archived(self, samples: SourceSampleSeries) -> ArchivedRun {
         match self {
-            Self::MtaBus(run) => passenger_into_archived(run, gps),
-            Self::MtaSubway(run) => passenger_into_archived(run, gps),
-            Self::NjtBus(run) => passenger_into_archived(run, gps),
+            Self::MtaBus(run) => passenger_into_archived(run, samples),
+            Self::MtaSubway(run) => passenger_into_archived(run, samples),
+            Self::NjtBus(run) => passenger_into_archived(run, samples),
         }
     }
 }
@@ -324,16 +426,20 @@ fn passenger_from_archived<S: SourceSpec>(archived: &ArchivedRun) -> Result<Run<
     Run::from_archived(archived)
 }
 
-fn passenger_into_archived<S: SourceSpec>(mut run: Run<S>, gps: GpsSeries) -> ArchivedRun {
+fn passenger_into_archived<S: SourceSpec>(
+    mut run: Run<S>,
+    samples: SourceSampleSeries,
+) -> ArchivedRun {
     run.refresh_bounds();
     let (min_call, max_call) = run.bounds.map_or(
         (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MIN_UTC),
         |bounds| (bounds.min_call, bounds.max_call),
     );
     let id = run.id;
+    let run_updated_at = run.metadata.updated_at;
     let visits = std::mem::take(&mut run.visits)
         .into_values()
-        .map(|visit| visit.into_edge(id))
+        .map(|visit| visit.into_edge(id, run_updated_at))
         .collect();
     let ids = run.geometry.provider_ids().map(str::to_owned).collect();
     let shapes = match run.geometry {
@@ -343,11 +449,37 @@ fn passenger_into_archived<S: SourceSpec>(mut run: Run<S>, gps: GpsSeries) -> Ar
     ArchivedRun {
         trip: run.metadata.into_trip(id, ids),
         visits,
-        gps,
+        samples,
         shapes,
         min_call,
         max_call,
     }
+}
+
+/// Freezes `last_seen_at` on a visit omitted from the current poll without rewriting the visit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenVisit {
+    pub stop_sequence: i32,
+    #[serde(with = "chrono::serde::ts_microseconds")]
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Historical vehicle telemetry and GPS sample linked to one run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "S::Sample: Serialize",
+    deserialize = "S::Sample: DeserializeOwned"
+))]
+pub struct RunSample<S: SourceSpec> {
+    #[serde(with = "chrono::serde::ts_microseconds")]
+    pub observed_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<PointE7>,
+    pub vehicle_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<String>,
+    #[serde(with = "super::compact")]
+    pub data: S::Sample,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -362,11 +494,22 @@ pub struct Visit<S: SourceSpec> {
     pub arrival: DateTime<Utc>,
     #[serde(with = "chrono::serde::ts_microseconds")]
     pub departure: DateTime<Utc>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "chrono::serde::ts_microseconds_option"
+    )]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(with = "super::compact")]
     pub data: S::Visit,
 }
 
 impl<S: SourceSpec> Visit<S> {
-    pub fn from_edge(visit: StopVisit, parent: RunId) -> Result<Self> {
+    pub fn from_edge(
+        visit: StopVisit,
+        parent: RunId,
+        run_updated_at: DateTime<Utc>,
+    ) -> Result<Self> {
         if visit.trip_id != parent {
             bail!("visit belongs to a different run");
         }
@@ -375,17 +518,19 @@ impl<S: SourceSpec> Visit<S> {
             stop_id: visit.stop_id,
             arrival: visit.arrival,
             departure: visit.departure,
+            last_seen_at: (visit.updated_at != run_updated_at).then_some(visit.updated_at),
             data: S::visit_from_edge(visit.data)?,
         })
     }
 
-    pub fn into_edge(self, parent: RunId) -> StopVisit {
+    pub fn into_edge(self, parent: RunId, run_updated_at: DateTime<Utc>) -> StopVisit {
         StopVisit {
             trip_id: parent,
             stop_sequence: self.stop_sequence,
             stop_id: self.stop_id,
             arrival: self.arrival,
             departure: self.departure,
+            updated_at: self.last_seen_at.unwrap_or(run_updated_at),
             data: S::visit_into_edge(self.data),
         }
     }

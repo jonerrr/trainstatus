@@ -9,8 +9,8 @@ use backend::{
         identity::RunId,
         source::CollectedSnapshot,
         types::trip::{
-            Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, NjtBusData,
-            StopTimeData, StopVisit, TripData, TripRun,
+            BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+            NjtBusData, StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
         },
     },
     source::Source,
@@ -37,8 +37,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 consist_cars: vec![],
             }),
             StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                scheduled_track: None,
-                actual_track: None,
+                status: SubwayStopStatus::EnRoute,
                 platform_edges: vec![],
             }),
         ),
@@ -46,7 +45,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
             super::mta_bus_dataset(),
             "B94",
             TripData::MtaBus(MtaBusData { deviation: None }),
-            StopTimeData::MtaBus,
+            StopTimeData::MtaBus(BusStopTimeData::default()),
         ),
         Source::NjtBus => (
             super::njt_bus_dataset(),
@@ -55,7 +54,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 deviation: None,
                 headsign: "Terminal".into(),
             }),
-            StopTimeData::NjtBus,
+            StopTimeData::NjtBus(BusStopTimeData::default()),
         ),
     };
     // Keep captured source metadata, but use a small matched path and two stops so
@@ -105,6 +104,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 stop_id: stop_id.clone(),
                 arrival: now + Duration::seconds(30 + i as i64 * 180),
                 departure: now + Duration::seconds(40 + i as i64 * 180),
+                updated_at: now,
                 data: stop_data.clone(),
             }
         })

@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     active::ActiveState,
-    gps::{GpsSeries, GpsStore},
     identity::RunId,
     native_state::{SourceState, State},
-    native_types::{Observation, Run, SourceSpec},
+    native_types::{MtaBus, MtaSubway, NjtBus, Observation, Run, SourceSpec},
+    samples::{SamplePageCodec, SampleRoot, SampleSeries, SampleStore},
 };
 use crate::{
     source::Source,
@@ -41,7 +41,7 @@ pub struct SourceCheckpointMeta {
     #[serde(with = "chrono::serde::ts_microseconds")]
     pub checkpointed_at: DateTime<Utc>,
     pub runs: Vec<RunRecords>,
-    pub gps: HashMap<RunId, Arc<GpsSeries>>,
+    pub samples: HashMap<RunId, Arc<SampleRoot>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,10 +103,10 @@ pub struct CheckpointHead {
 pub fn load_active(
     checkpoint_dir: &Path,
     source: Source,
-    gps_store: GpsStore,
+    sample_store: SampleStore,
 ) -> anyhow::Result<LoadedCheckpoint> {
-    let blocks = gps_store.blocks().clone();
-    let mut active = ActiveState::new(source, gps_store);
+    let blocks = sample_store.blocks().clone();
+    let mut active = ActiveState::new(source, sample_store);
     let manifest_path = checkpoint_dir.join(MANIFEST_NAME);
     if !manifest_path.exists() {
         return Ok(LoadedCheckpoint { active, head: None });
@@ -114,14 +114,19 @@ pub fn load_active(
     let meta: SourceCheckpointMeta = read(&manifest_path)?;
     anyhow::ensure!(meta.source == source, "checkpoint source mismatch");
     let global = generation_dir(checkpoint_dir, meta.generation).join(GLOBAL);
-    for (id, series) in meta.gps {
-        active.gps_store.validate_descriptor(&series)?;
-        active.gps_by_run.insert(id, series);
+    for root in meta.samples.values() {
+        active.sample_store.validate_root(root)?;
     }
     match &mut active.state {
-        SourceState::MtaBus(state) => load_source(state, &blocks, meta.runs, &global)?,
-        SourceState::MtaSubway(state) => load_source(state, &blocks, meta.runs, &global)?,
-        SourceState::NjtBus(state) => load_source(state, &blocks, meta.runs, &global)?,
+        SourceState::MtaBus(state) => {
+            load_source(state, &blocks, meta.runs, meta.samples, &global)?
+        }
+        SourceState::MtaSubway(state) => {
+            load_source(state, &blocks, meta.runs, meta.samples, &global)?
+        }
+        SourceState::NjtBus(state) => {
+            load_source(state, &blocks, meta.runs, meta.samples, &global)?
+        }
     };
     Ok(LoadedCheckpoint {
         active,
@@ -131,6 +136,35 @@ pub fn load_active(
             checkpointed_at: meta.checkpointed_at,
         }),
     })
+}
+
+enum SealedSamples {
+    MtaBus(HashMap<RunId, Arc<SampleSeries<MtaBus>>>),
+    MtaSubway(HashMap<RunId, Arc<SampleSeries<MtaSubway>>>),
+    NjtBus(HashMap<RunId, Arc<SampleSeries<NjtBus>>>),
+}
+
+struct FlushedCheckpointSamples<S: SamplePageCodec> {
+    series: HashMap<RunId, Arc<SampleSeries<S>>>,
+    roots: HashMap<RunId, Arc<SampleRoot>>,
+}
+
+fn flush_checkpoint_samples<S: SamplePageCodec>(
+    state: &State<S>,
+    store: &SampleStore,
+) -> anyhow::Result<FlushedCheckpointSamples<S>> {
+    let mut series = state.samples.clone();
+    for seal in store.flush_tails(&series)? {
+        store.apply_seal(
+            Arc::make_mut(series.get_mut(&seal.run).expect("prepared tail exists")),
+            seal,
+        );
+    }
+    let roots = series
+        .iter()
+        .filter_map(|(&id, entry)| entry.root.as_ref().map(|root| (id, Arc::clone(root))))
+        .collect();
+    Ok(FlushedCheckpointSamples { series, roots })
 }
 
 pub fn write_active(
@@ -156,27 +190,30 @@ pub fn write_active(
         std::fs::remove_dir_all(&directory)?;
     }
     create_dir_durable(&directory)?;
-    let blocks = active.gps_store.blocks();
+    let blocks = active.sample_store.blocks();
     let previous_runs: HashMap<_, _> = previous
         .as_ref()
         .map(|meta| meta.runs.iter().map(|run| (run.id, run)).collect())
         .unwrap_or_default();
-    let mut gps = active.gps_by_run.clone();
-    for seal in active.gps_store.flush_tails(&gps)? {
-        active.gps_store.apply_seal(
-            Arc::make_mut(gps.get_mut(&seal.run).expect("prepared tail exists")),
-            seal,
-        );
-    }
-    let runs = match &active.state {
+    let (runs, sealed_samples, sample_roots) = match &active.state {
         SourceState::MtaBus(state) => {
-            write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?
+            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
+            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
+            (runs, SealedSamples::MtaBus(flushed.series), flushed.roots)
         }
         SourceState::MtaSubway(state) => {
-            write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?
+            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
+            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
+            (
+                runs,
+                SealedSamples::MtaSubway(flushed.series),
+                flushed.roots,
+            )
         }
         SourceState::NjtBus(state) => {
-            write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?
+            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
+            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
+            (runs, SealedSamples::NjtBus(flushed.series), flushed.roots)
         }
     };
     let meta = SourceCheckpointMeta {
@@ -186,10 +223,17 @@ pub fn write_active(
         archive_manifest_seq,
         checkpointed_at,
         runs,
-        gps,
+        samples: sample_roots,
     };
     write_atomic(&manifest_path, &meta)?;
-    active.gps_by_run = meta.gps;
+    match (&mut active.state, sealed_samples) {
+        (SourceState::MtaBus(state), SealedSamples::MtaBus(samples)) => state.samples = samples,
+        (SourceState::MtaSubway(state), SealedSamples::MtaSubway(samples)) => {
+            state.samples = samples
+        }
+        (SourceState::NjtBus(state), SealedSamples::NjtBus(samples)) => state.samples = samples,
+        _ => unreachable!("checkpoint sample source matched active state"),
+    }
     if let Err(error) = prune_generations(checkpoint_dir, generation) {
         tracing::warn!(%error, "checkpoint generation cleanup failed");
     }
@@ -200,8 +244,14 @@ fn load_source<S: SourceSpec>(
     state: &mut State<S>,
     blocks: &BlockStore,
     records: Vec<RunRecords>,
+    samples: HashMap<RunId, Arc<SampleRoot>>,
     global_path: &Path,
 ) -> anyhow::Result<()> {
+    for (id, root) in samples {
+        state
+            .samples
+            .insert(id, Arc::new(SampleSeries::from_root(Some(root))));
+    }
     for record in records {
         let run: Run<S> = blocks.read(&record.passenger.location)?;
         anyhow::ensure!(run.id == record.id, "checkpoint run identity mismatch");

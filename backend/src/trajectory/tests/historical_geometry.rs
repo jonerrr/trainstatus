@@ -9,7 +9,9 @@ use crate::{
         index::IndexedStop,
         types::stop::{CompassDirection, MtaBusStopData, StopData},
     },
-    operations::types::trip::{MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
+    operations::types::trip::{
+        BusStopTimeData, MtaBusData, StopTimeData, StopVisit, TripData, TripRun,
+    },
     source::Source,
 };
 
@@ -34,7 +36,8 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         stop_sequence: 7,
         arrival: at,
         departure: at,
-        data: StopTimeData::MtaBus,
+        updated_at: at,
+        data: StopTimeData::MtaBus(BusStopTimeData::default()),
     }];
     let mut stops = HashMap::from([(
         "relocated".into(),
@@ -143,7 +146,8 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
             stop_sequence: seq,
             arrival: at + chrono::Duration::seconds(seconds),
             departure: at + chrono::Duration::seconds(seconds),
-            data: StopTimeData::MtaBus,
+            updated_at: at,
+            data: StopTimeData::MtaBus(BusStopTimeData::default()),
         })
         .collect();
     let cache = TrajectoryCache::new();

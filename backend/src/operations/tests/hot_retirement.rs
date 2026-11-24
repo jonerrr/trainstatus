@@ -2,8 +2,11 @@ use crate::operations::active::{
     ArchivedRun, apply_archived_shadow, drop_run, prune_stale_positions, runs_for_window,
 };
 use crate::operations::identity::{RunId, RunRef};
+use crate::operations::samples::SourceSampleSeries;
 use crate::operations::types::position::{NjtBusPositionData, PositionData, VehicleObservation};
-use crate::operations::types::trip::{NjtBusData, StopTimeData, StopVisit, TripData, TripRun};
+use crate::operations::types::trip::{
+    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
+};
 use crate::source::Source;
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::HashMap;
@@ -32,9 +35,10 @@ fn archived_run(provider: &str, at: DateTime<Utc>) -> ArchivedRun {
             stop_id: "STOP".into(),
             arrival: at,
             departure: at,
-            data: StopTimeData::NjtBus,
+            updated_at: at,
+            data: StopTimeData::NjtBus(BusStopTimeData::default()),
         }],
-        gps: Default::default(),
+        samples: SourceSampleSeries::empty(Source::NjtBus),
         shapes: vec![],
         min_call: at,
         max_call: at,

@@ -1049,8 +1049,11 @@ async fn verify_captured_gps(local: &LocalApplication) -> anyhow::Result<()> {
             .anchors
             .get(&id)
             .context("captured GPS must survive crash recovery")?;
+        let expected_point = backend::operations::samples::PointE7::from_point(expected.point)
+            .context("captured GPS point outside WGS84 bounds")?
+            .to_point();
         anyhow::ensure!(
-            actual.observed_at == expected.observed_at && actual.point == expected.point,
+            actual.observed_at == expected.observed_at && actual.point == expected_point,
             "{source} recovered anchor must preserve the captured observation time and coordinates"
         );
         drop(retained);

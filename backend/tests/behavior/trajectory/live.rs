@@ -13,8 +13,8 @@ use backend::{
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
             trip::{
-                Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
-                StopVisit, TripData, TripRun,
+                BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+                StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
             },
         },
     },
@@ -68,7 +68,8 @@ fn fixture() -> SourceSnapshot {
                 stop_id: (*stop).into(),
                 arrival: now + Duration::seconds(i as i64 * 180),
                 departure: now + Duration::seconds(i as i64 * 180),
-                data: StopTimeData::MtaBus,
+                updated_at: now,
+                data: StopTimeData::MtaBus(BusStopTimeData::default()),
             })
             .collect(),
         positions: vec![VehicleObservation {
@@ -316,9 +317,9 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
             stop_id: (*id).into(),
             arrival: now + Duration::seconds(i as i64 * 180),
             departure: now + Duration::seconds(i as i64 * 180 + 30),
+            updated_at: now,
             data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                scheduled_track: None,
-                actual_track: None,
+                status: SubwayStopStatus::EnRoute,
                 platform_edges: vec!["pinned-edge".into()],
             }),
         })
