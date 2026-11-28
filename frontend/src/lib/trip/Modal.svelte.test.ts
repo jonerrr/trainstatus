@@ -110,11 +110,11 @@ test('shows three same-direction subway connections without expanding the transf
 			],
 			stops: ['a'],
 			calls: {
-				trip: [0, 1],
+				call_offsets: [0, 1, 2],
+				base_time: 0,
 				stop: [0, 0],
 				sequence: [0, 0],
-				arrival: [chartNow / 1000 + 300, chartNow / 1000 + 240],
-				departure: [chartNow / 1000 + 300, chartNow / 1000 + 240]
+				arrival: [chartNow / 1000 + 300, chartNow / 1000 + 240]
 			}
 		};
 	}
@@ -154,10 +154,13 @@ for (const empty of ['zero calls', 'all arrivals passed'] as const) {
 		const fixture = chartFixture('njt_bus', 0, [['a']]);
 		const calls = fixture.service.routes['4'].calls;
 		if (empty === 'zero calls') {
-			for (const column of Object.values(calls)) if (column) column.length = 0;
+			calls.call_offsets = [0, 0];
+			calls.stop = [];
+			calls.sequence = [];
+			calls.arrival = [];
 		} else {
 			calls.arrival = [chartNow / 1000 - 90];
-			calls.departure = [chartNow / 1000 - 60];
+			calls.dwell = [30];
 		}
 		const data = fixtureTransitData({
 			catalogs: { njt_bus: fixture.catalog },
@@ -208,11 +211,11 @@ test('repeated stop visits select one pinned preview with their own arrival time
 		],
 		stops: ['a'],
 		calls: {
-			trip: [0, 1],
+			call_offsets: [0, 1, 2],
+			base_time: 0,
 			stop: [0, 0],
 			sequence: [0, 0],
-			arrival: [chartNow / 1000 + 120, chartNow / 1000 + 240],
-			departure: [chartNow / 1000 + 120, chartNow / 1000 + 240]
+			arrival: [chartNow / 1000 + 120, chartNow / 1000 + 240]
 		}
 	};
 	const data = fixtureTransitData({
@@ -265,7 +268,7 @@ function exitFixture() {
 	fixture.service.routes.X = {
 		trips: [],
 		stops: [],
-		calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+		calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 	};
 	trip.data.consist = { car_count: 8, car_length_feet: 60 };
 	stop.data.platform_edges = [0, 120].map((positionFt, i) => ({
@@ -387,11 +390,11 @@ test('transfer car nodes preview matching access points while rows navigate, and
 		trips: [{ ...f.trips[0], id: 'connecting-trip' }],
 		stops: ['a'],
 		calls: {
-			trip: [0],
+			call_offsets: [0, 1],
+			base_time: 0,
 			stop: [0],
 			sequence: [0],
 			arrival: [chartNow / 1000 + 300],
-			departure: [chartNow / 1000 + 300],
 			platform_edges: [['destination-edge']]
 		}
 	};

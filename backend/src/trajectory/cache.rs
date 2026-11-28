@@ -84,6 +84,18 @@ impl TrajectoryCache {
             })
     }
 
+    pub async fn get_shape_by_key(
+        &self,
+        source: Source,
+        shape_key: &str,
+    ) -> Option<Arc<ShapeGeometry>> {
+        let key = ShapeKey {
+            source,
+            shape_key: shape_key.to_owned(),
+        };
+        self.shape_geom.get(&key).await
+    }
+
     pub async fn get_shape_geometry(
         &self,
         source: Source,

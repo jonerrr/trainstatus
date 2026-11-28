@@ -445,6 +445,19 @@ impl HotSampleSeries {
         }
     }
 
+    /// Reads the latest full observation sample in `[at - 5 min, at]`.
+    pub fn latest_observation(
+        &self,
+        store: &SampleStore,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ObservationSample>> {
+        match self {
+            Self::MtaBus(series) => store.latest_observation(series, at),
+            Self::MtaSubway(series) => store.latest_observation(series, at),
+            Self::NjtBus(series) => store.latest_observation(series, at),
+        }
+    }
+
     /// Reads all observation samples retained in this hot series.
     pub fn all(&self, store: &SampleStore) -> Result<Vec<ObservationSample>> {
         match self {

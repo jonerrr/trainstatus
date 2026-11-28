@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -7,11 +9,13 @@ use super::{
     calculator::{TrajectoryCalculator, compute_trajectory_async},
     derive::TrajectoryDeriver,
     history::load_historical_inputs,
-    render_units::expand_render_units,
-    types::{HotSnapshot, TrajectoryConfig},
+    render_units::build_trip_render,
+    shape_store,
+    types::{HotSnapshot, TrajectoryConfig, TrajectoryShape},
 };
 use crate::operations::{history::History, ingestor::SourceSnapshot};
 use crate::source::Source;
+use crate::storage::store::Storage;
 use crate::telemetry::metrics::{self, TrajectorySummary};
 
 /// Owns live publication and historical derivation behind one read interface.
@@ -21,17 +25,19 @@ pub struct TrajectoryService {
     calculator: Arc<TrajectoryCalculator>,
     history: History,
     deriver: TrajectoryDeriver,
+    shape_root: PathBuf,
 }
 impl TrajectoryService {
-    pub fn new(history: History) -> Self {
+    pub fn open(history: History, storage: &Storage) -> anyhow::Result<Self> {
         let cache = Arc::new(TrajectoryCache::new());
         let calculator = Arc::new(TrajectoryCalculator::new());
-        Self {
+        Ok(Self {
             history,
             deriver: TrajectoryDeriver::new(calculator.clone(), cache.clone()),
             cache,
             calculator,
-        }
+            shape_root: storage.directory("trajectory")?,
+        })
     }
     pub async fn derive(&self, snapshot: Arc<SourceSnapshot>) -> anyhow::Result<HotSnapshot> {
         self.deriver.derive(snapshot).await
@@ -39,7 +45,7 @@ impl TrajectoryService {
     pub async fn publish_live(&self, source: Source, snapshot: HotSnapshot) {
         let summary = metrics::metrics().map(|_| TrajectorySummary {
             plans: snapshot.plans.len(),
-            render_units: snapshot.render_units.len(),
+            render_units: snapshot.render_unit_count(),
             committed_at: snapshot.committed_at,
         });
         self.cache.set_hot(source, snapshot).await;
@@ -51,17 +57,56 @@ impl TrajectoryService {
         &self,
         source: Source,
         at: Option<DateTime<Utc>>,
-    ) -> anyhow::Result<Arc<HotSnapshot>> {
+    ) -> anyhow::Result<Option<Arc<HotSnapshot>>> {
         let Some(at) = at else {
-            return Ok(self
-                .cache
-                .get_hot(source)
-                .await
-                .unwrap_or_else(|| Arc::new(HotSnapshot::empty())));
+            return Ok(self.cache.get_hot(source).await);
         };
-        self.cache
-            .get_historical_with(source, at, self.derive_historical(source, at))
-            .await
+        Ok(Some(
+            self.cache
+                .get_historical_with(source, at, self.derive_historical(source, at))
+                .await?,
+        ))
+    }
+
+    pub async fn shapes(
+        &self,
+        source: Source,
+        keys: &[String],
+    ) -> anyhow::Result<BTreeMap<String, Arc<TrajectoryShape>>> {
+        let mut found = BTreeMap::new();
+        let mut missing = Vec::new();
+        for key in keys {
+            if let Some(geom) = self.cache.get_shape_by_key(source, key).await {
+                found.insert(key.clone(), geom.path.clone());
+            } else {
+                missing.push(key.as_str());
+            }
+        }
+        if !missing.is_empty()
+            && let Some(hot) = self.cache.get_hot(source).await
+        {
+            for trip in &hot.trips {
+                let shape = &trip.trajectory.shape;
+                if missing.contains(&shape.key.as_str()) {
+                    found
+                        .entry(shape.key.clone())
+                        .or_insert_with(|| shape.clone());
+                }
+            }
+        }
+        let missing: Vec<_> = missing
+            .into_iter()
+            .filter(|key| !found.contains_key(*key))
+            .map(str::to_owned)
+            .collect();
+        if !missing.is_empty() {
+            let root = self.shape_root.clone();
+            found.extend(
+                tokio::task::spawn_blocking(move || shape_store::load(&root, source, missing))
+                    .await??,
+            );
+        }
+        Ok(found)
     }
 
     async fn derive_historical(
@@ -97,23 +142,22 @@ impl TrajectoryService {
                             return None;
                         }
                     };
-                    let units = expand_render_units(source, &snapshot, &computed.trajectory);
-                    Some(units)
+                    Some(build_trip_render(source, &snapshot, &computed.trajectory))
                 }
             })
             .collect();
 
-        let results: Vec<_> = futures::future::join_all(futures)
+        let trips: Vec<_> = futures::future::join_all(futures)
             .await
             .into_iter()
             .flatten()
             .collect();
 
-        let mut render_units = std::collections::HashMap::new();
-        for unit in results.into_iter().flatten() {
-            render_units.insert(unit.render_unit_id.clone(), unit);
-        }
-
-        Ok(Arc::new(HotSnapshot::historical_from(render_units)))
+        let snapshot = Arc::new(HotSnapshot::historical_from(trips));
+        let root = self.shape_root.clone();
+        let retained = snapshot.clone();
+        tokio::task::spawn_blocking(move || shape_store::retain(&root, source, &retained))
+            .await??;
+        Ok(snapshot)
     }
 }

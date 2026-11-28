@@ -41,10 +41,11 @@ pub struct RetainedGeometry {
     pub shapes: ShapeIndex,
 }
 
-/// All visits for eligible runs, materialized from one consistent owner read.
+/// All visits and observation anchors for eligible runs, materialized from one consistent owner read.
 pub struct RetainedService {
     pub trips: Vec<TripRun>,
     pub stop_times: Vec<StopVisit>,
+    pub anchors: HashMap<RunId, ObservationSample>,
 }
 
 /// Passenger inputs plus the geometry needed to render their trajectories.

@@ -79,6 +79,18 @@ export type ApiAlertEntity = {
 	stop_id?: string | null;
 };
 
+export type ApiObservationSample = {
+	data: SampleData;
+	lat?: number | null;
+	lon?: number | null;
+	/**
+	 * Sample observation time in Unix seconds.
+	 */
+	observed_at: number;
+	stop_id?: string | null;
+	vehicle_id: string;
+};
+
 export type Borough = 'brooklyn' | 'queens' | 'bronx' | 'staten_island' | 'manhattan';
 
 /**
@@ -219,16 +231,15 @@ export type EgressPoint = {
 export type EgressType =
 	'STAIRCASE' | 'ELEVATOR' | 'ESCALATOR' | 'FARE_CONTROL' | 'DOOR' | 'EXIT' | 'RAMP' | 'UNKNOWN';
 
-/**
- * Normalized cubic: s = a + b*u + c*u² + d*u³, u = (t-t0)/(t1-t0).
- */
-export type MotionInterval = {
-	a: number;
-	b: number;
-	c: number;
-	d: number;
-	t0: number;
-	t1: number;
+export type EncodedShape = {
+	/**
+	 * Flat WGS84 coordinates `[lon0, lat0, lon1, lat1, ...]` rounded to 1e-7 degrees.
+	 */
+	coords: Array<number>;
+	/**
+	 * Cumulative EPSG:6538 distances in meters, parallel to coordinate pairs.
+	 */
+	distances_m: Array<number>;
 };
 
 export type MtaAlertData = {
@@ -272,10 +283,30 @@ export type MtaBusDirection = {
 	headsign: string;
 };
 
+/**
+ * Historical MTA Bus telemetry retained per observation sample.
+ */
+export type MtaBusSampleData = {
+	bearing: number;
+	capacity?: number | null;
+	deviation?: number | null;
+	passengers?: number | null;
+	phase?: string | null;
+	status?: string | null;
+};
+
 export type MtaBusStopData = {
 	bearing?: number | null;
 	direction: CompassDirection;
 	is_boardable: boolean;
+};
+
+/**
+ * Historical MTA Subway telemetry retained per observation sample.
+ */
+export type MtaSubwaySampleData = {
+	assigned: boolean;
+	status?: string | null;
 };
 
 export type MtaSubwayStopData = {
@@ -310,6 +341,14 @@ export type NjtBusData = {
 	 */
 	deviation?: number | null;
 	headsign: string;
+};
+
+/**
+ * Historical NJT Bus telemetry retained per observation sample.
+ */
+export type NjtBusSampleData = {
+	deviation?: number | null;
+	occupancy_status: OccupancyStatus;
 };
 
 export type NjtBusStopData = {
@@ -358,25 +397,6 @@ export type PlatformTransfer = {
 	to_platform_edge: string;
 };
 
-/**
- * Unit metadata references one shared head plan and shape; no sampled coordinates.
- */
-export type RenderUnit = {
-	color: [number, number, number];
-	icon_key: string;
-	is_head: boolean;
-	length_m: number;
-	offset_m: number;
-	passengers?: number | null;
-	render_unit_id: string;
-	route_id: string;
-	source: Source;
-	trajectory: Trajectory;
-	trip_id: string;
-	unit_count?: number | null;
-	unit_index?: number | null;
-};
-
 export type RouteService = {
 	calls: ServiceCalls;
 	/**
@@ -394,6 +414,27 @@ export type RouteService = {
  */
 export type RunId = string;
 
+export type RunSamples = {
+	partition_date: string;
+	run_id: RunId;
+	samples: Array<ApiObservationSample>;
+	source: Source;
+};
+
+/**
+ * Source-typed historical vehicle telemetry sample payload.
+ */
+export type SampleData =
+	| (MtaBusSampleData & {
+			source: 'mta_bus';
+	  })
+	| (MtaSubwaySampleData & {
+			source: 'mta_subway';
+	  })
+	| (NjtBusSampleData & {
+			source: 'njt_bus';
+	  });
+
 /**
  * Passenger service for complete routes from one committed source snapshot, or from
  * retained history when `at` is present.
@@ -402,12 +443,12 @@ export type Service = {
 	/**
 	 * Requested historical time in Unix seconds. Absent for live reads. Historical
 	 * routes contain trips with any retained arrival or departure in `[at, at + 4h]`,
-	 * with all of their retained calls and no vehicle status.
+	 * with all of their retained calls and the latest retained observation status in `[at - 5 min, at]`.
 	 */
 	at?: number | null;
 	/**
-	 * Every requested route, keyed by route ID. A route with no trips is present with
-	 * empty `trips`, `stops` and call columns.
+	 * Every matching route, keyed by route ID. A known route with no trips is present
+	 * with empty `trips`, `stops`, and call columns. Unknown requested route IDs are omitted.
 	 */
 	routes: {
 		[key: string]: RouteService;
@@ -420,22 +461,40 @@ export type Service = {
 };
 
 /**
- * Stop calls as parallel columns of equal length, ordered by trip index then sequence.
+ * Stop calls stored as CSR trip slices and parallel columns of equal length.
  */
 export type ServiceCalls = {
 	/**
-	 * Predicted or retained arrival, Unix seconds. Never null.
+	 * Predicted or retained arrival minus `base_time` in seconds. Never null.
 	 */
 	arrival: Array<number>;
 	/**
-	 * Predicted or retained departure, Unix seconds. Never null.
+	 * Base Unix seconds subtracted from `arrival` and `last_seen_at` (`0` when empty).
 	 */
-	departure: Array<number>;
+	base_time: number;
+	/**
+	 * CSR offsets into call columns for each trip (`length = trips.len() + 1`, starting at `0`).
+	 * Trip `i` owns call indices `[call_offsets[i], call_offsets[i + 1])` in visit order.
+	 */
+	call_offsets: Array<number>;
+	/**
+	 * Dwell time (`departure - arrival`) in seconds per visit. Omitted when every visit has `0` dwell.
+	 */
+	dwell?: Array<number> | null;
+	/**
+	 * Feed timestamp when each visit was last seen (`updated_at - base_time` seconds).
+	 * Omitted when empty or every visit equals its trip's `updated_at`.
+	 */
+	last_seen_at?: Array<number> | null;
 	/**
 	 * Subway platform-edge IDs per visit, aligned with the other call columns.
 	 * Absent for sources without platform assignments; an empty entry means unknown.
 	 */
 	platform_edges?: Array<Array<string>> | null;
+	/**
+	 * GTFS-Realtime schedule relationship per visit for bus sources. Omitted when all visits are `Scheduled`.
+	 */
+	schedule_relationship?: Array<StopScheduleRelationship> | null;
 	/**
 	 * Visit order within the trip. Distinct per trip; a repeated stop is a separate visit.
 	 */
@@ -445,9 +504,10 @@ export type ServiceCalls = {
 	 */
 	stop: Array<number>;
 	/**
-	 * Index into the route's `trips`.
+	 * Subway stop status per visit (`EN_ROUTE`, `ARRIVING`, `AT_STATION`, `DEPARTED`, `PRESUMED_DEPARTED`).
+	 * Absent for bus sources.
 	 */
-	trip: Array<number>;
+	stop_status?: Array<string> | null;
 };
 
 export type ServiceTrip = {
@@ -458,8 +518,22 @@ export type ServiceTrip = {
 	 */
 	direction: number;
 	id: RunId;
+	/**
+	 * Eastern service partition date (`YYYY-MM-DD`) used by `/trips/{source}/{run_id}/samples`.
+	 */
+	partition_date: string;
 	status?: VehicleStatus | null;
 	vehicle_id: string;
+};
+
+export type ShapesResponse = {
+	/**
+	 * Shapes keyed by content hash; missing keys are omitted.
+	 */
+	shapes: {
+		[key: string]: EncodedShape;
+	};
+	source: Source;
 };
 
 export type Source = 'mta_subway' | 'mta_bus' | 'njt_bus';
@@ -477,6 +551,11 @@ export type StopData =
 	| (NjtBusStopData & {
 			source: 'njt_bus';
 	  });
+
+/**
+ * GTFS-Realtime `StopTimeUpdate.ScheduleRelationship`.
+ */
+export type StopScheduleRelationship = 'Scheduled' | 'Skipped' | 'NoData' | 'Unscheduled';
 
 export type StopType =
 	| 'full_time'
@@ -497,28 +576,73 @@ export type StreetExit = {
 	intersection: Array<string>;
 };
 
-export type Trajectory = {
-	color: [number, number, number];
-	generated_at: number;
+/**
+ * Columnar trip-level motion plans for map rendering. Shape polylines live in `/shapes/{source}`.
+ */
+export type Trajectories = {
 	/**
-	 * Encoded in Arrow as `motion` (`List<FixedSizeList<Float64, 6>>` of `[t0, t1, a, b, c, d]`, populated on the first row for each trip).
+	 * Requested historical time in Unix seconds. Absent for live reads.
 	 */
-	motion: Array<MotionInterval>;
-	route_id: string;
+	at?: number | null;
+	motion: TrajectoryMotion;
 	/**
-	 * Encoded in Arrow as `shape_key`, `shape_positions`, and `shape_distances` (populated on the first row for each shape).
+	 * RGB route colors parallel to `routes`.
 	 */
-	shape: TrajectoryShape;
-	trip_id: string;
+	route_colors: Array<[number, number, number]>;
+	/**
+	 * Route ID dictionary; `trips.route` values index into it.
+	 */
+	routes: Array<string>;
+	/**
+	 * Shape content-hash dictionary; `trips.shape` values index into it.
+	 */
+	shapes: Array<string>;
+	source: Source;
+	trips: TrajectoryTrips;
+	/**
+	 * Successful source commit time in Unix seconds. Absent for retained history.
+	 */
+	updated_at?: number | null;
 };
 
-export type TrajectoryShape = {
-	distances_m: Array<number>;
-	key: string;
+/**
+ * Flattened cubic motion intervals `s = a + b*u + c*u^2 + d*u^3`, `u = (t - t0)/(t1 - t0)`.
+ */
+export type TrajectoryMotion = {
+	a: Array<number>;
+	b: Array<number>;
 	/**
-	 * WGS84 vertices; distances use EPSG:6538 projected meters.
+	 * Whole-second Unix timestamp subtracted from `t0` and `t1`.
 	 */
-	positions: Array<[number, number]>;
+	base_time: number;
+	c: Array<number>;
+	d: Array<number>;
+	t0: Array<number>;
+	t1: Array<number>;
+};
+
+export type TrajectoryTrips = {
+	id: Array<string>;
+	/**
+	 * Vehicle (or single railcar) length in meters.
+	 */
+	length_m: Array<number>;
+	/**
+	 * CSR offsets into `motion` columns; length is `id.len() + 1`.
+	 */
+	motion_offsets: Array<number>;
+	/**
+	 * Index into `routes`.
+	 */
+	route: Array<number>;
+	/**
+	 * Index into `shapes`.
+	 */
+	shape: Array<number>;
+	/**
+	 * Expanded car count for rail consists; `0` means one unexpanded vehicle at offset `0`.
+	 */
+	unit_count: Array<number>;
 };
 
 /**
@@ -534,13 +658,6 @@ export type TripData =
 	| (NjtBusData & {
 			source: 'njt_bus';
 	  });
-
-export type UnknownRoutes = {
-	/**
-	 * Requested IDs that are not routes of the source.
-	 */
-	unknown_route_ids: Array<string>;
-};
 
 export type VehicleStatus = {
 	data: VehicleStatusData;
@@ -638,6 +755,10 @@ export type CatalogHandlerErrors = {
 	 * Storage or internal service error
 	 */
 	500: unknown;
+	/**
+	 * The source catalog is not initialized yet
+	 */
+	503: unknown;
 };
 
 export type CatalogHandlerResponses = {
@@ -694,8 +815,8 @@ export type ServiceHandlerData = {
 	};
 	query?: {
 		/**
-		 * Comma-separated route IDs. Required and nonempty for bus sources; duplicates are
-		 * ignored. Not accepted for `mta_subway`, which always returns every route.
+		 * Optional comma-separated route IDs for any source; duplicates are ignored and
+		 * unknown route IDs are omitted. Omit to return every route.
 		 */
 		route_ids?: string;
 		/**
@@ -708,13 +829,9 @@ export type ServiceHandlerData = {
 
 export type ServiceHandlerErrors = {
 	/**
-	 * Missing, empty or malformed `route_ids`, `route_ids` on `mta_subway`, or an invalid `at`
+	 * Empty or malformed `route_ids`, or an invalid `at`
 	 */
 	400: unknown;
-	/**
-	 * One or more requested routes do not exist
-	 */
-	404: UnknownRoutes;
 	/**
 	 * Storage or internal service error
 	 */
@@ -725,8 +842,6 @@ export type ServiceHandlerErrors = {
 	503: unknown;
 };
 
-export type ServiceHandlerError = ServiceHandlerErrors[keyof ServiceHandlerErrors];
-
 export type ServiceHandlerResponses = {
 	/**
 	 * Service for the requested routes
@@ -735,6 +850,43 @@ export type ServiceHandlerResponses = {
 };
 
 export type ServiceHandlerResponse = ServiceHandlerResponses[keyof ServiceHandlerResponses];
+
+export type ShapesHandlerData = {
+	body?: never;
+	path: {
+		/**
+		 * Data source
+		 */
+		source: Source;
+	};
+	query: {
+		/**
+		 * Comma-separated shape content-hash keys (1 to 500 unique keys).
+		 */
+		keys: string;
+	};
+	url: '/api/v1/shapes/{source}';
+};
+
+export type ShapesHandlerErrors = {
+	/**
+	 * Missing, empty, malformed, or oversized keys parameter
+	 */
+	400: unknown;
+	/**
+	 * Internal error
+	 */
+	500: unknown;
+};
+
+export type ShapesHandlerResponses = {
+	/**
+	 * Shapes keyed by content hash; missing keys are omitted
+	 */
+	200: ShapesResponse;
+};
+
+export type ShapesHandlerResponse = ShapesHandlerResponses[keyof ShapesHandlerResponses];
 
 export type TrajectoriesHandlerData = {
 	body?: never;
@@ -763,17 +915,71 @@ export type TrajectoriesHandlerErrors = {
 	 */
 	500: unknown;
 	/**
-	 * Historical reads are saturated
+	 * The source is not ready or historical reads are saturated
 	 */
 	503: unknown;
 };
 
 export type TrajectoriesHandlerResponses = {
 	/**
-	 * Arrow IPC stream of trajectories
+	 * Columnar trip trajectories
 	 */
-	200: Array<RenderUnit>;
+	200: Trajectories;
 };
 
 export type TrajectoriesHandlerResponse =
 	TrajectoriesHandlerResponses[keyof TrajectoriesHandlerResponses];
+
+export type TripSamplesHandlerData = {
+	body?: never;
+	path: {
+		/**
+		 * Data source
+		 */
+		source: Source;
+		/**
+		 * 64-character hex RunId
+		 */
+		run_id: RunId;
+	};
+	query: {
+		/**
+		 * Eastern service partition date (`YYYY-MM-DD`) returned by `ServiceTrip.partition_date`.
+		 */
+		partition_date: string;
+		/**
+		 * Optional inclusive window start in Unix seconds. Must be paired with `end`.
+		 */
+		start?: number;
+		/**
+		 * Optional inclusive window end in Unix seconds. Must be paired with `start`.
+		 */
+		end?: number;
+	};
+	url: '/api/v1/trips/{source}/{run_id}/samples';
+};
+
+export type TripSamplesHandlerErrors = {
+	/**
+	 * Invalid source, run ID, partition date, or start/end window
+	 */
+	400: unknown;
+	/**
+	 * Storage or internal service error
+	 */
+	500: unknown;
+	/**
+	 * Historical reads are saturated
+	 */
+	503: unknown;
+};
+
+export type TripSamplesHandlerResponses = {
+	/**
+	 * Retained vehicle samples for the run
+	 */
+	200: RunSamples;
+};
+
+export type TripSamplesHandlerResponse =
+	TripSamplesHandlerResponses[keyof TripSamplesHandlerResponses];

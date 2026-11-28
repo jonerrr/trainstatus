@@ -31,8 +31,10 @@ use utoipa_scalar::{Scalar, Servable};
 pub fn http_service(state: AppState) -> NormalizePath<axum::Router> {
     let api_prefix = crate::api_prefix();
     let api_v1_prefix = crate::prefixed_path(api_prefix, "v1");
+    let map_prefix = crate::prefixed_path(api_prefix, "map");
     let docs_path = crate::prefixed_path(api_prefix, "docs");
     let openapi_path = crate::prefixed_path(api_prefix, "openapi.json");
+    let map_assets = state.map_assets.clone();
     let (router, api) = OpenApiRouter::with_openapi(crate::api::ApiDoc::openapi())
         .nest(&api_v1_prefix, crate::api::router(state))
         .split_for_parts();
@@ -49,9 +51,11 @@ pub fn http_service(state: AppState) -> NormalizePath<axum::Router> {
             }),
         )
         .route(&openapi_path, get(move || async { Json(openapi_schema) }))
+        .layer(CompressionLayer::new())
+        // Serve PMTiles outside CompressionLayer so HTTP Range responses stay uncompressed.
+        .nest(&map_prefix, crate::api::map::router(&map_assets))
         .layer(
             ServiceBuilder::new()
-                .layer(CompressionLayer::new())
                 .layer(HandleErrorLayer::new(|err: BoxError| async move {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -123,9 +127,11 @@ impl LocalApplication {
         let ingestor = OperationsIngestor::new(storage.clone(), live.clone(), index.clone())?;
         let history = ingestor.history();
         let alerts = alerts::store::Alerts::new(storage.clone(), index.clone())?;
+        let trajectories =
+            crate::trajectory::service::TrajectoryService::open(history.clone(), &storage)?;
         crate::telemetry::metrics::register_state(live.clone(), index.clone());
         let operations = crate::operations::service::Operations::new(
-            history.clone(),
+            history,
             live,
             index.clone(),
             crate::api::dto::service::ENCODER,
@@ -136,7 +142,8 @@ impl LocalApplication {
                 alerts,
                 network: network::catalog::CatalogReader::new(index),
                 operations,
-                trajectories: crate::trajectory::service::TrajectoryService::new(history),
+                trajectories,
+                map_assets: crate::MapAssetsConfig::from_env(),
                 history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
                 history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
             },

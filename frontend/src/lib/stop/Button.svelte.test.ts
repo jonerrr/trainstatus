@@ -112,7 +112,7 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 						'4': {
 							trips: [],
 							stops: [],
-							calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+							calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 						}
 					}
 				}
@@ -158,7 +158,7 @@ test.each(
 			fixture.service.routes['4'] = {
 				trips: [],
 				stops: [],
-				calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+				calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 			};
 		}
 		const respond = fixtureFetcher({

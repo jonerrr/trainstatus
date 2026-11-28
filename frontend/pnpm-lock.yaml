@@ -26,9 +26,6 @@ importers:
       '@lucide/svelte':
         specifier: ^1.51.0
         version: 1.70.0(svelte@5.57.3(patch_hash=ddaa4be100b6e614900242314d2ae45105c89e0bc34f1da9a29cf1419d253161)(@typescript-eslint/types@8.72.1))
-      apache-arrow:
-        specifier: 21.2.0
-        version: 21.2.0
       d3-scale:
         specifier: ^4.0.2
         version: 4.0.3
@@ -47,6 +44,9 @@ importers:
       layercake:
         specifier: ^11.0.0
         version: 11.0.0(svelte@5.57.3(patch_hash=ddaa4be100b6e614900242314d2ae45105c89e0bc34f1da9a29cf1419d253161)(@typescript-eslint/types@8.72.1))
+      pmtiles:
+        specifier: 4.5.0
+        version: 4.5.0
     devDependencies:
       '@eslint/js':
         specifier: 10.0.1
@@ -2002,6 +2002,9 @@ packages:
     resolution: {integrity: sha512-F3AMWcR44qMBt4kq+6Kb6mX7bjGXshktKFOPULd7reED6ZJWevjbNRqysP7q+AATE9kdPEZBibex1BYsvpVoeA==}
     engines: {node: '>=20'}
     hasBin: true
+
+  pmtiles@4.5.0:
+    resolution: {integrity: sha512-CBeD4SoUluFziGdy/8k7FOjQxQy486n+929W/tWophauvMICpkZ26vGBWhDt/6b1FZQWNaf4jFdT/5+q0Wii5w==}
 
   pngjs@7.0.0:
     resolution: {integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==}
@@ -4263,6 +4266,10 @@ snapshots:
   playwright@1.65.0:
     dependencies:
       playwright-core: 1.65.0
+
+  pmtiles@4.5.0:
+    dependencies:
+      fflate: 0.8.3
 
   pngjs@7.0.0: {}
 

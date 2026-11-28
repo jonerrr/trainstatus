@@ -20,6 +20,7 @@ function route(routeId: string, trips: [string, number][]): RouteData {
 				id,
 				{
 					id,
+					partition_date: '2026-10-05',
 					vehicle_id: id,
 					direction,
 					data: { source: 'mta_subway', consist_cars: [] },

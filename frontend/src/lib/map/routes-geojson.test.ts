@@ -3,9 +3,9 @@ import { decodeCatalog, type CatalogData } from '#lib/data/decode.js';
 
 import { describe, expect, it } from 'vitest';
 
-import { buildActiveRouteShapesGeoJSON } from './routes-geojson.js';
-import { trajectoryFixture } from './trajectory-fixture.js';
-import { renderUnitTableFromIPC } from './trajectory.js';
+import { buildActiveRouteShapesGeoJSON, createRouteShapesMemo } from './routes-geojson.js';
+import { trajectoryTableFixture } from './trajectory-fixture.js';
+import type { RenderUnitTable } from './trajectory.js';
 
 function catalog(body: Partial<Catalog> & Pick<Catalog, 'source'>): CatalogData {
 	return decodeCatalog({
@@ -50,24 +50,21 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 	});
 
 	it('builds one line per active unit shape with route metadata', () => {
-		const tables = new Map<Source, ReturnType<typeof renderUnitTableFromIPC>>([
-			['mta_subway', renderUnitTableFromIPC(trajectoryFixture(['v1'], 200))],
+		const tables = new Map<Source, RenderUnitTable>([
+			['mta_subway', trajectoryTableFixture(200, { routeId: 'A' })],
 			[
 				'mta_bus',
-				renderUnitTableFromIPC(
-					trajectoryFixture(['b1'], 200, {
-						source: 'mta_bus',
-						positions: [
-							[-74, 40.75],
-							[-73.99, 40.76]
-						],
-						distances: [0, 120]
-					})
-				)
+				trajectoryTableFixture(200, {
+					source: 'mta_bus',
+					routeId: 'M42',
+					positions: [
+						[-74, 40.75],
+						[-73.99, 40.76]
+					],
+					distances: [0, 120]
+				})
 			]
 		]);
-		// Override route ids to match catalogs
-		for (const unit of tables.get('mta_bus')!.units) unit.routeId = 'M42';
 
 		const collection = buildActiveRouteShapesGeoJSON(tables, (source) =>
 			source === 'mta_subway' ? subway : source === 'mta_bus' ? bus : undefined
@@ -86,17 +83,32 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 	});
 
 	it('does not overdraw a shared route shape for multiple trips', () => {
-		const table = renderUnitTableFromIPC(trajectoryFixture(['v1'], 200));
-		const first = table.trips.get('mta_subway:trip-1')!;
-		table.trips.set('mta_subway:trip-2', { ...first });
-		table.units.push({ ...table.units[0], tripId: 'trip-2' });
+		const table = trajectoryTableFixture(200, { tripIds: ['trip-1', 'trip-2'] });
 		const result = buildActiveRouteShapesGeoJSON(new Map([['mta_subway', table]]), () => subway);
 		expect(result.features.map((feature) => feature.geometry.coordinates)).toEqual([
-			first.shape.positions
+			[
+				[-74, 40],
+				[-73, 40],
+				[-73, 41]
+			]
 		]);
 	});
 
 	it('returns an empty collection when trajectory tables are absent', () => {
 		expect(buildActiveRouteShapesGeoJSON(new Map(), () => subway).features).toEqual([]);
+	});
+
+	it('memoizes output when active route shapes and catalogs are unchanged', () => {
+		const memoize = createRouteShapesMemo();
+		const firstTable = trajectoryTableFixture(200, { routeId: 'A', shapeKey: 's1' });
+		const secondTable = trajectoryTableFixture(210, { routeId: 'A', shapeKey: 's1' });
+		const changedTable = trajectoryTableFixture(210, { routeId: 'A', shapeKey: 's2' });
+
+		const first = memoize(new Map([['mta_subway', firstTable]]), () => subway);
+		const second = memoize(new Map([['mta_subway', secondTable]]), () => subway);
+		expect(second).toBe(first);
+
+		const third = memoize(new Map([['mta_subway', changedTable]]), () => subway);
+		expect(third).not.toBe(first);
 	});
 });

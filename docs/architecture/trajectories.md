@@ -4,7 +4,10 @@ Motion validity belongs to the backend, which builds and reconciles trajectory p
 
 ## Wire format and evaluation
 
-- Arrow carries one WGS84 polyline plus EPSG:6538 cumulative meter distances per distinct shape, one float64 cubic motion plan per trip, and unit metadata with distance offsets. Shared definitions appear on their first unit row. The browser resolves references before rendering and releases the raw table.
+- `/api/v1/trajectories/{source}` carries columnar JSON with one row per trip (`id`, `route`, `shape`, `unit_count`, `length_m`, `motion_offsets`), shared route/color/shape dictionaries, and flattened `[t0, t1, a, b, c, d]` cubics relative to `motion.base_time` (`ETag` / `If-None-Match` validated on live reads).
+- `/api/v1/shapes/{source}?keys=...` serves immutable content-addressed WGS84 coordinates (`coords`, rounded to `1e-7` deg) and EPSG:6538 cumulative meter distances (`distances_m`), cached client-side across polls and time changes.
+- Historical snapshots durably retain each referenced shape by source and content key before returning the trajectory response. Shape lookups can recover that geometry after memory eviction or restart without recalculating trajectories.
+- The browser expands rail consists client-side from `unit_count` and `length_m` (`offset_m = (index + 0.5) * length_m`).
 - Both evaluators use normalized `[t0,t1,a,b,c,d]` intervals. Position and velocity are continuous at ordinary joins; holds and outer endpoints have zero speed. Shared fixed vectors check agreement within `1e-7`.
 - Markers follow the source polyline every frame. Cars derive positions independently from one head distance. Orientation comes from nearby shape points.
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { browser } from '$app/env';
 	import { page } from '$app/state';
 
 	import type { Source } from '#lib/client/index.js';
@@ -21,14 +22,17 @@
 		type MapTarget,
 		type ScreenPoint
 	} from './interactions';
+	import { buildMapStyle, registerPmtilesProtocol } from './map-style';
 	import { BUS_DETAIL_ZOOM, RAIL_DETAIL_ZOOM } from './map-theme';
 	import MapFeatureSummary from './MapFeatureSummary.svelte';
 	import RouteLayers from './RouteLayers.svelte';
-	import { buildActiveRouteShapesGeoJSON } from './routes-geojson.js';
+	import { createRouteShapesMemo } from './routes-geojson.js';
 	import StopLayers from './StopLayers.svelte';
 	import { buildStopsGeoJSON } from './stops-geojson.js';
 	import { createTrajectories } from './trajectories.svelte.js';
 	import TripMarkers from './TripMarkers.svelte';
+
+	if (browser) registerPmtilesProtocol();
 
 	const currentTime = getCurrentTime();
 
@@ -63,8 +67,9 @@
 	const stopsGeoJson = $derived(
 		buildStopsGeoJSON(filters.sources, (source) => transit.peekCatalog(source))
 	);
+	const memoizeRoutesGeoJson = createRouteShapesMemo();
 	const routesGeoJson = $derived(
-		buildActiveRouteShapesGeoJSON(routeTables, (source) => transit.peekCatalog(source))
+		memoizeRoutesGeoJson(routeTables, (source) => transit.peekCatalog(source))
 	);
 	// Reset any active overlay whenever the visible network or the selected time changes.
 	let overlay = $derived.by<MapOverlay>(() => {
@@ -166,14 +171,7 @@
 		class="size-full"
 		autoloadGlobalCss={false}
 		attributionControl={false}
-		style={`${page.url.origin}/martin/style/dark-matter.json?v=transit-v3`}
-		transformRequest={(url, resourceType) => {
-			// TODO: Remove once Martin 2.0 is released and deployed (MLT detection fix: maplibre/martin#3486).
-			if (resourceType === 'Tile' && new URL(url).pathname.startsWith('/martin/basemap/')) {
-				return { url, headers: { ['Accept']: '*/*' } };
-			}
-			return { url };
-		}}
+		style={buildMapStyle(page.url.origin)}
 		minZoom={7}
 		maxZoom={20}
 		maxPitch={0}

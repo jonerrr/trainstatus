@@ -146,10 +146,8 @@ async fn service_rejects_invalid_requests_and_reports_startup_unavailability() {
     let server = server_with(stores);
 
     for path in [
-        "/service/mta_bus",
         "/service/mta_bus?route_ids=",
         "/service/njt_bus?route_ids=A,,B",
-        "/service/mta_subway?route_ids=A",
         "/service/mta_subway?at=soon",
         "/service/mta_subway?at=9223372036854775807",
     ] {
@@ -164,6 +162,10 @@ async fn service_rejects_invalid_requests_and_reports_startup_unavailability() {
         .assert_status(StatusCode::SERVICE_UNAVAILABLE);
     server
         .get("/service/mta_bus?route_ids=A")
+        .await
+        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    server
+        .get("/service/mta_bus")
         .await
         .assert_status(StatusCode::SERVICE_UNAVAILABLE);
 }
@@ -198,7 +200,14 @@ async fn live_subway_service_joins_status_and_lists_every_route() {
 
     let response = server.get("/service/mta_subway").await;
     response.assert_status_ok();
-    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
+    let etag = response.headers()[ETAG].to_str().unwrap().to_owned();
+    server
+        .get("/service/mta_subway")
+        .add_header(IF_NONE_MATCH, etag.as_str())
+        .await
+        .assert_status(StatusCode::NOT_MODIFIED);
+
     let body: Value = response.json();
     assert!(body.get("at").is_none());
     let routes = body["routes"].as_object().unwrap();
@@ -213,21 +222,38 @@ async fn live_subway_service_joins_status_and_lists_every_route() {
     let route = &routes["A"];
     assert_eq!(route["trips"][0]["id"], committed.trips[0].id.to_string());
     assert_eq!(
+        route["trips"][0]["partition_date"],
+        committed.trips[0].partition_date.to_string()
+    );
+    assert_eq!(
         route["trips"][0]["status"]["data"],
         json!({"source": "mta_subway", "assigned": false, "status": "EN_ROUTE"})
     );
     assert_eq!(route["trips"][0]["status"]["stop_id"], "102");
     assert_eq!(route["stops"], json!(["101", "102"]));
+    assert_eq!(route["calls"]["call_offsets"], json!([0, 3]));
     assert_eq!(route["calls"]["stop"], json!([0, 1, 0]));
     assert_eq!(route["calls"]["sequence"], json!([0, 1, 2]));
+    assert!(route["calls"].get("dwell").is_none());
+    let base_time = route["calls"]["base_time"].as_i64().unwrap();
     assert_eq!(
-        route["calls"]["arrival"][2],
+        base_time + route["calls"]["arrival"][2].as_i64().unwrap(),
         (now + Duration::minutes(9)).timestamp()
+    );
+
+    let filtered: Value = server.get("/service/mta_subway?route_ids=A").await.json();
+    assert_eq!(
+        filtered["routes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["A"]
     );
 }
 
 #[tokio::test]
-async fn historical_service_returns_whole_trips_without_today_status() {
+async fn historical_service_returns_whole_trips_with_historical_sample_status() {
     let ctx = TestContext::new();
     let stores = ctx.owners();
     stores.network.persist(mta_subway_dataset()).await.unwrap();
@@ -242,7 +268,7 @@ async fn historical_service_returns_whole_trips_without_today_status() {
         vehicle_id: "outside-vehicle".into(),
         ..outside
     };
-    let position = subway_position(&inside, at);
+    let position = subway_position(&inside, at - Duration::seconds(25));
     let committed = stores
         .ingestor
         .ingest(CollectedSnapshot {
@@ -256,10 +282,12 @@ async fn historical_service_returns_whole_trips_without_today_status() {
         .unwrap();
     let server = server_with(stores);
 
-    let body: Value = server
+    let response = server
         .get(&format!("/service/mta_subway?at={}", at.timestamp()))
-        .await
-        .json();
+        .await;
+    response.assert_status_ok();
+    assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=3600");
+    let body: Value = response.json();
     assert_eq!(body["at"], at.timestamp());
     let route = &body["routes"]["A"];
     assert_eq!(route["trips"].as_array().unwrap().len(), 1);
@@ -273,14 +301,40 @@ async fn historical_service_returns_whole_trips_without_today_status() {
             .id
             .to_string()
     );
-    assert_eq!(route["trips"][0]["status"], Value::Null);
     assert_eq!(
-        route["calls"]["arrival"],
-        json!([
+        route["trips"][0]["status"],
+        json!({
+            "updated_at": (at - Duration::seconds(25)).timestamp(),
+            "stop_id": "102",
+            "data": {"source": "mta_subway", "assigned": false, "status": "EN_ROUTE"}
+        })
+    );
+    let base_time = route["calls"]["base_time"].as_i64().unwrap();
+    assert_eq!(
+        route["calls"]["arrival"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| base_time + v.as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
             (at + Duration::minutes(20)).timestamp(),
             (at + Duration::hours(6)).timestamp()
-        ]),
+        ],
         "calls outside the selection window are included"
+    );
+
+    // An observation 6 minutes earlier is outside `[at - 5 min, at]`, so status is null at `at + 6 min`
+    let after_window: Value = server
+        .get(&format!(
+            "/service/mta_subway?at={}",
+            (at + Duration::minutes(6)).timestamp()
+        ))
+        .await
+        .json();
+    assert_eq!(
+        after_window["routes"]["A"]["trips"][0]["status"],
+        Value::Null
     );
 }
 
@@ -384,6 +438,102 @@ async fn bus_service_returns_exactly_the_requested_known_routes() {
     let unknown = server
         .get(&format!("/service/mta_bus?route_ids={first},NOT-A-ROUTE"))
         .await;
-    unknown.assert_status(StatusCode::NOT_FOUND);
-    unknown.assert_json(&json!({"unknown_route_ids": ["NOT-A-ROUTE"]}));
+    unknown.assert_status_ok();
+    let unknown_body: Value = unknown.json();
+    assert_eq!(
+        unknown_body["routes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [first]
+    );
+
+    let all_bus: Value = server.get("/service/mta_bus").await.json();
+    assert_eq!(
+        all_bus["routes"].as_object().unwrap().len(),
+        catalog["routes"].as_array().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
+    let ctx = TestContext::new();
+    let stores = ctx.owners();
+    stores.network.persist(mta_subway_dataset()).await.unwrap();
+    let base = Utc
+        .with_ymd_and_hms(2026, 1, 2, 4, 59, 30)
+        .single()
+        .unwrap();
+    let (trip, stops) = subway_trip(base, &[("101", Duration::minutes(5))]);
+    for offset in [0_i32, 30, 60] {
+        let mut obs = subway_position(&trip, base + Duration::seconds(i64::from(offset)));
+        obs.geom = Some(geo::Point::new(-73.98 + f64::from(offset) * 0.0001, 40.75).into());
+        stores
+            .ingestor
+            .ingest(CollectedSnapshot {
+                source: Source::MtaSubway,
+                network_revision: None,
+                renormalize: None,
+                trips: vec![(trip.clone(), stops.clone())],
+                positions: vec![obs],
+            })
+            .await
+            .unwrap();
+    }
+    let server = server_with(stores);
+    let partition_date = eastern_service_date(base);
+    let run_id = trip.id.to_hex();
+
+    let all = server
+        .get(&format!(
+            "/trips/mta_subway/{run_id}/samples?partition_date={partition_date}"
+        ))
+        .await;
+    all.assert_status_ok();
+    assert_eq!(all.headers()[CACHE_CONTROL], "no-store");
+    let body: Value = all.json();
+    assert_eq!(body["source"], "mta_subway");
+    assert_eq!(body["run_id"], run_id);
+    assert_eq!(body["partition_date"], partition_date.to_string());
+    let samples = body["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(
+        samples
+            .iter()
+            .map(|s| s["observed_at"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            base.timestamp(),
+            base.timestamp() + 30,
+            base.timestamp() + 60
+        ]
+    );
+    assert_eq!(samples[0]["data"]["source"], "mta_subway");
+    assert!(samples[0]["lat"].as_f64().is_some());
+    assert!(samples[0]["lon"].as_f64().is_some());
+
+    let windowed = server
+        .get(&format!(
+            "/trips/mta_subway/{run_id}/samples?partition_date={partition_date}&start={}&end={}",
+            base.timestamp() + 15,
+            base.timestamp() + 45
+        ))
+        .await;
+    windowed.assert_status_ok();
+    let windowed_body: Value = windowed.json();
+    assert_eq!(windowed_body["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        windowed_body["samples"][0]["observed_at"],
+        base.timestamp() + 30
+    );
+
+    let wrong_date = partition_date.succ_opt().unwrap();
+    let wrong_partition = server
+        .get(&format!(
+            "/trips/mta_subway/{run_id}/samples?partition_date={wrong_date}"
+        ))
+        .await;
+    wrong_partition.assert_status_ok();
+    assert_eq!(wrong_partition.json::<Value>()["samples"], json!([]));
 }

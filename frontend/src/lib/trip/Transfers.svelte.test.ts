@@ -234,6 +234,7 @@ test('a collapsed transfer section advertises choices without acquiring route se
 				)
 			).toBeLessThanOrEqual(0.5);
 		}
+		view.container.style.cssText = '';
 		await view.getByText('Transfers', { exact: true }).click();
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		expect(f.requestedRoutes()).toEqual(['A', 'B', 'C', 'D']);
@@ -263,7 +264,6 @@ test('an open transfer panel follows refreshed incoming arrival predictions', as
 		await expect.element(toggle).toBeVisible();
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		f.service.routes.IN.calls.arrival[0] = chartNow / 1000 + 6 * 60;
-		f.service.routes.IN.calls.departure[0] = chartNow / 1000 + 6 * 60;
 		f.data.retry();
 		await expect
 			.element(view.getByRole('button', { name: /^A to A North.*20m, 14 minutes after arrival/ }))

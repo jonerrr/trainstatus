@@ -8,7 +8,7 @@ use super::{
     cache::TrajectoryCache,
     calculator::{TrajectoryCalculator, compute_trajectory_async},
     continuity::ContinuityStatsBatch,
-    render_units::expand_render_units,
+    render_units::build_trip_render,
     snapshot::snapshot_from_persisted_trip,
     types::{HotSnapshot, TrajectoryConfig},
 };
@@ -82,8 +82,8 @@ impl TrajectoryDeriver {
                         input.positions.drain(..input.positions.len() - 8);
                     }
                     let computed = compute_trajectory_async(&self.engine, source, &input, compatible, &self.cache, &config).await?;
-                    let units = expand_render_units(source, &input, &computed.trajectory);
-                    Ok::<_, anyhow::Error>((trip.id, computed, units, compatible.is_some(), input.positions))
+                    let render = build_trip_render(source, &input, &computed.trajectory);
+                    Ok::<_, anyhow::Error>((trip.id, computed, render, compatible.is_some(), input.positions))
                 }.await;
                 if let Err(error) = &result {
                     tracing::debug!(
@@ -97,9 +97,10 @@ impl TrajectoryDeriver {
         let mut hot = HotSnapshot {
             generated_at: at,
             committed_at: Some(snapshot.committed_at),
-            render_units: HashMap::new(),
+            trips: Vec::new(),
             plans: HashMap::new(),
             gps_history: HashMap::new(),
+            encoded: Arc::new(std::sync::OnceLock::new()),
         };
         let mut stats = ContinuityStatsBatch::default();
         let trip_results = join_all(futures).await;
@@ -131,7 +132,7 @@ impl TrajectoryDeriver {
                 );
             }
         }
-        for (id, computed, units, had_prev, positions) in trip_results.into_iter().flatten() {
+        for (id, computed, render, had_prev, positions) in trip_results.into_iter().flatten() {
             if let (Some(m), Some(gap)) = (
                 metrics::metrics(),
                 computed.continuity_stats.live_anchor_gap_m,
@@ -139,20 +140,17 @@ impl TrajectoryDeriver {
                 m.anchor_gap.record(gap, m.attrs(source));
             }
             stats.record(computed.continuity_stats, had_prev);
-            if let Some(unit) = units.first() {
-                hot.plans.insert(id, unit.trajectory.clone());
-            }
+            hot.plans.insert(id, render.trajectory.clone());
             hot.gps_history.insert(id, positions);
-            for unit in units {
-                hot.render_units.insert(unit.render_unit_id.clone(), unit);
-            }
+            hot.trips.push(render);
         }
+        hot.trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
         if let Some(m) = metrics::metrics() {
             m.continuity(source, &stats);
         }
         stats.log_summary(source.as_str());
         tracing::debug!(
-            { trainstatus.source = source.as_str(), elapsed_ms = started.elapsed().as_millis(), trainstatus.render_units = hot.render_units.len() },
+            { trainstatus.source = source.as_str(), elapsed_ms = started.elapsed().as_millis(), trainstatus.render_units = hot.render_unit_count() },
             "trajectory derivation completed"
         );
         Ok(hot)

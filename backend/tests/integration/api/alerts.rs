@@ -104,6 +104,19 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
     let (router, _) = backend::api::router(app_state_from_owners(owners.clone())).split_for_parts();
     let server = TestServer::new(router);
     let wire_id = alert.details.id.to_hex();
+    let live = server.get("/alerts/mta_bus").await;
+    live.assert_status_ok();
+    assert_eq!(live.headers()[http::header::CACHE_CONTROL], "no-cache");
+    let etag = live.headers()[http::header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    server
+        .get("/alerts/mta_bus")
+        .add_header(http::header::IF_NONE_MATCH, etag.as_str())
+        .await
+        .assert_status(http::StatusCode::NOT_MODIFIED);
+
     for path in [
         "/alerts/mta_bus".to_owned(),
         format!("/alerts/mta_bus?at={}", now.timestamp()),
@@ -180,6 +193,14 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
         backend::api::router(app_state_from_owners(owners))
             .split_for_parts()
             .0,
+    );
+    let historical = server
+        .get(&format!("/alerts/njt_bus?at={}", observed.timestamp()))
+        .await;
+    historical.assert_status_ok();
+    assert_eq!(
+        historical.headers()[http::header::CACHE_CONTROL],
+        "public, max-age=3600"
     );
     for path in [
         "/alerts/njt_bus".to_owned(),

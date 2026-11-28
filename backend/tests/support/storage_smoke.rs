@@ -13,10 +13,10 @@ use std::{
 use std::os::unix::process::ExitStatusExt;
 
 use anyhow::Context;
-use arrow::array::{Array, FixedSizeListArray, Float64Array, ListArray, StringArray};
 use axum::{ServiceExt, extract::Request};
 use backend::{
     alerts::gtfs::GtfsAlertSource,
+    api::dto::{shapes::ShapesResponse, trajectories::Trajectories},
     app::{LocalApplication, http_service},
     fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
@@ -56,7 +56,7 @@ struct SourceAck {
     alert_entity_id: String,
     alert_query_at_unix: i64,
     alert_payload: Value,
-    expected_arrow_units: usize,
+    expected_units: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -492,17 +492,23 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
                 .iter()
                 .position(|trip| trip["id"].as_str() == Some(&expect.trip_id_hex))
                 .context("selected trip index")?;
-            let call_trips = route["calls"]["trip"]
+            let call_offsets = route["calls"]["call_offsets"]
                 .as_array()
-                .context("call trip indices")?;
+                .context("call trip offsets")?;
+            let start = call_offsets
+                .get(trip_index)
+                .and_then(Value::as_u64)
+                .context("trip call start")? as usize;
+            let end = call_offsets
+                .get(trip_index + 1)
+                .and_then(Value::as_u64)
+                .context("trip call end")? as usize;
             let call_stops = route["calls"]["stop"]
                 .as_array()
                 .context("call stop indices")?;
-            let selected_stops: Vec<_> = call_trips
+            let selected_stops: Vec<_> = call_stops[start..end]
                 .iter()
-                .zip(call_stops)
-                .filter(|(index, _)| index.as_u64() == Some(trip_index as u64))
-                .filter_map(|(_, index)| index.as_u64().and_then(|i| dictionary.get(i as usize)))
+                .filter_map(|index| index.as_u64().and_then(|i| dictionary.get(i as usize)))
                 .filter_map(Value::as_str)
                 .collect();
             anyhow::ensure!(
@@ -512,10 +518,10 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
                     .all(|id| selected_stops.contains(&id.as_str())),
                 "{source} service preserves selected captured visits"
             );
-            if historical {
+            if historical && let Some(updated_at) = selected["status"]["updated_at"].as_i64() {
                 anyhow::ensure!(
-                    selected["status"].is_null(),
-                    "{source} historical vehicle status"
+                    updated_at <= expect.history_query_at_unix,
+                    "{source} historical vehicle status must not exceed query time"
                 );
             }
             let mut request = client.get(format!("{base}/trajectories/{slug}"));
@@ -525,11 +531,11 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
             let response = request.send().await?.error_for_status()?;
             if !historical {
                 anyhow::ensure!(
-                    response.headers().contains_key("x-source-updated-at"),
-                    "{source} live trajectory commit header"
+                    response.headers().contains_key("etag"),
+                    "{source} live trajectory etag header"
                 );
             }
-            let bytes = response.bytes().await?;
+            let payload: Trajectories = response.json().await?;
             let at = if historical {
                 Some(
                     DateTime::from_timestamp(expect.history_query_at_unix, 0)
@@ -538,17 +544,22 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let expected_hot = trajectories.snapshot(source, at).await?;
+            let expected_hot = trajectories
+                .snapshot(source, at)
+                .await?
+                .context("expected trajectory snapshot")?;
             let counts = render_counts(&expected_hot);
             if historical {
                 anyhow::ensure!(
-                    counts.get(&expect.trip_id_hex) == Some(&expect.expected_arrow_units),
+                    counts.get(&expect.trip_id_hex) == Some(&expect.expected_units),
                     "{source} selected captured run render-unit cardinality"
                 );
             }
-            let rows = decode_arrow_contract(source, &bytes, expect, &counts)?;
+            let rows =
+                verify_trajectory_contract(&client, &base, source, &payload, expect, &counts)
+                    .await?;
             eprintln!(
-                "storage-smoke: http {source} historical={historical} query_ms={} service_rows={} arrow_rows={rows} selected={} provider_id={} at={}",
+                "storage-smoke: http {source} historical={historical} query_ms={} service_rows={} trajectory_rows={rows} selected={} provider_id={} at={}",
                 started.elapsed().as_millis(),
                 trips.len(),
                 expect.trip_id_hex,
@@ -603,77 +614,56 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn decode_arrow_contract(
+async fn verify_trajectory_contract(
+    client: &reqwest::Client,
+    base: &str,
     source: Source,
-    bytes: &[u8],
+    payload: &Trajectories,
     expect: &SourceAck,
     expected: &HashMap<String, usize>,
 ) -> anyhow::Result<usize> {
-    let batches = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?
-        .collect::<Result<Vec<_>, _>>()?;
     let mut actual = HashMap::<String, usize>::new();
     let mut referenced_shapes = std::collections::HashSet::new();
-    let mut decoded_shapes = std::collections::HashSet::new();
-    for batch in &batches {
-        let trips = batch
-            .column_by_name("trip_id")
-            .context("trip_id")?
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .context("trip_id strings")?;
-        let icons = batch
-            .column_by_name("icon_key")
-            .context("icon_key")?
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .context("icon strings")?;
-        let paths = batch
-            .column_by_name("shape_positions")
-            .context("shape_positions")?
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .context("shape list")?;
-        let shape_keys = batch
-            .column_by_name("shape_key")
-            .context("shape_key")?
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .context("shape keys")?;
-        for row in 0..batch.num_rows() {
-            *actual.entry(trips.value(row).to_owned()).or_default() += 1;
-            anyhow::ensure!(
-                match source {
-                    Source::MtaSubway => matches!(icons.value(row), "rail_head" | "rail_car"),
-                    _ => icons.value(row) == "bus",
-                },
-                "{source} icon row {row}"
-            );
-            let key = shape_keys.value(row).to_owned();
-            referenced_shapes.insert(key.clone());
-            let shape = paths.value(row);
-            let pairs = shape
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .context("coordinate pairs")?;
-            let coords = pairs
-                .values()
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .context("coordinates")?;
-            if !pairs.is_empty() {
+    for (idx, trip_id) in payload.trips.id.iter().enumerate() {
+        let unit_count = payload.trips.unit_count[idx];
+        let units = usize::from(unit_count.max(1));
+        *actual.entry(trip_id.clone()).or_default() += units;
+        if source != Source::MtaSubway {
+            anyhow::ensure!(unit_count == 0, "{source} unexpanded unit_count");
+        }
+        let shape_idx = payload.trips.shape[idx] as usize;
+        let shape_key = payload
+            .shapes
+            .get(shape_idx)
+            .context("shape key index in bounds")?;
+        referenced_shapes.insert(shape_key.clone());
+    }
+    if !referenced_shapes.is_empty() {
+        let keys: Vec<String> = referenced_shapes.iter().cloned().collect();
+        for chunk in keys.chunks(200) {
+            let resp = client
+                .get(format!("{base}/shapes/{}", source.as_str()))
+                .query(&[("keys", chunk.join(","))])
+                .send()
+                .await?
+                .error_for_status()?;
+            let shapes: ShapesResponse = resp.json().await?;
+            for key in chunk {
+                let shape = shapes
+                    .shapes
+                    .get(key)
+                    .with_context(|| format!("{source} missing shape {key}"))?;
                 anyhow::ensure!(
-                    pairs.len() >= 2 && coords.values().iter().all(|v| v.is_finite()),
-                    "{source} finite nonempty geometry row {row}"
+                    shape.coords.len() >= 4
+                        && shape.coords.len().is_multiple_of(2)
+                        && shape.distances_m.len() * 2 == shape.coords.len()
+                        && shape.coords.iter().all(|v| v.is_finite()),
+                    "{source} valid shape geometry for {key}"
                 );
-                decoded_shapes.insert(key);
             }
         }
     }
-    anyhow::ensure!(
-        referenced_shapes == decoded_shapes,
-        "{source} every referenced shape must include decoded geometry"
-    );
-    anyhow::ensure!(&actual == expected, "{source} Arrow per-run render units");
+    anyhow::ensure!(&actual == expected, "{source} per-run render units");
     anyhow::ensure!(
         actual.get(&expect.trip_id_hex).is_some_and(|n| *n > 0),
         "{source} selected run must render"
@@ -683,8 +673,8 @@ fn decode_arrow_contract(
 
 fn render_counts(hot: &backend::trajectory::types::HotSnapshot) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
-    for unit in hot.render_units.values() {
-        *counts.entry(unit.trip_id.clone()).or_default() += 1;
+    for trip in &hot.trips {
+        *counts.entry(trip.trip_id.clone()).or_default() += trip.render_unit_count();
     }
     counts
 }
@@ -718,7 +708,12 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
             .live_snapshots
             .get(source)
             .with_context(|| format!("{source} bootstrap must publish live generation"))?;
-        let live_hot = local.state.trajectories.snapshot(source, None).await?;
+        let live_hot = local
+            .state
+            .trajectories
+            .snapshot(source, None)
+            .await?
+            .with_context(|| format!("{source} live trajectory snapshot"))?;
         let live_counts = render_counts(&live_hot);
         let mut candidates: Vec<_> = snapshot.trips.iter().collect();
         candidates.sort_by_key(|trip| trip.id);
@@ -730,14 +725,19 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
             let Some(at) = history_query_at(&snapshot, trip.id) else {
                 continue;
             };
-            let historical = local.state.trajectories.snapshot(source, Some(at)).await?;
+            let historical = local
+                .state
+                .trajectories
+                .snapshot(source, Some(at))
+                .await?
+                .with_context(|| format!("{source} historical trajectory snapshot"))?;
             let counts = render_counts(&historical);
             if let Some(units) = counts.get(&trip.id.to_hex()) {
                 selected = Some((trip, at, *units));
                 break;
             }
         }
-        let (trip, history_at, expected_arrow_units) = selected
+        let (trip, history_at, expected_units) = selected
             .with_context(|| format!("{source} captured run must render live and historically"))?;
         let stop_ids = snapshot
             .stop_times
@@ -768,7 +768,7 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
                 alert_entity_id,
                 alert_query_at_unix,
                 alert_payload,
-                expected_arrow_units,
+                expected_units,
             },
         );
     }

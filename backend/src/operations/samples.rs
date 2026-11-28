@@ -1145,6 +1145,68 @@ impl SampleStore {
         .transpose()
     }
 
+    /// Returns the newest full observation sample in inclusive `[at - 5 min, at]` for a series.
+    pub fn latest_observation<S: SamplePageCodec>(
+        &self,
+        series: &SampleSeries<S>,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ObservationSample>> {
+        self.latest_observation_typed(series.root.as_deref(), Some(&series.tail), at)
+    }
+
+    /// Returns the newest full observation sample in inclusive `[at - 5 min, at]` from a sealed root.
+    pub fn latest_observation_sealed(
+        &self,
+        source: Source,
+        root: Option<&SampleRoot>,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ObservationSample>> {
+        match source {
+            Source::MtaBus => self.latest_observation_typed::<MtaBus>(root, None, at),
+            Source::MtaSubway => self.latest_observation_typed::<MtaSubway>(root, None, at),
+            Source::NjtBus => self.latest_observation_typed::<NjtBus>(root, None, at),
+        }
+    }
+
+    fn latest_observation_typed<S: SamplePageCodec>(
+        &self,
+        root: Option<&SampleRoot>,
+        tail: Option<&BTreeMap<i64, TailEntry<S>>>,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ObservationSample>> {
+        let end = at.timestamp_micros();
+        let start = end.saturating_sub(300_000_000);
+        let mut best: Option<(i64, TailEntry<S>)> = tail
+            .and_then(|tail| tail.range(start..=end).next_back())
+            .map(|(&time, entry)| (time, entry.clone()));
+        self.visit_root(root, start, end, &mut |page| {
+            if best.as_ref().is_some_and(|(time, _)| page.last_us <= *time) {
+                return Ok(false);
+            }
+            let entries = self.read_full_page::<S>(page)?;
+            if let Some((time, entry)) = entries
+                .into_iter()
+                .rev()
+                .find(|(time, _)| *time >= start && *time <= end)
+                && best.as_ref().is_none_or(|(old, _)| time > *old)
+            {
+                best = Some((time, entry));
+            }
+            Ok(false)
+        })?;
+        best.map(|(time, entry)| {
+            Ok(ObservationSample {
+                observed_at: DateTime::from_timestamp_micros(time)
+                    .context("sample observation instant out of range")?,
+                point: entry.point.map(PointE7::to_point),
+                vehicle_id: entry.vehicle_id,
+                stop_id: entry.stop_id,
+                data: S::sample_into_edge(entry.data),
+            })
+        })
+        .transpose()
+    }
+
     fn visit_latest_anchor(
         &self,
         root: Option<&SampleRoot>,

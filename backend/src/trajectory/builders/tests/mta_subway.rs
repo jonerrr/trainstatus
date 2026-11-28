@@ -6,7 +6,7 @@ use super::super::super::{
     geometry::{ShapeGeometry, build_shape_geometry, distance_to_coord},
     interpolation::hermite,
     platform::select_platform,
-    render_units::{expand_render_units, source_render_config},
+    render_units::{build_trip_render, source_render_config},
     types::{GeneratedKnots, Trajectory, source_projected_epsg_code},
 };
 use super::*;
@@ -42,7 +42,7 @@ fn match_platform_edge_picks_best_candidate() {
 }
 
 #[test]
-fn expand_render_units_emits_one_row_per_subway_car() {
+fn build_trip_render_records_subway_car_count_and_length() {
     let (trip, shape_geom) = trip_with_anchor("EN_ROUTE", vec![], 220.0);
     let trajectory = Trajectory {
         generated_at: 100.0,
@@ -54,20 +54,14 @@ fn expand_render_units_emits_one_row_per_subway_car() {
         gps_fix: None,
     };
 
-    let units = expand_render_units(Source::MtaSubway, &trip, &trajectory);
+    let render = build_trip_render(Source::MtaSubway, &trip, &trajectory);
     let config = source_render_config(Source::MtaSubway);
 
-    assert_eq!(units.len(), 8);
-    assert_eq!(units[0].icon_key, config.primary_icon_key);
-    assert_eq!(units[1].icon_key, config.trailing_icon_key);
-    assert_eq!(units[0].unit_index, Some(0));
-    assert_eq!(units[0].unit_count, Some(8));
-    assert_eq!(units[0].length_m, 18.288);
-    assert!((units[1].offset_m - units[0].offset_m - 18.288).abs() < 1e-5);
-    assert!(std::sync::Arc::ptr_eq(
-        &units[0].trajectory,
-        &units[1].trajectory
-    ));
+    assert!(config.expand_consists);
+    assert_eq!(render.unit_count, 8);
+    assert_eq!(render.render_unit_count(), 8);
+    assert_eq!(render.length_m, 18.288);
+    assert_eq!(render.trajectory.trip_id, trip.trip_id.to_string());
 }
 
 #[test]

@@ -109,7 +109,7 @@ impl OccupancyStatus {
 }
 
 /// Historical MTA Bus telemetry retained per observation sample.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MtaBusSampleData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deviation: Option<i32>,
@@ -125,7 +125,7 @@ pub struct MtaBusSampleData {
 }
 
 /// Historical NJT Bus telemetry retained per observation sample.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct NjtBusSampleData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deviation: Option<i32>,
@@ -133,15 +133,16 @@ pub struct NjtBusSampleData {
 }
 
 /// Historical MTA Subway telemetry retained per observation sample.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MtaSubwaySampleData {
     pub assigned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
     pub status: Option<SubwayStopStatus>,
 }
 
 /// Source-typed historical vehicle telemetry sample payload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum SampleData {
     MtaBus(MtaBusSampleData),

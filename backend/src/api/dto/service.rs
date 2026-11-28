@@ -1,5 +1,8 @@
-use crate::operations::identity::RunId;
-use crate::operations::types::position::{PositionData, VehicleObservation};
+use crate::operations::identity::{RunId, partition_key};
+use crate::operations::types::{
+    position::{PositionData, VehicleObservation},
+    trip::{StopScheduleRelationship, StopTimeData},
+};
 use crate::source::Source;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -21,11 +24,11 @@ pub struct Service {
     pub updated_at: Option<i64>,
     /// Requested historical time in Unix seconds. Absent for live reads. Historical
     /// routes contain trips with any retained arrival or departure in `[at, at + 4h]`,
-    /// with all of their retained calls and no vehicle status.
+    /// with all of their retained calls and the latest retained observation status in `[at - 5 min, at]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
-    /// Every requested route, keyed by route ID. A route with no trips is present with
-    /// empty `trips`, `stops` and call columns.
+    /// Every matching route, keyed by route ID. A known route with no trips is present
+    /// with empty `trips`, `stops`, and call columns. Unknown requested route IDs are omitted.
     pub routes: BTreeMap<String, RouteService>,
 }
 
@@ -38,36 +41,53 @@ pub struct RouteService {
     pub calls: ServiceCalls,
 }
 
-/// Stop calls as parallel columns of equal length, ordered by trip index then sequence.
-#[derive(Serialize, ToSchema, Default)]
+/// Stop calls stored as CSR trip slices and parallel columns of equal length.
+#[derive(Serialize, ToSchema)]
 pub struct ServiceCalls {
-    /// Index into the route's `trips`.
-    pub trip: Vec<u32>,
+    /// CSR offsets into call columns for each trip (`length = trips.len() + 1`, starting at `0`).
+    /// Trip `i` owns call indices `[call_offsets[i], call_offsets[i + 1])` in visit order.
+    pub call_offsets: Vec<u32>,
+    /// Base Unix seconds subtracted from `arrival` and `last_seen_at` (`0` when empty).
+    pub base_time: i64,
     /// Index into the route's `stops`.
     pub stop: Vec<u32>,
     /// Visit order within the trip. Distinct per trip; a repeated stop is a separate visit.
     pub sequence: Vec<i32>,
-    /// Predicted or retained arrival, Unix seconds. Never null.
+    /// Predicted or retained arrival minus `base_time` in seconds. Never null.
     pub arrival: Vec<i64>,
-    /// Predicted or retained departure, Unix seconds. Never null.
-    pub departure: Vec<i64>,
+    /// Dwell time (`departure - arrival`) in seconds per visit. Omitted when every visit has `0` dwell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwell: Option<Vec<i64>>,
+    /// Feed timestamp when each visit was last seen (`updated_at - base_time` seconds).
+    /// Omitted when empty or every visit equals its trip's `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<Vec<i64>>,
+    /// Subway stop status per visit (`EN_ROUTE`, `ARRIVING`, `AT_STATION`, `DEPARTED`, `PRESUMED_DEPARTED`).
+    /// Absent for bus sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_status: Option<Vec<String>>,
+    /// GTFS-Realtime schedule relationship per visit for bus sources. Omitted when all visits are `Scheduled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_relationship: Option<Vec<StopScheduleRelationship>>,
     /// Subway platform-edge IDs per visit, aligned with the other call columns.
     /// Absent for sources without platform assignments; an empty entry means unknown.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_edges: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct ServiceTrip {
     pub id: RunId,
+    /// Eastern service partition date (`YYYY-MM-DD`) used by `/trips/{source}/{run_id}/samples`.
+    pub partition_date: String,
     #[schema(example = "01 1615+ 242/SFT")]
     pub vehicle_id: String,
     /// Subway: 1 northbound, 3 southbound. Buses: GTFS direction ID matching catalog
     /// route directions and stop routes.
     pub direction: i16,
     pub data: crate::operations::types::trip::TripData,
-    /// Latest vehicle-reported status. Null when no vehicle report is linked, and always
-    /// null for historical reads.
+    /// Vehicle-reported status for the trip (latest live report, or latest sample in `[at - 5 min, at]`
+    /// for historical reads). Null when no vehicle report is linked in the window.
     pub status: Option<VehicleStatus>,
 }
 
@@ -131,14 +151,40 @@ pub fn encode_route(
     let trips = input.trips;
     let stop_times = input.visits;
     let positions = input.positions;
+    let base_time = input
+        .trip_indexes
+        .iter()
+        .flat_map(|&index| {
+            let range = input
+                .call_ranges
+                .get(&trips[index].id)
+                .cloned()
+                .unwrap_or_default();
+            input.ordered_calls[range]
+                .iter()
+                .map(|&call_index| stop_times[call_index].arrival.timestamp())
+        })
+        .min()
+        .unwrap_or(0);
+
     let mut stops = vec![];
     let mut stop_indexes: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-    let mut calls = ServiceCalls::default();
-    if input.source == Source::MtaSubway {
-        calls.platform_edges = Some(Vec::new());
-    }
+    let mut call_offsets = Vec::with_capacity(input.trip_indexes.len() + 1);
+    call_offsets.push(0);
+    let mut call_stop = Vec::new();
+    let mut call_sequence = Vec::new();
+    let mut call_arrival = Vec::new();
+    let mut dwells = Vec::new();
+    let mut any_dwell = false;
+    let mut last_seen = Vec::new();
+    let mut any_frozen = false;
+    let mut stop_statuses = (input.source == Source::MtaSubway).then(Vec::new);
+    let mut schedule_rels = (input.source != Source::MtaSubway).then(Vec::new);
+    let mut any_non_scheduled = false;
+    let mut platform_edges = (input.source == Source::MtaSubway).then(Vec::new);
+
     let mut service_trips = Vec::with_capacity(input.trip_indexes.len());
-    for (trip_index, &index) in input.trip_indexes.iter().enumerate() {
+    for &index in input.trip_indexes {
         let trip = &trips[index];
         let status = input
             .statuses
@@ -147,11 +193,13 @@ pub fn encode_route(
             .map(|&position| VehicleStatus::from(&positions[position]));
         service_trips.push(ServiceTrip {
             id: trip.id,
+            partition_date: partition_key(trip.partition_date),
             vehicle_id: trip.vehicle_id.clone(),
             direction: trip.direction,
             data: trip.data.clone(),
             status,
         });
+        let trip_updated_at = trip.updated_at.timestamp();
         let range = input.call_ranges.get(&trip.id).cloned().unwrap_or_default();
         for &call_index in &input.ordered_calls[range] {
             let call = &stop_times[call_index];
@@ -159,25 +207,56 @@ pub fn encode_route(
                 stops.push(call.stop_id.clone());
                 stops.len() as u32 - 1
             });
-            calls.trip.push(trip_index as u32);
-            calls.stop.push(stop);
-            calls.sequence.push(call.stop_sequence);
-            calls.arrival.push(call.arrival.timestamp());
-            calls.departure.push(call.departure.timestamp());
-            if let Some(edges) = &mut calls.platform_edges {
-                edges.push(match &call.data {
-                    crate::operations::types::trip::StopTimeData::MtaSubway(data) => {
-                        data.platform_edges.clone()
+            let arrival = call.arrival.timestamp();
+            let dwell = call.departure.timestamp() - arrival;
+            if dwell != 0 {
+                any_dwell = true;
+            }
+            let seen_at = call.updated_at.timestamp();
+            if seen_at != trip_updated_at {
+                any_frozen = true;
+            }
+            call_stop.push(stop);
+            call_sequence.push(call.stop_sequence);
+            call_arrival.push(arrival - base_time);
+            dwells.push(dwell);
+            last_seen.push(seen_at - base_time);
+            match &call.data {
+                StopTimeData::MtaSubway(data) => {
+                    if let Some(statuses) = &mut stop_statuses {
+                        statuses.push(data.status.as_str().to_owned());
                     }
-                    _ => vec![],
-                });
+                    if let Some(edges) = &mut platform_edges {
+                        edges.push(data.platform_edges.clone());
+                    }
+                }
+                StopTimeData::MtaBus(data) | StopTimeData::NjtBus(data) => {
+                    if data.schedule_relationship != StopScheduleRelationship::Scheduled {
+                        any_non_scheduled = true;
+                    }
+                    if let Some(rels) = &mut schedule_rels {
+                        rels.push(data.schedule_relationship);
+                    }
+                }
             }
         }
+        call_offsets.push(call_stop.len() as u32);
     }
     let route = RouteService {
         trips: service_trips,
         stops,
-        calls,
+        calls: ServiceCalls {
+            call_offsets,
+            base_time,
+            stop: call_stop,
+            sequence: call_sequence,
+            arrival: call_arrival,
+            dwell: any_dwell.then_some(dwells),
+            last_seen_at: any_frozen.then_some(last_seen),
+            stop_status: stop_statuses,
+            schedule_relationship: schedule_rels.filter(|_| any_non_scheduled),
+            platform_edges,
+        },
     };
     Ok(bytes::Bytes::from(serde_json::to_vec(&route)?))
 }

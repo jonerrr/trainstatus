@@ -103,45 +103,17 @@ async fn trajectory_from_persisted_snapshot() {
         .derive(snapshot)
         .await
         .expect("derive committed snapshot without a DB");
-    assert_eq!(hot.render_units.len(), 1);
-    let unit = hot.render_units.values().next().unwrap();
-    assert_eq!(unit.trip_id, id.to_string());
-    assert_eq!(unit.passengers, Some(12));
+    assert_eq!(hot.trips.len(), 1);
+    let trip = &hot.trips[0];
+    assert_eq!(trip.trip_id, id.to_string());
+    assert_eq!(trip.unit_count, 0);
     assert!(
-        unit.trajectory
+        trip.trajectory
             .motion
             .iter()
             .any(|p| p.a != p.a + p.b + p.c + p.d)
     );
     assert!(hot.plans.contains_key(&id));
-}
-
-#[tokio::test]
-async fn trajectory_passengers_use_the_latest_report_with_retained_gps_history() {
-    let mut snapshot = fixture();
-    snapshot.positions[0].updated_at -= Duration::seconds(20);
-    let cache = Arc::new(TrajectoryCache::new());
-    let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
-    let first = deriver.derive(&snapshot).await.unwrap();
-    assert_eq!(
-        first.render_units.values().next().unwrap().passengers,
-        Some(12)
-    );
-    cache.set_hot(Source::MtaBus, first).await;
-
-    for passengers in [Some(25), None] {
-        snapshot.positions[0].updated_at += Duration::seconds(5);
-        let PositionData::MtaBus(data) = &mut snapshot.positions[0].data else {
-            unreachable!();
-        };
-        data.passengers = passengers;
-        let hot = deriver.derive(&snapshot).await.unwrap();
-        assert_eq!(
-            hot.render_units.values().next().unwrap().passengers,
-            passengers
-        );
-        cache.set_hot(Source::MtaBus, hot).await;
-    }
 }
 
 #[tokio::test]
@@ -207,7 +179,7 @@ async fn trajectory_bad_trip_isolated_and_empty_snapshot_clears_source() {
     let cache = Arc::new(TrajectoryCache::new());
     let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
     let hot = deriver.derive(snapshot).await.unwrap();
-    assert_eq!(hot.render_units.len(), 1);
+    assert_eq!(hot.trips.len(), 1);
     assert!(hot.plans.contains_key(&valid_id));
     cache.set_hot(Source::MtaBus, hot).await;
     let mut empty = fixture();
@@ -215,7 +187,7 @@ async fn trajectory_bad_trip_isolated_and_empty_snapshot_clears_source() {
     empty.stop_times.clear();
     empty.positions.clear();
     let cleared = deriver.derive(empty).await.unwrap();
-    assert!(cleared.render_units.is_empty() && cleared.plans.is_empty());
+    assert!(cleared.trips.is_empty() && cleared.plans.is_empty());
 }
 
 #[tokio::test]
@@ -358,9 +330,9 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
         .await
         .unwrap();
     assert_eq!(
-        hot.render_units.len(),
+        hot.render_unit_count(),
         8,
-        "subway consist expands into one render unit per car"
+        "subway consist records eight render units on one trip"
     );
 }
 

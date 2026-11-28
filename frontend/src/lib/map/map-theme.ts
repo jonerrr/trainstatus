@@ -200,7 +200,7 @@ export const BUS_DETAIL_ZOOM = 16.7;
  * happen to mount in. Toggling a layer group off and on re-adds it in the right
  * slot instead of on top of everything.
  *
- * These are real layers in geo/styles/dark-matter.json, listed here in ascending
+ * These are real layers in `dark-matter.json`, listed here in ascending
  * z-order: `waterway_label` is the bottom of the basemap label stack,
  * `watername_ocean` sits just above it, and `place_hamlet` above that.
  * Anchoring to existing layers avoids having to mount invisible placeholders.
@@ -214,14 +214,8 @@ export const SLOT = {
 	stopLabels: 'place_hamlet'
 } as const;
 
-/** Label font stack — the one the served dark-matter style actually ships glyphs for. */
-export const LABEL_FONT = [
-	'Montserrat Regular',
-	'Open Sans Regular',
-	'Noto Sans Regular',
-	'HanWangHeiLight Regular',
-	'NanumBarunGothic Regular'
-];
+/** Label font stack — pre-combined static SDF glyph stack served by the backend. */
+export const LABEL_FONT = ['Transit Regular'];
 
 export const SUBWAY_SOURCE_FILTER: maplibregl.ExpressionSpecification = [
 	'==',

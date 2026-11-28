@@ -15,13 +15,14 @@ use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId};
 use crate::storage::store::Storage;
 use crate::storage::sync::create_dir_durable;
 use anyhow::Context;
+use bytes::Bytes;
 use chrono::{DateTime, Datelike, Utc};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
@@ -259,6 +260,11 @@ impl Drop for ManifestPin {
     }
 }
 
+struct CachedLiveAlerts {
+    alerts: Vec<Alert>,
+    encoded: OnceLock<(Bytes, String)>,
+}
+
 #[derive(Clone)]
 pub struct Alerts {
     _storage: Storage,
@@ -270,7 +276,7 @@ pub struct Alerts {
     pin_registry: Arc<ManifestPinRegistry>,
     mutation: Arc<Mutex<()>>,
     journal: Arc<Mutex<Journal<AlertsJournalRecord>>>,
-    publication_cache: Cache<Source, Arc<Vec<Alert>>>,
+    publication_cache: Cache<Source, Arc<CachedLiveAlerts>>,
     fill_locks: Arc<HashMap<Source, Mutex<()>>>,
     record_cache: moka::sync::Cache<RecordRef, Arc<AlertContent>>,
     head_index_cache: moka::sync::Cache<(Source, u64), Arc<SourceHeadIndex>>,
@@ -322,8 +328,8 @@ impl Alerts {
             journal: Arc::new(Mutex::new(journal)),
             publication_cache: Cache::builder()
                 .max_capacity(64 * 1024 * 1024)
-                .weigher(|_: &Source, alerts: &Arc<Vec<Alert>>| {
-                    alerts.iter().fold(256u32, |total, alert| {
+                .weigher(|_: &Source, cached: &Arc<CachedLiveAlerts>| {
+                    cached.alerts.iter().fold(256u32, |total, alert| {
                         total.saturating_add(cache_weight(&(
                             &alert.original_id,
                             &alert.data,
@@ -366,7 +372,6 @@ impl Alerts {
         at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<Vec<Alert>> {
         if let Some(at) = at {
-            let _fill = self.fill_locks[&source].lock().await;
             let guard = self.manifest.read().await;
             let manifest = guard.clone();
             let _pin = self.pin_registry.pin(manifest.clone());
@@ -374,13 +379,32 @@ impl Alerts {
             return self.query_historical(&manifest, source, at).await;
         }
 
-        if let Some(alerts) = self.publication_cache.get(&source).await {
-            return Ok((*alerts).clone());
+        let cached = self.load_live_cached(source).await?;
+        Ok(cached.alerts.clone())
+    }
+
+    pub async fn get_live_encoded(
+        &self,
+        source: Source,
+        encode: fn(&[Alert]) -> anyhow::Result<Bytes>,
+    ) -> anyhow::Result<(Bytes, String)> {
+        let cached = self.load_live_cached(source).await?;
+        if let Some(encoded) = cached.encoded.get() {
+            return Ok(encoded.clone());
+        }
+        let bytes = encode(&cached.alerts)?;
+        let etag = blake3::hash(&bytes).to_hex().to_string();
+        Ok(cached.encoded.get_or_init(|| (bytes, etag)).clone())
+    }
+
+    async fn load_live_cached(&self, source: Source) -> anyhow::Result<Arc<CachedLiveAlerts>> {
+        if let Some(cached) = self.publication_cache.get(&source).await {
+            return Ok(cached);
         }
 
         let _fill = self.fill_locks[&source].lock().await;
-        if let Some(alerts) = self.publication_cache.get(&source).await {
-            return Ok((*alerts).clone());
+        if let Some(cached) = self.publication_cache.get(&source).await {
+            return Ok(cached);
         }
 
         let guard = self.manifest.read().await;
@@ -388,9 +412,12 @@ impl Alerts {
         let _pin = self.pin_registry.pin(manifest.clone());
         drop(guard);
         let alerts = self.query_current(&manifest, source, Utc::now()).await?;
-        let cached = Arc::new(alerts);
+        let cached = Arc::new(CachedLiveAlerts {
+            alerts,
+            encoded: OnceLock::new(),
+        });
         self.publication_cache.insert(source, cached.clone()).await;
-        Ok((*cached).clone())
+        Ok(cached)
     }
 
     async fn query_current(
@@ -624,7 +651,13 @@ impl Alerts {
 
         let _pin = self.pin_registry.pin(Arc::clone(&new_manifest));
         self.publication_cache
-            .insert(source, Arc::new(refreshed))
+            .insert(
+                source,
+                Arc::new(CachedLiveAlerts {
+                    alerts: refreshed,
+                    encoded: OnceLock::new(),
+                }),
+            )
             .await;
 
         let gc_manifests = dedup_manifests_for_gc(

@@ -1,5 +1,7 @@
 [env]
 VALHALLA_TILE_EXTRACT = "../geo/artifacts/valhalla_tiles.tar"
+BASEMAP_PMTILES = "../geo/artifacts/basemap.pmtiles"
+MAP_GLYPHS_DIR = "../geo/artifacts/glyphs"
 TRAINSTATUS_DATA_DIR = "data"
 
 [tasks.dev]

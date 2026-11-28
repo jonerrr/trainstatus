@@ -242,12 +242,29 @@ impl OperationsOwner {
         let mut trips = runs_for_window(&writer.active, at, routes);
         let mut stop_times = stop_times_for(&trips, &writer.active);
         let hot_run_ids: HashSet<RunId> = writer.active.run_ids().collect();
+        let hot_ids: Vec<_> = trips.iter().map(|trip| trip.id).collect();
+        let hot_series = writer.active.state.clone_series(&hot_ids);
+        let sample_store = writer.active.sample_store.clone();
         let archive = writer.archive.clone();
         drop(writer);
+        let mut anchors = HashMap::new();
+        for (id, series) in hot_series {
+            if let Some(sample) = series.latest_observation(&sample_store, at)? {
+                anchors.insert(id, sample);
+            }
+        }
         let (archived_trips, archived_stops, _) =
             archive.query_service(at, routes, &hot_run_ids, ArchiveProjection::Passenger)?;
+        let archived_anchors = archive.observation_anchors(at, &archived_trips)?;
+        for (id, sample) in archived_anchors {
+            anchors.entry(id).or_insert(sample);
+        }
         merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
-        Ok(RetainedService { trips, stop_times })
+        Ok(RetainedService {
+            trips,
+            stop_times,
+            anchors,
+        })
     }
 
     pub async fn load_trajectories(
@@ -286,7 +303,11 @@ impl OperationsOwner {
             archive.query_service(at, None, &hot_run_ids, ArchiveProjection::Trajectory)?;
         let archived_anchors = archive.gps_anchors(at, &archived_trips)?;
         merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
-        let service = RetainedService { trips, stop_times };
+        let service = RetainedService {
+            trips,
+            stop_times,
+            anchors: HashMap::new(),
+        };
         if service.trips.is_empty() {
             return Ok(RetainedTrajectories {
                 service,
@@ -351,7 +372,10 @@ impl OperationsOwner {
         let writer = self.sources[source.index()]
             .lock()
             .expect("operations source writer lock");
-        let is_hot = writer.active.contains_run(&run_id);
+        let hot_run = writer.active.run_summary(&run_id);
+        if hot_run.is_some_and(|run| run.partition_date != partition_date) {
+            return Ok(Vec::new());
+        }
         let hot_series = writer.active.state.clone_run_series(&run_id);
         let sample_store = writer.active.sample_store.clone();
         let archive = writer.archive.clone();
@@ -362,7 +386,7 @@ impl OperationsOwner {
                 None => series.all(&sample_store),
             };
         }
-        if is_hot {
+        if hot_run.is_some() {
             return Ok(Vec::new());
         }
         match window {

@@ -14,12 +14,15 @@ fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("ops-worker-{}", uuid::Uuid::new_v4()));
     let storage = crate::storage::store::Storage::open(&dir).unwrap();
     let ingestor = crate::operations::ingestor::OperationsIngestor::new(
-        storage,
+        storage.clone(),
         crate::operations::live::LiveSnapshots::default(),
         crate::network::index::NetworkIndex::new(),
     )
     .unwrap();
-    (TrajectoryService::new(ingestor.history()), dir)
+    (
+        TrajectoryService::open(ingestor.history(), &storage).unwrap(),
+        dir,
+    )
 }
 
 fn persisted(generation: usize) -> Arc<SourceSnapshot> {
@@ -108,6 +111,7 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
             .snapshot(Source::NjtBus, None)
             .await
             .unwrap()
+            .unwrap()
             .generated_at
             .timestamp(),
         1
@@ -119,6 +123,7 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
         cache
             .snapshot(Source::NjtBus, None)
             .await
+            .unwrap()
             .unwrap()
             .plans
             .is_empty()

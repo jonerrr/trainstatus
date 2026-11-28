@@ -4,33 +4,6 @@ metadata:
   name: trainstatus-dev
 spec:
   containers:
-    - name: martin
-      image: ghcr.io/maplibre/martin:latest
-      args:
-        - --config
-        - /config/martin.yml
-      ports:
-        - containerPort: 3000
-          hostPort: 3000
-      volumeMounts:
-        - name: geo-data
-          mountPath: /data
-          readOnly: true
-        - name: geo-assets
-          mountPath: /assets
-          readOnly: true
-        - name: martin-config
-          mountPath: /config/martin.yml
-          subPath: martin.yml
-          readOnly: true
-      resources:
-        requests:
-          cpu: "100m"
-          memory: "128Mi"
-        limits:
-          cpu: "500m"
-          memory: "512Mi"
-
     # Optional Datadog: copy dev.configmap.yml.example to dev.configmap.yml,
     # set the API key, then uncomment this container. Recreate the pod to apply.
     # - name: datadog
@@ -64,49 +37,3 @@ spec:
     #     limits:
     #       cpu: "1000m"
     #       memory: "1Gi"
-
-  volumes:
-    - name: geo-data
-      image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-data:latest
-        pullPolicy: Never
-    - name: geo-assets
-      image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-assets:latest
-        pullPolicy: Never
-    - name: martin-config
-      configMap:
-        name: martin-config-dev
-
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: martin-config-dev
-data:
-  martin.yml: |-
-    route_prefix: /martin
-
-    convert_to_mlt: auto
-
-    sprites:
-      paths:
-        - /assets/sprites/dark-matter
-        - /assets/sprites/frontend
-
-    styles:
-      sources:
-        dark-matter: /assets/styles/dark-matter.json
-
-    fonts:
-      paths:
-        - /assets/fonts
-
-    mbtiles:
-      sources:
-        basemap: /data/basemap.mbtiles
-
-    # should be disabled in prod
-    web_ui: enable-for-all
-
-    cors: true

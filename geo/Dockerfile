@@ -67,4 +67,4 @@ RUN --mount=type=cache,id=planetiler-sources-cache,target=/data/sources \
 FROM scratch
 
 COPY --from=valhalla-builder /data/valhalla_tiles.tar /valhalla_tiles.tar
-COPY --from=planetiler-builder /data/basemap.mbtiles /basemap.mbtiles
+COPY --from=planetiler-builder /data/basemap.pmtiles /basemap.pmtiles

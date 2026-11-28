@@ -14,7 +14,7 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 | `network/`      | Static imports, schedules, transfers, restore, atomic revision/catalog publication. A `NetworkRevision` pairs routing inputs with exact catalog bytes and ETag.   |
 | `operations/`   | Source-scoped run keys, run/visit/observation reconciliation, GPS sample writes, committed live membership, passenger indexing, retained-history materialization. |
 | `alerts/`       | Source-typed alert aggregates, transactional replacement, current membership, declared-period historical reads, local cache.                                      |
-| `trajectory/`   | Source builders, geometry, PCHIP, continuity, Arrow rendering. See [trajectories](trajectories.md).                                                               |
+| `trajectory/`   | Source builders, geometry, PCHIP, continuity. See [trajectories](trajectories.md).                                                                                |
 | `sources/`      | `RealtimeSource`, `AlertsAdapter`, `StaticAdapter` per provider.                                                                                                  |
 | `api/`          | Request validation, handlers, borrowed domain-to-DTO encoding, OpenAPI. `AppState` holds owner read handles and a readiness check.                                |
 | `integrations/` | GTFS-RT/OBA protocol helpers, Valhalla routing.                                                                                                                   |
@@ -26,10 +26,14 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 
 ## API (`/api/v1/`)
 
-- `GET /catalog/{source}`: static catalog, ETag-validated.
-- `GET /service/{source}`: subway is whole-source; buses require `?route_ids=`.
-- `GET /alerts/{source}`, `GET /trajectories/{source}`.
-- Realtime endpoints accept `?at=<unix_timestamp>` for historical reads.
+- `GET /catalog/{source}`: static catalog, `ETag`-validated; returns `503` with `Retry-After: 30` until initialized. Stop coordinates are rounded to 7 decimal places.
+- `GET /service/{source}`: uniform optional `?route_ids=` across all sources (omitted returns every route; unknown IDs are omitted rather than returning `404`). Live reads return `ETag` / `304 Not Modified` (`Cache-Control: no-cache`) and assemble `ServiceSnapshot` outside the lock. Calls use CSR `call_offsets` per trip, `base_time`-relative `arrival` deltas, optional `dwell`, optional frozen-visit `last_seen_at`, subway `stop_status` / `platform_edges`, and optional bus `schedule_relationship`. Each `ServiceTrip` includes `partition_date`.
+- `GET /alerts/{source}`: pre-encoded live response cache with `ETag` / `304 Not Modified` (`Cache-Control: no-cache`); historical queries do not acquire live fill locks.
+- `GET /trajectories/{source}` (ETag-validated on live reads), `GET /shapes/{source}?keys=...` (immutable shape geometry).
+- `GET /trips/{source}/{run_id}/samples?partition_date=YYYY-MM-DD[&start=&end=]`: full-resolution chronological telemetry and GPS samples for one scheduled run. Hot and archived lookups require a matching run ID and partition date. Responses use `Cache-Control: no-store` because runs can receive samples after midnight or reopen after archival.
+- Realtime endpoints accept `?at=<unix_timestamp>` for historical reads, including historical `VehicleStatus` resolved from `[at - 5 min, at]` observation samples. Historical responses older than 6 hours emit `Cache-Control: public, max-age=3600`; newer historical reads emit `no-store`.
+- `GET /api/map/basemap.pmtiles` and `GET /api/map/glyphs/{fontstack}/{range}.pbf`: uncompressed static basemap PMTiles (`Range`-capable) and pre-generated SDF font glyphs mounted outside `CompressionLayer`.
+- Health probes are `GET /health/live` and `GET /health/ready`.
 
 ## Network
 
@@ -46,8 +50,8 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 - Deterministic `RunId` is an opaque BLAKE3 digest. Scheduled buses use provider trip ID and explicit/resolved service date; subway uses normalized base train line, origin time and origin code plus resolved date. Mutable vehicle assignment, trip type, destination and current direction do not identify a scheduled occurrence. Missing/ambiguous NJT dates isolate the run. Helium date inference retains a documented finite window.
 - Visits use a nonnegative ordered sequence, including repeated stops. Missing bus sequences require one unique scheduled occurrence; conflicting repeated sequences reject a collection.
 - Omission removes live membership, not retained calls. Source commits serialize; the root's exclusive writer lock prevents independent backend processes from opening it together.
-- Live reads retain the last accepted `Arc` and perform no filesystem reads. Failure preserves it; successful empty collection clears it. Startup returns `503` until a successful collection. Requested routes remain present when empty; unknown bus routes return `404`. Live `updated_at` is the acceptance time, not refetch time.
-- `at` selects latest authoritative runs with any arrival/departure in inclusive `[at, at + 4h]`, returning all retained visits. Hot records shadow archive versions before predicates. Historical output omits current vehicle status/freshness. This is latest-record materialization, not prediction replay.
+- Live reads retain the last accepted `Arc` and perform no filesystem reads. Failure preserves it; successful empty collection clears it. Startup returns `503` until a successful collection. Known routes remain present when empty; unknown requested route IDs are omitted from `routes`. Live `updated_at` is the acceptance time, not refetch time.
+- `at` selects latest authoritative runs with any arrival/departure in inclusive `[at, at + 4h]`, returning all retained visits and the latest retained observation sample in `[at - 5 min, at]` as historical `VehicleStatus`. Hot records shadow archive versions before predicates. This is latest-record materialization, not prediction replay.
 - History admission allows eight running-or-waiting requests, while a separate execution semaphore allows two running requests. Further admission returns `503`; live traffic bypasses both. Cancellation while queued releases admission immediately. Once started, an owned task retains both permits through blocking reads, calculation and response encoding, even if the HTTP caller leaves.
 - Coordinates use microsecond timestamps and are first-wins on equal times; equal-time enrichment/linkage can update and strictly older observations are rejected. Anchors select the newest located sample in inclusive `[at - 5 min, at]`. Identical polls do not add samples.
 - Invalid vehicle point coordinates are dropped with a source-scoped warning while the remaining observation and collection are accepted. Equal-time reports retain the previously accepted geometry.

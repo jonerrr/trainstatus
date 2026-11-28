@@ -2,7 +2,7 @@
 
 ## Structure
 
-`sources/` decodes providers into owner domain types; `integrations/` wraps GTFS-RT/OBA and Valhalla. `network/` owns imports, restore, schedules, transfers and catalog revisions. `operations/` owns stable run identity, visits, observations, explicit GPS samples, atomic ingestion and shared retained-history materialization. `alerts/` owns notices and current/retained applicability. `trajectory/` owns geometry, interpolation, continuity and Arrow output.
+`sources/` decodes providers into owner domain types; `integrations/` wraps GTFS-RT/OBA and Valhalla. `network/` owns imports, restore, schedules, transfers and catalog revisions. `operations/` owns stable run identity, visits, observations, explicit GPS samples, atomic ingestion and shared retained-history materialization. `alerts/` owns notices and current/retained applicability. `trajectory/` owns geometry, interpolation and continuity.
 
 Local SSD storage under `TRAINSTATUS_DATA_DIR` is the durable tier. Live reads use immutable committed source snapshots shared by `Arc`; historical reads load retained records from the filesystem store. Network revisions pair routing inputs with exact catalog JSON/ETags and publish all affected catalogs together. Historical trajectories use retained shape assets and eligible recorded GPS anchors. No realtime generations, prediction versions or encoded API/map artifacts are persisted.
 
@@ -20,7 +20,9 @@ Vehicle observations with the same provider timestamp may update passenger/statu
 | `NJT_USERNAME`          | NJ Transit API username used to authenticate and fetch access tokens.                            | Yes      | None                       |
 | `NJT_PASSWORD`          | NJ Transit API password used to authenticate and fetch access tokens.                            | Yes      | None                       |
 | `VALHALLA_TILE_EXTRACT` | Path to Valhalla tiles.tar extract for in-process route snapping (via `valhalla`).               | No       | `/data/valhalla_tiles.tar` |
-| `API_PREFIX`            | Base URL prefix for API routes and docs routes (`/v1`, `/docs`, `/openapi.json`).                | No       | `/api`                     |
+| `BASEMAP_PMTILES`       | Path to the Planetiler MLT PMTiles archive served at `/api/map/basemap.pmtiles`.                 | No       | `/data/basemap.pmtiles`    |
+| `MAP_GLYPHS_DIR`        | Path to pre-generated static SDF glyph stacks served at `/api/map/glyphs/`.                      | No       | `/assets/glyphs`           |
+| `API_PREFIX`            | Base URL prefix for API routes and docs routes (`/v1`, `/docs`, `/openapi.json`, `/map`).        | No       | `/api`                     |
 | `DEBUG_RT_DATA`         | If set (to any value), writes raw realtime payloads and decoded debug output to `./debug_data/`. | No       | Disabled (unset)           |
 
 <!-- | `READ_ONLY`            | If set, the backend will not update any realtime or static data        | No       | -->

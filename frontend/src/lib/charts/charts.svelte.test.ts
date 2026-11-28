@@ -197,10 +197,14 @@ test('only intersecting trips are rendered and focusable, including segments cro
 		times.map(() => ['a', 'b'])
 	);
 	const calls = built.service.routes['4'].calls;
-	calls.arrival = calls.trip.map(
-		(trip, i) => chartNow / 1000 + times[trip][calls.sequence[i]] * 3600
-	);
-	calls.departure = [...calls.arrival];
+	calls.arrival = [];
+	for (let trip = 0; trip < times.length; trip++) {
+		const start = calls.call_offsets[trip];
+		const end = calls.call_offsets[trip + 1];
+		for (let i = start; i < end; i++) {
+			calls.arrival[i] = chartNow / 1000 + times[trip][calls.sequence[i]] * 3600;
+		}
+	}
 	await renderChart();
 	await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(5);
 	expect(
@@ -214,8 +218,14 @@ test('fully off-domain trips show the empty state without keyboard targets', asy
 		['a', 'b']
 	]);
 	const calls = built.service.routes['4'].calls;
-	calls.arrival = calls.trip.map((trip) => chartNow / 1000 + (trip ? 5 : -5) * 3600);
-	calls.departure = [...calls.arrival];
+	calls.arrival = [];
+	for (let trip = 0; trip < 2; trip++) {
+		const start = calls.call_offsets[trip];
+		const end = calls.call_offsets[trip + 1];
+		for (let i = start; i < end; i++) {
+			calls.arrival[i] = chartNow / 1000 + (trip ? 5 : -5) * 3600;
+		}
+	}
 	await renderChart();
 	await expect.poll(() => document.body.textContent).toContain('No data available');
 	expect(document.querySelectorAll('.path-hitarea').length).toBe(0);
@@ -226,7 +236,6 @@ test('ticks label the domain starting day and the next day at midnight', async (
 	clock.ms = new Date(2026, 9, 6, 0, 30).getTime();
 	const calls = built.service.routes['4'].calls;
 	calls.arrival = calls.sequence.map((sequence) => clock.ms / 1000 + (sequence - 1) * 3600);
-	calls.departure = [...calls.arrival];
 	await renderChart();
 	await expect.poll(() => document.querySelector('.x-axis tspan')?.textContent).toBe('2026-10-06');
 	const boundary = document.querySelector('.x-axis tspan')!;

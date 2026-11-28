@@ -155,8 +155,7 @@ fi
 '''
 
 [tasks.dev]
-description = "Start the dev pod if needed, then run the backend and frontend."
-depends = ["containers:up"]
+description = "Run the backend and frontend locally."
 run = { tasks = ["//backend:dev", "//frontend:dev"] }
 
 [tasks.build]

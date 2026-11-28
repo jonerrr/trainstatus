@@ -30,7 +30,8 @@ pub fn app_state_from_owners(stores: TestOwners) -> AppState {
             backend::api::dto::service::ENCODER,
         ),
         alerts: stores.alerts.clone(),
-        trajectories: TrajectoryService::new(history),
+        trajectories: TrajectoryService::open(history, &stores.storage).unwrap(),
+        map_assets: backend::MapAssetsConfig::from_env(),
         history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
         history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
     }

@@ -19,6 +19,7 @@ use backend::{
 };
 
 struct Scenario {
+    storage: backend::storage::store::Storage,
     ingestor: OperationsIngestor,
     network: Network,
     feed: FeedMessage,
@@ -140,6 +141,7 @@ async fn scenario() -> Scenario {
     };
     let ingestor = stores.ingestor;
     Scenario {
+        storage: stores.storage,
         feed,
         dataset: built.dataset,
         now,
@@ -195,11 +197,13 @@ async fn exact_pattern_and_gate_remap_survive_ingestion_replay() {
             .iter()
             .all(|visit| visit.stop_id != "test-gate")
     );
-    let rendered = TrajectoryService::new(scenario.ingestor.history())
+    let rendered = TrajectoryService::open(scenario.ingestor.history(), &scenario.storage)
+        .unwrap()
         .snapshot(Source::NjtBus, Some(scenario.now))
         .await
+        .unwrap()
         .unwrap();
-    assert!(!rendered.render_units.is_empty());
+    assert!(!rendered.trips.is_empty());
     let mut empty_patterns = NetworkRevision::from_dataset(&scenario.dataset);
     std::sync::Arc::make_mut(&mut empty_patterns.trip_patterns).clear();
     scenario

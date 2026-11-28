@@ -183,7 +183,7 @@ impl<'de> Deserialize<'de> for SubwayStopStatus {
 }
 
 /// GTFS-Realtime `StopTimeUpdate.ScheduleRelationship`.
-#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize, ToSchema)]
 #[repr(u8)]
 pub enum StopScheduleRelationship {
     #[default]

@@ -167,10 +167,11 @@ impl From<&RouteStop> for CatalogStopRoute {
 }
 
 fn point(geom: &Geom) -> (f64, f64) {
-    match &geom.0 {
+    let (lon, lat) = match &geom.0 {
         geo::Geometry::Point(point) => (point.x(), point.y()),
         other => geo::Centroid::centroid(other).map_or((0., 0.), |point| (point.x(), point.y())),
-    }
+    };
+    (super::round_e7(lon), super::round_e7(lat))
 }
 
 pub fn encode(

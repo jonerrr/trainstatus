@@ -1,19 +1,19 @@
-//! Active route geometry for the map is served as Arrow trajectories, not SQL vector tiles.
+//! Active route geometry for the map is served via trajectory and shape endpoints, not SQL vector tiles.
 
 use backend::source::Source;
 
 #[tokio::test]
-async fn subway_connected_shapes_reach_arrow_transport() {
+async fn subway_connected_shapes_reach_trajectory_transport() {
     super::trajectories::assert_trajectory(Source::MtaSubway, 8).await;
 }
 
 #[tokio::test]
-async fn mta_bus_resolved_shape_reaches_arrow_transport() {
+async fn mta_bus_resolved_shape_reaches_trajectory_transport() {
     super::trajectories::assert_trajectory(Source::MtaBus, 1).await;
 }
 
 #[tokio::test]
-async fn njt_bus_resolved_shape_reaches_arrow_transport() {
+async fn njt_bus_resolved_shape_reaches_trajectory_transport() {
     super::trajectories::assert_trajectory(Source::NjtBus, 1).await;
 }
 

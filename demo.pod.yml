@@ -85,6 +85,9 @@ spec:
         - name: geo-data
           mountPath: /data
           readOnly: true
+        - name: geo-assets
+          mountPath: /assets
+          readOnly: true
         - name: trainstatus-data
           mountPath: /var/lib/trainstatus
       ports:
@@ -97,47 +100,19 @@ spec:
           cpu: "1000m"
           memory: "1Gi"
 
-    - name: martin
-      image: ghcr.io/maplibre/martin:latest
-      args:
-        - --config
-        - /config/martin.yml
-      volumeMounts:
-        - name: geo-data
-          mountPath: /data
-          readOnly: true
-        - name: geo-assets
-          mountPath: /assets
-          readOnly: true
-        - name: martin-config
-          mountPath: /config/martin.yml
-          subPath: martin.yml
-      ports:
-        - containerPort: 3000
-      resources:
-        requests:
-          cpu: "100m"
-          memory: "128Mi"
-        limits:
-          cpu: "500m"
-          memory: "512Mi"
-
   volumes:
     # Podman kube image volumes are local-only and mounted read-only.
     - name: geo-data
       image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-data:latest
+        reference: ghcr.io/jonerrr/trainstatus-geo-data:pmtiles-v1
         pullPolicy: Never
     - name: geo-assets
       image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-assets:latest
+        reference: ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1
         pullPolicy: Never
     - name: trainstatus-data
       persistentVolumeClaim:
         claimName: trainstatus-data-demo
-    - name: martin-config
-      configMap:
-        name: martin-config
     - name: traefik-dynamic
       configMap:
         name: traefik-dynamic
@@ -158,39 +133,6 @@ spec:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: martin-config
-data:
-  martin.yml: |-
-    route_prefix: /martin
-
-    convert_to_mlt: auto
-
-    sprites:
-      paths:
-        - /assets/sprites/dark-matter
-        - /assets/sprites/frontend
-
-    styles:
-      sources:
-        dark-matter: /assets/styles/dark-matter.json
-
-    fonts:
-      paths:
-        - /assets/fonts
-
-    mbtiles:
-      sources:
-        basemap: /data/basemap.mbtiles
-
-    # should be disabled in prod
-    web_ui: enable-for-all
-
-    cors: false
-
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
   name: traefik-dynamic
 data:
   dynamic.yml: |-
@@ -202,12 +144,6 @@ data:
           entryPoints:
             - web
           priority: 100
-        martin:
-          rule: "PathPrefix(`/martin`)"
-          service: martin
-          entryPoints:
-            - web
-          priority: 90
         frontend:
           rule: "PathPrefix(`/`)"
           service: frontend
@@ -219,10 +155,6 @@ data:
           loadBalancer:
             servers:
               - url: "http://127.0.0.1:3055"
-        martin:
-          loadBalancer:
-            servers:
-              - url: "http://127.0.0.1:3000"
         frontend:
           loadBalancer:
             servers:

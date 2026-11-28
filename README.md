@@ -21,7 +21,7 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 - No ads or tracking (your geolocation data never leaves your device)
 - View transit data at a specific point in time
 - Simple JSON API that you can use to develop your own applications.
-- Automatic vector tile layers for spatial data using Martin.
+- PMTiles + MLT basemap and static glyph hosting directly in the backend.
 
 ## Agencies Supported
 
@@ -50,23 +50,30 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 ### Production Setup
 
 1. Review and set the required environment variables listed in `backend/README.md` and `frontend/README.md`.
-2. Geo styles in `geo/styles/*.json` use relative URLs. Martin reads the `X-Forwarded-Host`/`X-Forwarded-Proto` headers to resolve the public URL, so make sure your reverse proxy forwards them (see the `traefik` service in `demo.pod.yml`).
-3. See `demo.pod.yml` for an example deployment with traefik.
-4. Copy `demo.configmap.yml.example` to `demo.configmap.yml` and fill in the required values.
-5. Launch it with `mise demo`. This starts the `trainstatus-demo` pod when it is not already running.
+2. See `demo.pod.yml` for an example deployment with Traefik, the frontend, and the backend (serving `/api/map/basemap.pmtiles` and `/api/map/glyphs/`).
+3. Copy `demo.configmap.yml.example` to `demo.configmap.yml` and fill in the required values.
+4. Pull the compatible geo images before creating the pod, or build both locally with `mise //geo:build`.
+
+   ```sh
+   podman pull ghcr.io/jonerrr/trainstatus-geo-data:pmtiles-v1
+   podman pull ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1
+   ```
+
+   The geo workflows publish these format tags when geo build inputs change on `master`. The demo's image volumes use local images only. The old Martin-era `:latest` images lack the PMTiles archive and generated glyphs.
+
+5. Launch with `mise demo`. For an existing demo, stop and remove the old pod with `mise containers:down demo` first. That keeps its data volume.
 
 ### Local Development Setup
 
 1. Clone the repository
 2. Run `mise bootstrap --only tools,task` to install the tools and Git hooks.
-3. Copy `dev.pod.yml.example` to `dev.pod.yml`. It includes a Datadog Agent (commented out by default) for [optional telemetry](#optional-telemetry).
+3. Copy `dev.pod.yml.example` to `dev.pod.yml` if you want the optional Datadog Agent container for [telemetry](#optional-telemetry).
 4. Create `fnox.local.toml` in the repository root with your provider secrets as described in [Local secrets](#local-secrets).
    - Non-sensitive variables like `TRAINSTATUS_DATA_DIR` are already set in the root `mise.toml`. Put additional non-sensitive overrides from [backend configuration](backend/README.md#config) in `backend/mise.local.toml`.
 5. Within the `backend/` directory, run `mise bootstrap packages` to install the required build dependencies for Valhalla and protobufs.
-6. You can pull the geo data and assets from ghcr or build them locally with `mise //geo:build` (it will take a while).
-7. Run `mise //geo:export` to export the Valhalla tile extract.
-8. Start the Martin/geo pod with `mise containers:up` (optional for map tiles; the backend stores data locally under `TRAINSTATUS_DATA_DIR`).
-9. Start the backend and frontend with `mise dev`. This starts the dev pod first when it is not already running.
+6. Pull the two geo image tags in [Production Setup](#production-setup) or build them locally with `mise //geo:build` (it will take a while).
+7. Run `mise //geo:export` to export the Valhalla tile extract, `basemap.pmtiles`, and static glyphs into `geo/artifacts/`.
+8. Start the backend and frontend with `mise dev`.
 
 `mise containers:down` stops the dev pod and keeps its volumes. `mise reset` deletes that pod and its volumes, then creates them again. Both commands take an optional suffix, `dev` by default: `mise reset demo` targets the `trainstatus-demo` pod from `demo.pod.yml`.
 

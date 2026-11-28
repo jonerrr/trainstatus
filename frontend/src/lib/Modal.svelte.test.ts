@@ -244,7 +244,7 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 				'4': {
 					trips: [],
 					stops: [],
-					calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+					calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 				}
 			}
 		};
@@ -265,7 +265,9 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 			if (String(input).includes('/service/')) {
 				requests++;
 				if (requests === 1 && missingRoute)
-					return new Response(JSON.stringify({ unknown_route_ids: ['4'] }), { status: 404 });
+					return new Response(JSON.stringify({ ...fixture.service, routes: {} }), {
+						status: 200
+					});
 				if (requests > 1) {
 					await gate;
 					if (failFirst && requests === 2) return new Response('', { status: 503 });

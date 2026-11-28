@@ -242,7 +242,10 @@ async fn membership_case() {
             "history retains omitted trips {source}"
         );
         assert_eq!(calls.len(), 4, "history retains omitted calls {source}");
-        assert_eq!(statuses, 0);
+        assert_eq!(
+            statuses, 2,
+            "history resolves retained observation statuses in [at - 5 min, at]"
+        );
 
         stores
             .ingestor

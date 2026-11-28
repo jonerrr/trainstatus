@@ -2,7 +2,6 @@ use crate::operations::identity::RunId;
 use chrono::{DateTime, Utc};
 use geo::LineString;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::network::types::stop::StopData;
 use crate::operations::types::position::VehicleObservation;
@@ -31,7 +30,7 @@ pub struct TrajectoryState {
 }
 
 /// Normalized cubic: s = a + b*u + c*u² + d*u³, u = (t-t0)/(t1-t0).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotionInterval {
     pub t0: f64,
     pub t1: f64,
@@ -41,11 +40,10 @@ pub struct MotionInterval {
     pub d: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrajectoryShape {
     pub key: String,
     /// WGS84 vertices; distances use EPSG:6538 projected meters.
-    #[schema(value_type = Vec<(f64, f64)>)]
     pub positions: Vec<[f64; 2]>,
     pub distances_m: Vec<f64>,
 }
@@ -59,40 +57,34 @@ pub struct GpsFix {
     pub accepted_at: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trajectory {
     pub generated_at: f64,
     pub trip_id: String,
     pub route_id: String,
-    #[schema(value_type = (u8, u8, u8))]
     pub color: [u8; 3],
-    /// Encoded in Arrow as `shape_key`, `shape_positions`, and `shape_distances` (populated on the first row for each shape).
-    #[schema(value_type = TrajectoryShape)]
     pub shape: std::sync::Arc<TrajectoryShape>,
-    /// Encoded in Arrow as `motion` (`List<FixedSizeList<Float64, 6>>` of `[t0, t1, a, b, c, d]`, populated on the first row for each trip).
     pub motion: Vec<MotionInterval>,
-    #[schema(ignore)]
     pub gps_fix: Option<GpsFix>,
 }
 
-/// Unit metadata references one shared head plan and shape; no sampled coordinates.
-#[derive(Debug, Clone, PartialEq, ToSchema)]
-pub struct RenderUnit {
-    pub render_unit_id: String,
-    pub source: Source,
+/// One trip's renderable trajectory metadata. Clients expand rail consists
+/// from `unit_count` and `length_m`, and resolve geometry by `trajectory.shape.key`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TripRender {
     pub trip_id: String,
     pub route_id: String,
-    pub icon_key: String,
-    pub unit_index: Option<i16>,
-    pub unit_count: Option<i16>,
-    pub is_head: bool,
-    pub length_m: f32,
-    pub passengers: Option<i32>,
-    #[schema(value_type = (u8, u8, u8))]
     pub color: [u8; 3],
-    pub offset_m: f64,
-    #[schema(value_type = Trajectory)]
+    /// Expanded car count for rail consists; `0` means a single unexpanded vehicle at offset 0.
+    pub unit_count: u16,
+    pub length_m: f32,
     pub trajectory: std::sync::Arc<Trajectory>,
+}
+
+impl TripRender {
+    pub fn render_unit_count(&self) -> usize {
+        usize::from(self.unit_count.max(1))
+    }
 }
 
 /// Result of `compute_trajectory` including continuity state for the next tick.
@@ -170,9 +162,10 @@ pub struct HotSnapshot {
     pub generated_at: DateTime<Utc>,
     /// Source commit behind live geometry; absent for startup and historical reads.
     pub committed_at: Option<DateTime<Utc>>,
-    pub render_units: std::collections::HashMap<String, RenderUnit>,
+    pub trips: Vec<TripRender>,
     pub plans: std::collections::HashMap<RunId, std::sync::Arc<Trajectory>>,
     pub gps_history: std::collections::HashMap<RunId, Vec<VehicleObservation>>,
+    pub encoded: std::sync::Arc<std::sync::OnceLock<(bytes::Bytes, String)>>,
 }
 
 impl HotSnapshot {
@@ -180,20 +173,27 @@ impl HotSnapshot {
         Self {
             generated_at: Utc::now(),
             committed_at: None,
-            render_units: std::collections::HashMap::new(),
+            trips: Vec::new(),
             plans: std::collections::HashMap::new(),
             gps_history: std::collections::HashMap::new(),
+            encoded: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    pub fn historical_from(render_units: std::collections::HashMap<String, RenderUnit>) -> Self {
+    pub fn historical_from(mut trips: Vec<TripRender>) -> Self {
+        trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
         Self {
             generated_at: Utc::now(),
             committed_at: None,
-            render_units,
+            trips,
             plans: std::collections::HashMap::new(),
             gps_history: std::collections::HashMap::new(),
+            encoded: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn render_unit_count(&self) -> usize {
+        self.trips.iter().map(TripRender::render_unit_count).sum()
     }
 }
 

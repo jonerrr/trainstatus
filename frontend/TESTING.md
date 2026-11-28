@@ -1,6 +1,6 @@
 # Frontend testing
 
-Run from `frontend/`. These tasks do not start or stop the API or Martin.
+Run from `frontend/`. These tasks do not start or stop the backend API.
 
 | Task                        | Purpose                                                                  |
 | --------------------------- | ------------------------------------------------------------------------ |
@@ -10,7 +10,7 @@ Run from `frontend/`. These tasks do not start or stop the API or Martin.
 | `mise run test:integration` | Live chart itinerary audit. Requires the API at `http://127.0.0.1:3055`. |
 | `mise run test:e2e`         | Playwright against the preview app. Requires the same API.               |
 
-`test:integration` and `test:e2e` fail closed when `:3055` refuses the connection. Martin is assumed at `http://127.0.0.1:3000`; preview proxies `/martin` there, and map E2E needs `/martin/style/dark-matter.json`. E2E runs desktop Chromium, desktop Firefox and Chromium mobile touch. Install browsers with `pnpm test:install`.
+`test:integration` and `test:e2e` fail closed when `:3055` refuses the connection; preview proxies `/api` there, and map E2E checks `/api/map/basemap.pmtiles` availability. E2E runs desktop Chromium, desktop Firefox and Chromium mobile touch. Install browsers with `pnpm test:install`.
 
 For map E2E on a machine with a GPU, run `pnpm test:e2e --headed --workers=1`. Headless Chromium uses SwiftShader; short mouse/touch drag sequences retain real gesture coverage without spending the test budget on interpolated frames. Map initialization has its own 30-second readiness deadline. The Firefox map project enables `webgl.force-enabled` so GPU-less runners can create the WebGL2 context required by MapLibre.
 

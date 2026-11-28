@@ -30,13 +30,6 @@ pub struct MtaAlert {
 
 /// A source-discriminated collection ties every payload to its source, even when
 /// empty. Both MTA sources share a payload; NJT has no MTA attributes.
-///
-/// ```compile_fail
-/// use backend::alerts::types::{AlertCollection, MtaAlert};
-/// fn wrong_source(alert: MtaAlert) {
-///     let collection = AlertCollection::NjtBus(vec![alert]);
-/// }
-/// ```
 #[derive(Debug, Clone)]
 pub enum AlertCollection {
     MtaSubway(Vec<MtaAlert>),

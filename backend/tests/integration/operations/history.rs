@@ -66,11 +66,14 @@ async fn concurrent_historical_requests_share_snapshot() {
         .ingest(collected_trip("B94", &B94_STOP_IDS))
         .await
         .unwrap();
-    let service = TrajectoryService::new(stores.ingestor.history());
+    let service = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
     let at = fixed_time();
     let results =
         futures::future::join_all((0..8).map(|_| service.snapshot(Source::MtaBus, Some(at)))).await;
-    let snapshots: Vec<_> = results.into_iter().map(Result::unwrap).collect();
+    let snapshots: Vec<_> = results
+        .into_iter()
+        .map(|res| res.unwrap().unwrap())
+        .collect();
     for snapshot in &snapshots[1..] {
         assert!(
             std::sync::Arc::ptr_eq(&snapshots[0], snapshot),
@@ -92,12 +95,20 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
         .await
         .unwrap();
     let later = at + chrono::Duration::seconds(1);
-    let service = TrajectoryService::new(stores.ingestor.history());
-    let first = service.snapshot(Source::MtaBus, Some(at)).await.unwrap();
-    let second = service.snapshot(Source::MtaBus, Some(later)).await.unwrap();
-    assert!(!first.render_units.is_empty());
-    assert!(!second.render_units.is_empty());
-    assert_ne!(first.render_units, second.render_units);
+    let service = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let first = service
+        .snapshot(Source::MtaBus, Some(at))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = service
+        .snapshot(Source::MtaBus, Some(later))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!first.trips.is_empty());
+    assert!(!second.trips.is_empty());
+    assert_ne!(first.trips, second.trips);
 }
 
 #[tokio::test]

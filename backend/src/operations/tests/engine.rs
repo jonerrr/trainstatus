@@ -126,7 +126,7 @@ async fn successful_collection_publishes_snapshot() {
     let controller = controller::run(&network, vec![Arc::new(LiteralStatic)]).await;
     let ingestor =
         OperationsIngestor::new(storage.clone(), live.clone(), controller.network_index()).unwrap();
-    let trajectories = TrajectoryService::new(ingestor.history());
+    let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
     let engine = RealtimeEngine::new(ingestor, controller, trajectories);
     let source = Arc::new(LiteralSource { fail: false });
     let snapshot = engine.collect_once(source.as_ref()).await.unwrap();

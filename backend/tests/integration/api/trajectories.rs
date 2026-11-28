@@ -1,8 +1,9 @@
-use crate::support::app_state_from_owners;
 use crate::support::fixtures::fixed_time;
 use crate::support::geometry::ingest_case;
-use arrow::array::{Array, FixedSizeListArray, Float64Array, Int16Array, ListArray, StringArray};
+use crate::support::{app_state, app_state_from_owners};
 use axum_test::TestServer;
+use backend::api::dto::shapes::ShapesResponse;
+use backend::api::dto::trajectories::Trajectories;
 use backend::source::Source;
 
 pub async fn assert_trajectory(source: Source, expected_units: usize) {
@@ -21,136 +22,110 @@ pub async fn assert_trajectory(source: Source, expected_units: usize) {
         ))
         .await;
     response.assert_status_ok();
+    response.assert_header("cache-control", "public, max-age=3600");
     assert_eq!(
         response.headers()[http::header::CONTENT_TYPE],
-        "application/vnd.apache.arrow.stream"
+        "application/json"
     );
-    let batches =
-        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(response.as_bytes()), None)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-    assert_eq!(
-        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        expected_units,
-        "{source} render units"
-    );
-    for batch in &batches {
-        let sources = batch
-            .column_by_name("source")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let trips = batch
-            .column_by_name("trip_id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let icons = batch
-            .column_by_name("icon_key")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let counts = batch
-            .column_by_name("unit_count")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int16Array>()
-            .unwrap();
-        let times = batch
-            .column_by_name("motion")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        let paths = batch
-            .column_by_name("shape_positions")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        for row in 0..batch.num_rows() {
-            assert_eq!(sources.value(row), source.as_str());
-            assert_eq!(trips.value(row), trip_id);
-            if source == Source::MtaSubway {
-                assert_eq!(counts.value(row), 8);
-                assert!(matches!(icons.value(row), "rail_head" | "rail_car"));
-            } else {
-                assert!(counts.is_null(row));
-                assert_eq!(icons.value(row), "bus");
-            }
-            // Shared shape and trip motion occur once, on their first unit row.
-            if row == 0 {
-                let motion = times.value(row);
-                let intervals = motion
-                    .as_any()
-                    .downcast_ref::<FixedSizeListArray>()
-                    .unwrap();
-                let values = intervals
-                    .values()
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
-                assert!(values.values().iter().all(|v| v.is_finite()));
-                assert!(
-                    values
-                        .values()
-                        .as_chunks::<6>()
-                        .0
-                        .iter()
-                        .all(|v| v[1] > v[0])
-                );
-                let path = paths.value(row);
-                let pairs = path.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
-                assert!(pairs.len() >= 2);
-                let coords = pairs
-                    .values()
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
-                assert!(coords.values().iter().all(|v| v.is_finite()));
-                assert!(
-                    values
-                        .values()
-                        .as_chunks::<6>()
-                        .0
-                        .iter()
-                        .any(|v| v[3] + v[4] + v[5] > 0.0)
-                );
-            } else {
-                assert_eq!(times.value_length(row), 0);
-                assert_eq!(paths.value_length(row), 0);
-            }
-        }
+    let payload: Trajectories = response.json();
+    assert_eq!(payload.source, source);
+    assert_eq!(payload.trips.id, vec![trip_id.clone()]);
+
+    let expected_unit_count = if source == Source::MtaSubway {
+        expected_units as u16
+    } else {
+        0
+    };
+    assert_eq!(payload.trips.unit_count, vec![expected_unit_count]);
+    let actual_units: usize = payload
+        .trips
+        .unit_count
+        .iter()
+        .map(|&n| usize::from(n.max(1)))
+        .sum();
+    assert_eq!(actual_units, expected_units, "{source} render units");
+
+    assert_eq!(payload.trips.motion_offsets.len(), 2);
+    let interval_count = payload.trips.motion_offsets[1] as usize;
+    assert!(interval_count > 0);
+    assert_eq!(payload.motion.t0.len(), interval_count);
+    assert_eq!(payload.motion.t1.len(), interval_count);
+    for i in 0..interval_count {
+        let t0 = payload.motion.base_time + payload.motion.t0[i];
+        let t1 = payload.motion.base_time + payload.motion.t1[i];
+        assert!(t0.is_finite() && t1.is_finite() && t1 > t0);
+        assert!(
+            [
+                payload.motion.a[i],
+                payload.motion.b[i],
+                payload.motion.c[i],
+                payload.motion.d[i]
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+        );
     }
+    assert!(
+        (0..interval_count)
+            .any(|i| payload.motion.b[i] + payload.motion.c[i] + payload.motion.d[i] > 0.0)
+    );
+
+    let shape_key = &payload.shapes[payload.trips.shape[0] as usize];
+    let shapes_resp = server
+        .get(&format!("/shapes/{source}?keys={shape_key}"))
+        .await;
+    shapes_resp.assert_status_ok();
+    shapes_resp.assert_header("cache-control", "public, max-age=31536000, immutable");
+    let shapes: ShapesResponse = shapes_resp.json();
+    let shape = shapes.shapes.get(shape_key).expect("referenced shape");
+    assert!(shape.coords.len() >= 4 && shape.coords.len().is_multiple_of(2));
+    assert_eq!(shape.distances_m.len() * 2, shape.coords.len());
+    assert!(shape.coords.iter().all(|v| v.is_finite()));
+
     // Exercise the live transport path using the computed render generation.
     let hot = trajectories
         .snapshot(source, Some(fixed_time()))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("historical snapshot");
     trajectories.publish_live(source, (*hot).clone()).await;
     let live = server.get(&format!("/trajectories/{source}")).await;
     live.assert_status_ok();
-    let live_count =
-        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(live.as_bytes()), None)
-            .unwrap()
-            .map(|batch| batch.unwrap().num_rows())
-            .sum::<usize>();
+    let live_payload: Trajectories = live.json();
+    let live_count: usize = live_payload
+        .trips
+        .unit_count
+        .iter()
+        .map(|&n| usize::from(n.max(1)))
+        .sum();
     assert_eq!(live_count, expected_units);
+
+    drop(server);
+    drop(trajectories);
+    let reopened = TestServer::new(
+        backend::api::router(app_state(ctx.storage()))
+            .split_for_parts()
+            .0,
+    );
+    let response = reopened
+        .get(&format!("/shapes/{source}?keys={shape_key}"))
+        .await;
+    response.assert_status_ok();
+    response.assert_header("cache-control", "public, max-age=31536000, immutable");
+    let restored: ShapesResponse = response.json();
+    assert_eq!(restored.shapes[shape_key].coords, shape.coords);
+    assert_eq!(restored.shapes[shape_key].distances_m, shape.distances_m);
 }
 
 #[tokio::test]
-async fn subway_segments_render_one_arrow_unit_per_car() {
+async fn subway_segments_render_one_unit_per_car() {
     assert_trajectory(Source::MtaSubway, 8).await;
 }
 #[tokio::test]
-async fn mta_bus_route_renders_one_moving_arrow_unit() {
+async fn mta_bus_route_renders_one_moving_unit() {
     assert_trajectory(Source::MtaBus, 1).await;
 }
 #[tokio::test]
-async fn njt_bus_route_renders_one_moving_arrow_unit() {
+async fn njt_bus_route_renders_one_moving_unit() {
     assert_trajectory(Source::NjtBus, 1).await;
 }

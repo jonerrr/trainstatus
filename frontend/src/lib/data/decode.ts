@@ -5,7 +5,8 @@ import type {
 	RouteService,
 	Service,
 	ServiceTrip,
-	Source
+	Source,
+	StopScheduleRelationship
 } from '#lib/client/index.js';
 
 /** One stop visit of a trip. Times are epoch milliseconds. */
@@ -16,6 +17,9 @@ export interface Call {
 	sequence: number;
 	arrival: number;
 	departure: number;
+	lastSeenAt?: number;
+	stopStatus?: string;
+	scheduleRelationship?: StopScheduleRelationship;
 	platformEdges: readonly string[];
 }
 
@@ -66,35 +70,63 @@ export function decodeRoute(
 	fetchedAt: number | null = null
 ): RouteData {
 	const { trips, stops, calls } = route;
-	const length = calls.trip.length;
+	if (calls.call_offsets.length !== trips.length + 1 || calls.call_offsets[0] !== 0) {
+		throw new Error(`Service call_offsets for ${routeId} mismatch trips`);
+	}
+	for (let t = 0; t < trips.length; t++) {
+		const start = calls.call_offsets[t];
+		const end = calls.call_offsets[t + 1];
+		if (!Number.isInteger(end) || end < start) {
+			throw new Error(`Service call_offsets for ${routeId} are invalid`);
+		}
+	}
+	const length = calls.call_offsets[trips.length];
 	for (const column of [
 		calls.stop,
 		calls.sequence,
 		calls.arrival,
-		calls.departure,
+		...(calls.dwell ? [calls.dwell] : []),
+		...(calls.last_seen_at ? [calls.last_seen_at] : []),
+		...(calls.stop_status ? [calls.stop_status] : []),
+		...(calls.schedule_relationship ? [calls.schedule_relationship] : []),
 		...(calls.platform_edges ? [calls.platform_edges] : [])
 	]) {
 		if (column.length !== length)
 			throw new Error(`Service columns for ${routeId} differ in length`);
 	}
-	const callsByTrip = new Map<string, Call[]>(trips.map((trip) => [trip.id, []]));
+	const callsByTrip = new Map<string, Call[]>();
 	const callsByStop = new Map<string, Call[]>();
-	for (let i = 0; i < length; i++) {
-		index('trip', calls.trip[i], trips.length);
-		index('stop', calls.stop[i], stops.length);
-		const call: Call = {
-			tripId: trips[calls.trip[i]].id,
-			routeId,
-			stopId: stops[calls.stop[i]],
-			sequence: calls.sequence[i],
-			arrival: calls.arrival[i] * 1000,
-			departure: calls.departure[i] * 1000,
-			platformEdges: calls.platform_edges?.[i] ?? []
-		};
-		callsByTrip.get(call.tripId)!.push(call);
-		let atStop = callsByStop.get(call.stopId);
-		if (!atStop) callsByStop.set(call.stopId, (atStop = []));
-		atStop.push(call);
+	for (let t = 0; t < trips.length; t++) {
+		const tripId = trips[t].id;
+		const start = calls.call_offsets[t];
+		const end = calls.call_offsets[t + 1];
+		const tripCalls: Call[] = [];
+		for (let i = start; i < end; i++) {
+			index('stop', calls.stop[i], stops.length);
+			const arrivalSec = calls.base_time + calls.arrival[i];
+			const dwellSec = calls.dwell?.[i] ?? 0;
+			const call: Call = {
+				tripId,
+				routeId,
+				stopId: stops[calls.stop[i]],
+				sequence: calls.sequence[i],
+				arrival: arrivalSec * 1000,
+				departure: (arrivalSec + dwellSec) * 1000,
+				...(calls.last_seen_at
+					? { lastSeenAt: (calls.base_time + calls.last_seen_at[i]) * 1000 }
+					: {}),
+				...(calls.stop_status ? { stopStatus: calls.stop_status[i] } : {}),
+				...(calls.schedule_relationship
+					? { scheduleRelationship: calls.schedule_relationship[i] }
+					: {}),
+				platformEdges: calls.platform_edges?.[i] ?? []
+			};
+			tripCalls.push(call);
+			let atStop = callsByStop.get(call.stopId);
+			if (!atStop) callsByStop.set(call.stopId, (atStop = []));
+			atStop.push(call);
+		}
+		callsByTrip.set(tripId, tripCalls);
 	}
 	for (const atStop of callsByStop.values()) atStop.sort((a, b) => a.arrival - b.arrival);
 	return {

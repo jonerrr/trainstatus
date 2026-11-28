@@ -25,6 +25,25 @@ pub mod feed {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Debug)]
+pub struct MapAssetsConfig {
+    pub basemap_pmtiles: std::path::PathBuf,
+    pub glyphs_dir: std::path::PathBuf,
+}
+
+impl MapAssetsConfig {
+    pub fn from_env() -> Self {
+        Self {
+            basemap_pmtiles: var("BASEMAP_PMTILES")
+                .unwrap_or_else(|_| "/data/basemap.pmtiles".into())
+                .into(),
+            glyphs_dir: var("MAP_GLYPHS_DIR")
+                .unwrap_or_else(|_| "/assets/glyphs".into())
+                .into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub readiness: crate::app::Readiness,
@@ -32,6 +51,7 @@ pub struct AppState {
     pub network: crate::network::catalog::CatalogReader,
     pub operations: crate::operations::service::Operations,
     pub trajectories: crate::trajectory::service::TrajectoryService,
+    pub map_assets: MapAssetsConfig,
     pub history_budget: std::sync::Arc<tokio::sync::Semaphore>,
     pub history_admission: std::sync::Arc<tokio::sync::Semaphore>,
 }

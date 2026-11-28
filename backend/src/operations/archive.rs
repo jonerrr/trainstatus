@@ -371,6 +371,24 @@ impl ArchiveStore {
         at: DateTime<Utc>,
         trips: &[super::types::trip::TripRun],
     ) -> anyhow::Result<HashMap<RunId, GpsSample>> {
+        self.load_anchors(trips, |store, root| store.latest_anchor_sealed(root, at))
+    }
+
+    pub fn observation_anchors(
+        &self,
+        at: DateTime<Utc>,
+        trips: &[super::types::trip::TripRun],
+    ) -> anyhow::Result<HashMap<RunId, ObservationSample>> {
+        self.load_anchors(trips, |store, root| {
+            store.latest_observation_sealed(self.source, root, at)
+        })
+    }
+
+    fn load_anchors<T>(
+        &self,
+        trips: &[super::types::trip::TripRun],
+        read: impl Fn(&SampleStore, Option<&SampleRoot>) -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<HashMap<RunId, T>> {
         let mut dates: HashMap<NaiveDate, Vec<RunId>> = HashMap::new();
         for trip in trips {
             dates.entry(trip.partition_date).or_default().push(trip.id);
@@ -389,10 +407,7 @@ impl ArchiveStore {
                 let Some(entry) = page.runs.get(&run_id) else {
                     continue;
                 };
-                if let Some(sample) = self
-                    .sample_store
-                    .latest_anchor_sealed(entry.samples.as_deref(), at)?
-                {
+                if let Some(sample) = read(&self.sample_store, entry.samples.as_deref())? {
                     anchors.insert(run_id, sample);
                 }
             }

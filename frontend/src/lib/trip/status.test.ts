@@ -58,6 +58,7 @@ describe('tripStatusSummary', () => {
 	it('formats EN_ROUTE as en route with target stop and eta', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -79,6 +80,7 @@ describe('tripStatusSummary', () => {
 	it('formats AT_STOP as at stop', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -103,6 +105,7 @@ describe('tripStatusSummary', () => {
 		(status, description, etaLabel) => {
 			const trip: ServiceTrip = {
 				id: 'trip-1',
+				partition_date: '2026-10-05',
 				vehicle_id: 'train-1',
 				direction: 1,
 				status: {
@@ -124,6 +127,7 @@ describe('tripStatusSummary', () => {
 	it('uses the displayed stop prediction even when another stop is due sooner', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -142,6 +146,7 @@ describe('tripStatusSummary', () => {
 	it('omits the countdown when the observed stop has no matching call', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -161,6 +166,7 @@ describe('tripStatusSummary', () => {
 	it('formats INCOMING_AT / approaching as Approaching', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'bus-1',
 			direction: 0,
 			status: {
@@ -179,6 +185,7 @@ describe('tripStatusSummary', () => {
 	it('formats unassigned subway train as departs from origin', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -196,6 +203,7 @@ describe('tripStatusSummary', () => {
 	it('handles null status by using next call stop', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'bus-1',
 			direction: 0,
 			status: null,
@@ -215,6 +223,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -235,6 +244,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -254,6 +264,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -278,6 +289,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -294,6 +306,7 @@ describe('tripVehicleSummary', () => {
 	it('formats subway consist model and car count', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			data: {
@@ -310,6 +323,7 @@ describe('tripVehicleSummary', () => {
 	it('formats subway consist with car count only', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			data: {
@@ -326,6 +340,7 @@ describe('tripVehicleSummary', () => {
 	it('formats bus vehicle ID and delay deviation', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -343,6 +358,7 @@ describe('tripVehicleSummary', () => {
 	it('formats early bus deviation', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -359,6 +375,7 @@ describe('tripVehicleSummary', () => {
 	it('omits deviation if within 2 minutes', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -374,6 +391,7 @@ describe('tripVehicleSummary', () => {
 	it('returns safe undefined summary for unexpected source', () => {
 		const trip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			data: { source: 'unexpected_source' as never }

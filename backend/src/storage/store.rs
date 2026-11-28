@@ -67,7 +67,7 @@ impl Storage {
 
 // Only the application's owner trees and the filenames its publishers generate are eligible.
 fn cleanup_abandoned_publications(root: &Path) -> anyhow::Result<()> {
-    for owner in ["network", "operations", "alerts"] {
+    for owner in ["network", "operations", "alerts", "trajectory"] {
         let path = root.join(owner);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_dir() => sweep_directory(root, &path)?,
@@ -142,6 +142,7 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
     match &parts[..len] {
         ["operations", source, "blocks"] if source_name(source) => hex_digest(target),
         ["alerts", "records"] => hex_digest(target),
+        ["trajectory", source] if source_name(source) => hex_digest(target),
         ["operations", source] if source_name(source) => target == "journal",
         ["operations", source, "checkpoint" | "archive"] if source_name(source) => {
             target == "manifest.trst"

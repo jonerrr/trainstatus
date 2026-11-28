@@ -21,7 +21,7 @@ pub fn test_owners(storage: Storage) -> TestOwners {
     let network = Network::new(storage.clone(), index.clone()).expect("network owner");
     let ingestor = OperationsIngestor::new(storage.clone(), live_snapshots.clone(), index.clone())
         .expect("operations ingestor");
-    let alerts = Alerts::new(storage.clone(), index.clone()).expect("alerts owner");
+    let alerts = Alerts::new(storage.clone(), index).expect("alerts owner");
     TestOwners {
         storage,
         ingestor,

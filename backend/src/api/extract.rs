@@ -1,10 +1,83 @@
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
 use crate::source::Source;
+
+/// Returns `true` if the client's `If-None-Match` header matches the stored ETag hash.
+/// Uses weak comparison, so validators weakened by intermediaries still match.
+pub fn etag_matches(request_headers: &HeaderMap, etag_hash: &str) -> bool {
+    let quoted = format!("\"{}\"", etag_hash);
+    request_headers
+        .get_all(http::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.trim_start_matches("W/") == quoted)
+}
+
+pub fn etag_json_response(
+    request_headers: &HeaderMap,
+    body: Bytes,
+    etag_hash: &str,
+    cache_control: &'static str,
+) -> Response {
+    let quoted_etag = format!("\"{}\"", etag_hash);
+    if etag_matches(request_headers, etag_hash) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, quoted_etag.as_str()),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ETAG, quoted_etag.as_str()),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub fn historical_json_response(at: DateTime<Utc>, body: Bytes) -> Response {
+    let cache_control = if at <= Utc::now() - chrono::Duration::hours(6) {
+        "public, max-age=3600"
+    } else {
+        "no-store"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub fn bad_request(message: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, message).into_response()
+}
+
+pub fn source_unavailable(message: &'static str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "30")],
+        message,
+    )
+        .into_response()
+}
 
 /// Validated `{source}` path segment: same extraction and rejection as [`Path<Source>`],
 /// and records `trainstatus.source` on the active HTTP server span.
@@ -51,20 +124,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::TimeQuery;
-    use chrono::{DateTime, Utc};
-
-    #[test]
-    fn historical_time_requires_representable_visit_and_anchor_windows() {
-        for at in [
-            DateTime::<Utc>::MAX_UTC.timestamp(),
-            DateTime::<Utc>::MIN_UTC.timestamp(),
-        ] {
-            assert!(serde_json::from_value::<TimeQuery>(serde_json::json!({ "at": at })).is_err());
-        }
-        let at = 1_794_518_580_i64;
-        let parsed: TimeQuery = serde_json::from_value(serde_json::json!({ "at": at })).unwrap();
-        assert_eq!(parsed.at.unwrap().timestamp(), at);
-    }
-}
+#[path = "tests/extract.rs"]
+mod tests;

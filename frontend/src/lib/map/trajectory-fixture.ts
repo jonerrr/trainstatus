@@ -1,22 +1,35 @@
-import type { MotionInterval, Source } from '#lib/client/index.js';
+import type { ShapesResponse, Source, Trajectories } from '#lib/client/index.js';
 
 import {
-	Field,
-	FixedSizeList,
-	Float64,
-	List,
-	Table,
-	tableFromArrays,
-	tableToIPC,
-	vectorFromArray
-} from 'apache-arrow';
+	decodeTrajectories,
+	type MotionInterval,
+	type RenderUnitTable,
+	type TrajectoryShape
+} from './trajectory';
 
-/** Synthetic Arrow payload using the same nested columns as the wire format. */
-export function trajectoryFixture(
-	ids = ['vehicle-1'],
+export interface TrajectoryFixtureOptions {
+	source?: Source;
+	tripIds?: string[];
+	routeId?: string;
+	shapeKey?: string;
+	positions?: [number, number][];
+	distances?: number[];
+	motion?: MotionInterval[];
+	color?: [number, number, number];
+	lengthM?: number;
+	unitCount?: number;
+	updatedAt?: number | null;
+	at?: number | null;
+}
+
+/** Synthetic JSON responses matching `/api/v1/trajectories/{source}` and `/api/v1/shapes/{source}`. */
+export function trajectoryResponseFixture(
 	end = 200,
 	{
 		source = 'mta_subway',
+		tripIds = ['trip-1'],
+		routeId = 'A',
+		shapeKey = 'right-angle',
 		positions = [
 			[-74, 40],
 			[-73, 40],
@@ -25,52 +38,121 @@ export function trajectoryFixture(
 		distances = [0, 50, 100],
 		motion = [{ t0: 100, t1: end, a: 0, b: 0, c: 300, d: -200 }],
 		color = [0, 100, 200],
-		lengthM = 20
-	}: {
-		source?: Source;
-		positions?: [number, number][];
-		distances?: number[];
-		motion?: MotionInterval[];
-		color?: [number, number, number];
-		lengthM?: number;
-	} = {}
-): ArrayBuffer {
-	const count = ids.length;
-	const values = <T>(value: T) => ids.map(() => value);
-	const metadata = tableFromArrays({
-		render_unit_id: ids,
-		source: values(source),
-		trip_id: values('trip-1'),
-		route_id: values('A'),
-		icon_key: ids.map((_, i) =>
-			source === 'mta_subway' ? (i === 0 ? 'rail_head' : 'rail_car') : 'bus'
-		),
-		unit_index: Int32Array.from(ids, (_, i) => i),
-		unit_count: values(count),
-		is_head: ids.map((_, i) => i === 0),
-		length_m: values(lengthM),
-		passengers: values(12),
-		color: values(color),
-		shape_key: values('right-angle'),
-		offset_m: values(0)
-	});
-	const shared = new Table({
-		shape_distances: vectorFromArray(
-			ids.map((_, i) => (i === 0 ? distances : [])),
-			new List(new Field('item', new Float64(), false))
-		),
-		motion: vectorFromArray(
-			ids.map((_, i) => (i === 0 ? motion.map((p) => [p.t0, p.t1, p.a, p.b, p.c, p.d]) : [])),
-			new List(
-				new Field('item', new FixedSizeList(6, new Field('item', new Float64(), true)), true)
-			)
-		),
-		shape_positions: vectorFromArray(
-			ids.map((_, i) => (i === 0 ? positions : [])),
-			new List(
-				new Field('item', new FixedSizeList(2, new Field('item', new Float64(), true)), true)
-			)
-		)
-	});
-	return Uint8Array.from(tableToIPC(metadata.assign(shared))).buffer;
+		lengthM = 20,
+		unitCount = 0,
+		updatedAt = null,
+		at = null
+	}: TrajectoryFixtureOptions = {}
+): { trajectories: Trajectories; shapes: ShapesResponse } {
+	const baseTime = motion.length ? Math.floor(Math.min(...motion.map((m) => m.t0))) : 0;
+	const motionOffsets = [0];
+	const t0: number[] = [];
+	const t1: number[] = [];
+	const a: number[] = [];
+	const b: number[] = [];
+	const c: number[] = [];
+	const d: number[] = [];
+
+	for (let i = 0; i < tripIds.length; i++) {
+		for (const interval of motion) {
+			t0.push(interval.t0 - baseTime);
+			t1.push(interval.t1 - baseTime);
+			a.push(interval.a);
+			b.push(interval.b);
+			c.push(interval.c);
+			d.push(interval.d);
+		}
+		motionOffsets.push(t0.length);
+	}
+
+	const trajectories: Trajectories = {
+		source,
+		...(updatedAt !== null ? { updated_at: updatedAt } : {}),
+		...(at !== null ? { at } : {}),
+		routes: tripIds.length ? [routeId] : [],
+		route_colors: tripIds.length ? [color] : [],
+		shapes: tripIds.length ? [shapeKey] : [],
+		trips: {
+			id: tripIds,
+			route: tripIds.map(() => 0),
+			shape: tripIds.map(() => 0),
+			unit_count: tripIds.map(() => unitCount),
+			length_m: tripIds.map(() => lengthM),
+			motion_offsets: motionOffsets
+		},
+		motion: {
+			base_time: baseTime,
+			t0,
+			t1,
+			a,
+			b,
+			c,
+			d
+		}
+	};
+
+	const shapes: ShapesResponse = {
+		source,
+		shapes: tripIds.length
+			? {
+					[shapeKey]: {
+						coords: positions.flat(),
+						distances_m: distances
+					}
+				}
+			: {}
+	};
+
+	return { trajectories, shapes };
+}
+
+export function trajectoryTableFixture(
+	end = 200,
+	options: TrajectoryFixtureOptions = {}
+): RenderUnitTable {
+	const { trajectories, shapes } = trajectoryResponseFixture(end, options);
+	const shapeMap = new Map<string, TrajectoryShape>(
+		Object.entries(shapes.shapes).map(([key, shape]) => [
+			key,
+			{ key, coords: shape.coords, distancesM: shape.distances_m }
+		])
+	);
+	return decodeTrajectories(trajectories, shapeMap);
+}
+
+/** In-memory fetch handler routing `/trajectories` and `/shapes` requests to a fixture callback. */
+export function trajectoryFetcher(
+	handler: (
+		url: string,
+		init?: RequestInit
+	) =>
+		| Promise<Response | { trajectories: Trajectories; shapes: ShapesResponse }>
+		| Response
+		| { trajectories: Trajectories; shapes: ShapesResponse }
+): typeof fetch {
+	const knownShapes = new Map<string, ShapesResponse['shapes'][string]>();
+	return (async (input, init) => {
+		const url = String(input);
+		const parsed = new URL(url, 'http://localhost');
+		if (parsed.pathname.startsWith('/api/v1/shapes/')) {
+			const source = parsed.pathname.split('/').at(-1) as Source;
+			const keys = (parsed.searchParams.get('keys') ?? '').split(',').filter(Boolean);
+			const shapes: ShapesResponse['shapes'] = {};
+			for (const key of keys) {
+				const shape = knownShapes.get(key);
+				if (shape) shapes[key] = shape;
+			}
+			return Response.json({ source, shapes } satisfies ShapesResponse);
+		}
+		const result = await handler(url, init);
+		if (result instanceof Response) return result;
+		for (const [key, shape] of Object.entries(result.shapes.shapes)) {
+			knownShapes.set(key, shape);
+		}
+		const headers =
+			result.trajectories.updated_at != null
+				? { etag: `"etag-${result.trajectories.updated_at}"` }
+				: undefined;
+		return Response.json(result.trajectories, { headers });
+	}) as typeof fetch;
 }

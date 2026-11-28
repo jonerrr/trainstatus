@@ -251,6 +251,7 @@ describe('nearby departures', () => {
 		const read = f.reads.find((r) => r.routeId === 'A')!;
 		const service = f.serviceFor('A', [['near', 2, 0]]);
 		service.calls.arrival[0] = chartNow / 1000;
+		service.calls.dwell = [120];
 		read.value = decodeRoute('mta_bus', 'A', service);
 		const options = boardingOptions(f.origin, f.catalogs, f.incoming);
 		expect(

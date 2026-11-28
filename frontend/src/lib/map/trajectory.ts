@@ -1,20 +1,39 @@
-import type { MotionInterval, Source, TrajectoryShape } from '#lib/client/index.js';
+import type { Source, Trajectories } from '#lib/client/index.js';
 
-import { tableFromIPC, type Vector } from 'apache-arrow';
+export interface MotionInterval {
+	t0: number;
+	t1: number;
+	a: number;
+	b: number;
+	c: number;
+	d: number;
+}
+
+export interface TrajectoryShape {
+	key: string;
+	/** Flat WGS84 coordinates `[lon0, lat0, lon1, lat1, ...]`. */
+	coords: readonly number[];
+	/** Cumulative EPSG:6538 distances in meters, parallel to coordinate pairs. */
+	distancesM: readonly number[];
+}
 
 interface TripMotion {
+	routeId: string;
 	distance: number;
 	shape: TrajectoryShape;
 	motion: MotionInterval[];
 }
+
 interface Unit extends ActiveVehicle {
 	offset: number;
 	trip: TripMotion;
 }
+
 export interface RenderUnitTable {
 	units: Unit[];
 	trips: Map<string, TripMotion>;
 }
+
 export interface ActiveVehicle {
 	renderUnitId: string;
 	source: Source;
@@ -27,69 +46,119 @@ export interface ActiveVehicle {
 	position: [number, number];
 	bearing: number;
 }
-function list(value: Vector): number[] {
-	return Array.from({ length: value.length }, (_, i) => Number(value.get(i)));
-}
-function pair(value: Vector): [number, number] {
-	return [Number(value.get(0)), Number(value.get(1))];
+
+function assertIndex(name: string, value: number, length: number) {
+	if (!Number.isInteger(value) || value < 0 || value >= length) {
+		throw new Error(`Trajectory ${name} index ${value} is out of bounds`);
+	}
 }
 
-export function renderUnitTableFromIPC(buffer: ArrayBuffer): RenderUnitTable {
-	const table = tableFromIPC(new Uint8Array(buffer));
-	const get = (name: string, row: number) => table.getChild(name)!.get(row);
-	const shapes = new Map<string, TrajectoryShape>();
+export function decodeTrajectories(
+	body: Trajectories,
+	shapes: ReadonlyMap<string, TrajectoryShape>
+): RenderUnitTable {
+	const {
+		source,
+		routes,
+		route_colors: routeColors,
+		shapes: shapeKeys,
+		trips: cols,
+		motion
+	} = body;
+	if (!cols || !motion || !Array.isArray(cols.id) || !Array.isArray(motion.t0)) {
+		throw new Error('Malformed trajectory payload');
+	}
+	const tripCount = cols.id.length;
+	for (const column of [cols.route, cols.shape, cols.unit_count, cols.length_m]) {
+		if (!Array.isArray(column) || column.length !== tripCount) {
+			throw new Error('Trajectory trip columns differ in length');
+		}
+	}
+	if (!Array.isArray(cols.motion_offsets) || cols.motion_offsets.length !== tripCount + 1) {
+		throw new Error('Trajectory motion_offsets length mismatch');
+	}
+	if (routes.length !== routeColors.length) {
+		throw new Error('Trajectory route_colors length mismatch');
+	}
+	const intervalCount = cols.motion_offsets[tripCount];
+	if (cols.motion_offsets[0] !== 0 || !Number.isInteger(intervalCount) || intervalCount < 0) {
+		throw new Error('Invalid trajectory motion_offsets bounds');
+	}
+	for (const column of [motion.t0, motion.t1, motion.a, motion.b, motion.c, motion.d]) {
+		if (!Array.isArray(column) || column.length !== intervalCount) {
+			throw new Error('Trajectory motion columns differ in length');
+		}
+	}
+
 	const trips = new Map<string, TripMotion>();
-	for (let row = 0; row < table.numRows; row++) {
-		const key = String(get('shape_key', row));
-		const positions = get('shape_positions', row) as Vector;
-		if (positions.length) {
-			shapes.set(key, {
-				key,
-				positions: Array.from({ length: positions.length }, (_, i) => pair(positions.get(i))),
-				distances_m: list(get('shape_distances', row))
+	const units: Unit[] = [];
+
+	for (let i = 0; i < tripCount; i++) {
+		const routeIdx = cols.route[i];
+		const shapeIdx = cols.shape[i];
+		assertIndex('route', routeIdx, routes.length);
+		assertIndex('shape', shapeIdx, shapeKeys.length);
+
+		const start = cols.motion_offsets[i];
+		const end = cols.motion_offsets[i + 1];
+		if (!Number.isInteger(start) || !Number.isInteger(end) || start > end || end > intervalCount) {
+			throw new Error(`Invalid motion offset range [${start}, ${end}]`);
+		}
+
+		const shapeKey = shapeKeys[shapeIdx];
+		const shape = shapes.get(shapeKey);
+		if (!shape || start === end) continue;
+
+		const tripMotion: MotionInterval[] = [];
+		for (let m = start; m < end; m++) {
+			tripMotion.push({
+				t0: motion.base_time + motion.t0[m],
+				t1: motion.base_time + motion.t1[m],
+				a: motion.a[m],
+				b: motion.b[m],
+				c: motion.c[m],
+				d: motion.d[m]
+			});
+		}
+
+		const tripId = cols.id[i];
+		const routeId = routes[routeIdx];
+		const rawColor = routeColors[routeIdx];
+		const color: [number, number, number] = [rawColor[0], rawColor[1], rawColor[2]];
+		const trip: TripMotion = { routeId, distance: 0, shape, motion: tripMotion };
+		trips.set(`${source}:${tripId}`, trip);
+
+		const rawCount = cols.unit_count[i];
+		const lengthM = cols.length_m[i];
+		const expanded = rawCount > 0;
+		const count = expanded ? rawCount : 1;
+		for (let idx = 0; idx < count; idx++) {
+			const isHead = idx === 0;
+			const iconKey = source === 'mta_subway' ? (isHead ? 'rail_head' : 'rail_car') : 'bus';
+			units.push({
+				renderUnitId: `${source}:${tripId}:${idx}`,
+				source,
+				tripId,
+				routeId,
+				iconKey,
+				isHead,
+				lengthM,
+				color,
+				position: [0, 0],
+				bearing: 0,
+				offset: expanded ? (idx + 0.5) * lengthM : 0,
+				trip
 			});
 		}
 	}
-	for (let row = 0; row < table.numRows; row++) {
-		const values = get('motion', row) as Vector;
-		if (!values.length) continue;
-		const motion = Array.from({ length: values.length }, (_, i) => {
-			const v = list(values.get(i));
-			return { t0: v[0], t1: v[1], a: v[2], b: v[3], c: v[4], d: v[5] };
-		});
-		const shape = shapes.get(String(get('shape_key', row)))!;
-		const source = get('source', row) as Source;
-		const key = `${source}:${get('trip_id', row)}`;
-		trips.set(key, { distance: 0, shape, motion });
-	}
-	const units: Unit[] = [];
-	for (let row = 0; row < table.numRows; row++) {
-		const source = get('source', row) as Source;
-		const tripId = String(get('trip_id', row));
-		const trip = trips.get(`${source}:${tripId}`)!;
-		const color = list(get('color', row));
-		units.push({
-			renderUnitId: String(get('render_unit_id', row)),
-			source,
-			tripId,
-			routeId: String(get('route_id', row)),
-			iconKey: String(get('icon_key', row)),
-			isHead: Boolean(get('is_head', row)),
-			lengthM: Number(get('length_m', row)),
-			color: [color[0], color[1], color[2]],
-			position: [0, 0],
-			bearing: 0,
-			offset: Number(get('offset_m', row)),
-			trip
-		});
-	}
+
 	return { units, trips };
 }
 
 /** Binary search uses exactly the backend's projected distance metric. */
 export function positionAtDistance(shape: TrajectoryShape, distance: number): [number, number] {
-	const d = shape.distances_m,
-		p = shape.positions;
+	const d = shape.distancesM;
+	const c = shape.coords;
 	const s = Math.max(0, Math.min(distance, d[d.length - 1]));
 	let lo = 0,
 		hi = d.length - 1;
@@ -101,8 +170,11 @@ export function positionAtDistance(shape: TrajectoryShape, distance: number): [n
 	const i = Math.max(0, lo - 1),
 		j = Math.min(i + 1, d.length - 1);
 	const u = d[j] === d[i] ? 0 : (s - d[i]) / (d[j] - d[i]);
-	return [p[i][0] + u * (p[j][0] - p[i][0]), p[i][1] + u * (p[j][1] - p[i][1])];
+	const ix = i * 2;
+	const jx = j * 2;
+	return [c[ix] + u * (c[jx] - c[ix]), c[ix + 1] + u * (c[jx + 1] - c[ix + 1])];
 }
+
 function bearing(shape: TrajectoryShape, s: number): number {
 	const from = positionAtDistance(shape, s - 2),
 		to = positionAtDistance(shape, s + 2);
@@ -120,6 +192,7 @@ function bearing(shape: TrajectoryShape, s: number): number {
 		360
 	);
 }
+
 export function buildActiveVehiclesAtTime(
 	renderUnits: RenderUnitTable,
 	t: number,
@@ -132,7 +205,7 @@ export function buildActiveVehiclesAtTime(
 		const distance = unit.trip.distance - unit.offset;
 		if (
 			unit.source === 'mta_subway' &&
-			(distance < 0 || distance > unit.trip.shape.distances_m.at(-1)!)
+			(distance < 0 || distance > unit.trip.shape.distancesM.at(-1)!)
 		)
 			continue;
 		const position = positionAtDistance(unit.trip.shape, distance);
@@ -144,6 +217,7 @@ export function buildActiveVehiclesAtTime(
 	target.length = count;
 	return target;
 }
+
 export function normalizeBearingForIcon(bearing: number): number {
 	return (360 - bearing) % 360;
 }

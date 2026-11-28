@@ -16,6 +16,14 @@ export interface RouteShapeProperties {
 	shuttle: boolean;
 }
 
+function coordsToPairs(coords: readonly number[]): [number, number][] {
+	const pairs: [number, number][] = [];
+	for (let i = 0; i < coords.length; i += 2) {
+		pairs.push([coords[i], coords[i + 1]]);
+	}
+	return pairs;
+}
+
 /**
  * Route polylines for each distinct source/route/shape in the trajectory payload.
  * Feature properties retain catalog route identity for highlight and hit targets.
@@ -28,24 +36,21 @@ export function buildActiveRouteShapesGeoJSON(
 	for (const [source, table] of tables) {
 		const catalog = catalogFor(source);
 		if (!catalog) continue;
-		const unitsByTrip = new Map(table.units.map((unit) => [`${unit.source}:${unit.tripId}`, unit]));
 		const seenShapes = new Set<string>();
-		for (const [tripKey, trip] of table.trips) {
-			if (!trip.shape.positions.length) continue;
-			const unit = unitsByTrip.get(tripKey);
-			if (!unit) continue;
-			const shapeKey = `${source}:${unit.routeId}:${trip.shape.key}`;
+		for (const trip of table.trips.values()) {
+			if (trip.shape.coords.length < 4) continue;
+			const shapeKey = `${source}:${trip.routeId}:${trip.shape.key}`;
 			if (seenShapes.has(shapeKey)) continue;
 			seenShapes.add(shapeKey);
-			const route = catalog.routesById.get(unit.routeId);
+			const route = catalog.routesById.get(trip.routeId);
 			const shuttle =
 				route?.data.source === 'mta_bus' && route.data.service_types.includes('SHUTTLE');
 			features.push({
 				type: 'Feature',
-				id: unit.routeId,
+				id: trip.routeId,
 				properties: {
-					id: unit.routeId,
-					route_id: unit.routeId,
+					id: trip.routeId,
+					route_id: trip.routeId,
 					source,
 					short_name: route?.short_name ?? '',
 					long_name: route?.long_name ?? '',
@@ -55,7 +60,7 @@ export function buildActiveRouteShapesGeoJSON(
 				},
 				geometry: {
 					type: 'LineString',
-					coordinates: trip.shape.positions
+					coordinates: coordsToPairs(trip.shape.coords)
 				}
 			});
 		}
@@ -64,3 +69,42 @@ export function buildActiveRouteShapesGeoJSON(
 }
 
 export type RoutesGeoJSON = FeatureCollection<LineString, RouteShapeProperties>;
+
+/** Reuse the previous GeoJSON object when active `(source, route, shape)` keys and catalogs match. */
+export function createRouteShapesMemo() {
+	let lastKeys: string[] = [];
+	let lastCatalogs = new Map<Source, CatalogData | undefined>();
+	let lastValue: RoutesGeoJSON = { type: 'FeatureCollection', features: [] };
+
+	return (
+		tables: ReadonlyMap<Source, RenderUnitTable>,
+		catalogFor: (source: Source) => CatalogData | undefined
+	): RoutesGeoJSON => {
+		const keys: string[] = [];
+		const catalogs = new Map<Source, CatalogData | undefined>();
+		for (const [source, table] of tables) {
+			const catalog = catalogFor(source);
+			catalogs.set(source, catalog);
+			if (!catalog) continue;
+			for (const trip of table.trips.values()) {
+				if (trip.shape.coords.length < 4) continue;
+				keys.push(`${source}:${trip.routeId}:${trip.shape.key}`);
+			}
+		}
+		const uniqueKeys = [...new Set(keys)].sort();
+		const catalogsMatch =
+			catalogs.size === lastCatalogs.size &&
+			[...catalogs].every(([source, catalog]) => lastCatalogs.get(source) === catalog);
+		if (
+			catalogsMatch &&
+			uniqueKeys.length === lastKeys.length &&
+			uniqueKeys.every((key, i) => key === lastKeys[i])
+		) {
+			return lastValue;
+		}
+		lastKeys = uniqueKeys;
+		lastCatalogs = catalogs;
+		lastValue = buildActiveRouteShapesGeoJSON(tables, catalogFor);
+		return lastValue;
+	};
+}

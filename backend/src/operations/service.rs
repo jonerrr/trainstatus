@@ -9,22 +9,26 @@
 //! - Status (from the trip's vehicle position): `stop_id` (current/next stop), subway
 //!   assignment and status text, MTA bus passengers/capacity/status, NJT occupancy, and
 //!   the observation time. Coordinates and bearing belong to the map transport.
-//! - Calls: trip, stop, visit sequence, arrival and departure. Subway tracks and platform
-//!   edges are not rendered and are omitted.
+//! - Calls: CSR `call_offsets`, `base_time`-relative `arrival`, optional `dwell`,
+//!   frozen-visit `last_seen_at`, subway `stop_status` and `platform_edges`, and optional
+//!   bus `schedule_relationship`.
+use super::history::{History, ObservationSample};
 use super::identity::RunId;
 use super::{
-    history::History,
     ingestor::SourceSnapshot,
     live::LiveSnapshots,
     types::{
-        position::VehicleObservation,
+        position::{
+            MtaBusPositionData, MtaSubwayPositionData, NjtBusPositionData, PositionData,
+            SampleData, VehicleObservation,
+        },
         trip::{StopVisit, TripRun},
     },
 };
 use crate::network::index::NetworkIndex;
 use crate::source::Source;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -55,7 +59,6 @@ impl RouteSelection {
 pub enum ServiceError {
     /// The source has no committed realtime snapshot yet.
     Unavailable,
-    UnknownRoutes(Vec<String>),
     Internal(anyhow::Error),
 }
 
@@ -70,6 +73,7 @@ enum Inputs {
     Historical {
         trips: Vec<TripRun>,
         stop_times: Vec<StopVisit>,
+        positions: Vec<VehicleObservation>,
     },
 }
 
@@ -89,7 +93,7 @@ impl Inputs {
     fn positions(&self) -> &[VehicleObservation] {
         match self {
             Self::Live(snapshot) => &snapshot.positions,
-            Self::Historical { .. } => &[],
+            Self::Historical { positions, .. } => positions,
         }
     }
 }
@@ -138,8 +142,8 @@ pub struct ServiceSnapshot {
     ordered_calls: Vec<usize>,
     statuses: HashMap<RunId, usize>,
     vehicle_statuses: HashMap<String, usize>,
-    // Assemble and cache the whole-source subway response once per generation.
-    whole: OnceLock<Bytes>,
+    // Assemble and cache the whole-source response bytes + BLAKE3 ETag once per generation.
+    whole: OnceLock<(Bytes, String)>,
 }
 
 impl ServiceSnapshot {
@@ -256,28 +260,50 @@ impl ServiceSnapshot {
         })
     }
 
-    /// Encoded response for the selection, or the requested IDs that are not routes.
-    pub fn encode(&self, selection: &RouteSelection) -> Result<Bytes, ServiceError> {
+    /// Encoded JSON response and BLAKE3 ETag for the selection, omitting unknown route IDs.
+    pub fn encode(&self, selection: &RouteSelection) -> Result<(Bytes, String), ServiceError> {
         match selection {
             RouteSelection::All => {
                 if let Some(whole) = self.whole.get() {
                     return Ok(whole.clone());
                 }
-                let whole = self.assemble(&self.routes)?;
-                Ok(self.whole.get_or_init(|| whole).clone())
+                let body = self.assemble(&self.routes)?;
+                let etag = blake3::hash(&body).to_hex().to_string();
+                Ok(self.whole.get_or_init(|| (body, etag)).clone())
             }
             RouteSelection::Routes(ids) => {
-                let unknown: Vec<String> = ids
-                    .iter()
-                    .filter(|id| !self.routes.contains_key(*id))
-                    .cloned()
-                    .collect();
-                if !unknown.is_empty() {
-                    return Err(ServiceError::UnknownRoutes(unknown));
-                }
-                Ok(self.assemble(ids.iter().filter_map(|id| self.routes.get_key_value(id)))?)
+                let body =
+                    self.assemble(ids.iter().filter_map(|id| self.routes.get_key_value(id)))?;
+                let etag = blake3::hash(&body).to_hex().to_string();
+                Ok((body, etag))
             }
         }
+    }
+}
+
+fn observation_from_sample(run_id: RunId, sample: ObservationSample) -> VehicleObservation {
+    VehicleObservation {
+        vehicle_id: sample.vehicle_id,
+        trip_id: Some(run_id),
+        stop_id: sample.stop_id,
+        updated_at: sample.observed_at,
+        data: match sample.data {
+            SampleData::MtaSubway(data) => PositionData::MtaSubway(MtaSubwayPositionData {
+                assigned: data.assigned,
+                status: data.status.map(|status| status.as_str().to_owned()),
+            }),
+            SampleData::MtaBus(data) => PositionData::MtaBus(MtaBusPositionData {
+                bearing: data.bearing,
+                passengers: data.passengers,
+                capacity: data.capacity,
+                status: data.status,
+                phase: data.phase,
+            }),
+            SampleData::NjtBus(data) => PositionData::NjtBus(NjtBusPositionData {
+                occupancy_status: data.occupancy_status,
+            }),
+        },
+        geom: None,
     }
 }
 
@@ -314,23 +340,32 @@ impl Operations {
             .live_snapshots
             .get(source)
             .ok_or(ServiceError::Unavailable)?;
-        let mut current = self.current[source.index()].lock().unwrap();
-        if let Some(snapshot) = current.as_ref()
-            && let Inputs::Live(pinned) = &snapshot.inputs
-            && Arc::ptr_eq(pinned, &persisted)
         {
-            return Ok(snapshot.clone());
+            let current = self.current[source.index()].lock().unwrap();
+            if let Some(snapshot) = current.as_ref()
+                && let Inputs::Live(pinned) = &snapshot.inputs
+                && Arc::ptr_eq(pinned, &persisted)
+            {
+                return Ok(snapshot.clone());
+            }
         }
         let route_ids: Vec<String> = persisted.network_revision.routes.keys().cloned().collect();
-        let snapshot = Arc::new(ServiceSnapshot::new(
+        let built = Arc::new(ServiceSnapshot::new(
             source,
             None,
-            Inputs::Live(persisted),
+            Inputs::Live(persisted.clone()),
             route_ids,
             self.encoder,
         ));
-        *current = Some(snapshot.clone());
-        Ok(snapshot)
+        let mut current = self.current[source.index()].lock().unwrap();
+        if let Some(existing) = current.as_ref()
+            && let Inputs::Live(pinned) = &existing.inputs
+            && Arc::ptr_eq(pinned, &persisted)
+        {
+            return Ok(existing.clone());
+        }
+        *current = Some(built.clone());
+        Ok(built)
     }
 
     pub async fn historical(
@@ -349,18 +384,26 @@ impl Operations {
             .collect();
         let route_ids: Vec<String> = match selection {
             RouteSelection::All => known.into_iter().collect(),
-            RouteSelection::Routes(ids) => {
-                let unknown: Vec<String> = ids
-                    .iter()
-                    .filter(|id| !known.contains(*id))
-                    .cloned()
-                    .collect();
-                if !unknown.is_empty() {
-                    return Err(ServiceError::UnknownRoutes(unknown));
-                }
-                ids.clone()
-            }
+            RouteSelection::Routes(ids) => ids
+                .iter()
+                .filter(|id| known.contains(*id))
+                .cloned()
+                .collect(),
         };
+        if matches!(selection, RouteSelection::Routes(_)) && route_ids.is_empty() {
+            let empty = ServiceSnapshot::new(
+                source,
+                Some(at.timestamp()),
+                Inputs::Historical {
+                    trips: vec![],
+                    stop_times: vec![],
+                    positions: vec![],
+                },
+                vec![],
+                self.encoder,
+            );
+            return empty.assemble(&empty.routes).map_err(ServiceError::from);
+        }
         let retained = self
             .history
             .load(
@@ -369,17 +412,48 @@ impl Operations {
                 matches!(selection, RouteSelection::Routes(_)).then_some(route_ids.as_slice()),
             )
             .await?;
-        let trips = retained.trips;
-        let stop_times = retained.stop_times;
+        let positions = retained
+            .anchors
+            .into_iter()
+            .map(|(run_id, sample)| observation_from_sample(run_id, sample))
+            .collect();
         let snapshot = ServiceSnapshot::new(
             source,
             Some(at.timestamp()),
-            Inputs::Historical { trips, stop_times },
+            Inputs::Historical {
+                trips: retained.trips,
+                stop_times: retained.stop_times,
+                positions,
+            },
             route_ids,
             self.encoder,
         );
-        // Requested routes are all present, so the snapshot's own routes are the selection.
-        snapshot.encode(&RouteSelection::All)
+        // Unknown IDs were already filtered out, so the snapshot's routes match the selection.
+        snapshot
+            .assemble(&snapshot.routes)
+            .map_err(ServiceError::from)
+    }
+
+    /// Loads retained observation samples for one run, optionally bounded to `[start, end]`.
+    pub async fn run_samples(
+        &self,
+        source: Source,
+        run_id: RunId,
+        partition_date: NaiveDate,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        match window {
+            Some((start, end)) => {
+                self.history
+                    .load_run_samples(source, run_id, partition_date, start, end)
+                    .await
+            }
+            None => {
+                self.history
+                    .load_all_run_samples(source, run_id, partition_date)
+                    .await
+            }
+        }
     }
 }
 

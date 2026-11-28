@@ -335,10 +335,13 @@ impl NetworkIndex {
     }
 
     pub fn upsert_revision(&self, revision: NetworkRevision, updated_at: DateTime<Utc>) {
-        let source = revision.source;
         let mut registry = self.registry.write().unwrap();
-        registry.revisions.insert(source, Arc::new(revision));
-        registry.source_updated_at.insert(source, updated_at);
+        registry
+            .source_updated_at
+            .insert(revision.source, updated_at);
+        registry
+            .revisions
+            .insert(revision.source, Arc::new(revision));
     }
 
     pub fn source_updated_at(&self, source: Source) -> Option<DateTime<Utc>> {
