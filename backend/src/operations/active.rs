@@ -96,13 +96,6 @@ impl ActiveState {
     pub fn positions(&self) -> Vec<VehicleObservation> {
         self.state.positions()
     }
-    #[cfg(test)]
-    pub fn restore_positions(
-        &mut self,
-        positions: Vec<CollectedObservation>,
-    ) -> anyhow::Result<()> {
-        self.state.restore_positions(positions)
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

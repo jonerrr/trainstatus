@@ -360,48 +360,6 @@ async fn resolves_shapes_by_membership_then_geometry_and_pins_revision() {
 }
 
 #[tokio::test]
-async fn omitted_rows_remain_retained_but_are_absent_from_current_snapshot() {
-    let (_ctx, ingestor, live) = ingestor().await;
-    let first = ingestor.ingest(snapshot()).await.unwrap();
-    let at = first.trips[0].created_at;
-    let empty = ingestor
-        .ingest(CollectedSnapshot {
-            source: Source::MtaSubway,
-            network_revision: None,
-            renormalize: None,
-            trips: vec![],
-            positions: vec![],
-        })
-        .await
-        .unwrap();
-    assert!(empty.trips.is_empty() && empty.stop_times.is_empty() && empty.positions.is_empty());
-    let current = live.get(Source::MtaSubway).unwrap();
-    assert!(current.trips.is_empty());
-    let retained = ingestor
-        .history()
-        .load(Source::MtaSubway, at + Duration::seconds(1), None)
-        .await
-        .unwrap();
-    assert_eq!(retained.trips.len(), 1);
-    assert_eq!(retained.stop_times.len(), 2);
-}
-
-#[tokio::test]
-async fn correlation_mapping_survives_subsecond_precision() {
-    let (_ctx, ingestor, _) = ingestor().await;
-    let mut input = snapshot();
-    input.trips[0].0.created_at += Duration::nanoseconds(123);
-    let saved = ingestor.ingest(input).await.unwrap();
-    assert_eq!(saved.positions[0].trip_id, Some(saved.trips[0].id));
-    assert!(
-        saved
-            .stop_times
-            .iter()
-            .all(|stop| stop.trip_id == saved.trips[0].id)
-    );
-}
-
-#[tokio::test]
 async fn stop_time_shared_snapshot_matches_committed_microseconds_on_replay() {
     let (_ctx, ingestor, live) = ingestor().await;
     let mut input = snapshot();
@@ -745,47 +703,15 @@ async fn cloned_ingestors_serialize_commits_and_publication_for_one_source() {
     let second = tokio::spawn(async move { ingestor.ingest(second_input).await });
     let first = first.await.unwrap().unwrap();
     let second = second.await.unwrap().unwrap();
-    assert!(first.committed_at <= second.committed_at);
+    assert_ne!(first.committed_at, second.committed_at);
+    let latest = if first.committed_at > second.committed_at {
+        &first
+    } else {
+        &second
+    };
     let published = live.get(Source::MtaSubway).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&published, &second));
-    assert_eq!(published.trips[0].original_id, "0A 0809 101/102");
-}
-
-#[tokio::test]
-async fn same_provider_run_identity_is_independent_across_sources() {
-    let ctx = TestContext::new();
-    let stores = ctx.owners();
-    stores
-        .network
-        .persist(support::mta_subway_dataset())
-        .await
-        .unwrap();
-    let subway = stores.ingestor.ingest(snapshot()).await.unwrap();
-    let bus_dataset = mta_bus_dataset();
-    let route_id = bus_dataset.routes[0].id.clone();
-    stores.network.persist(bus_dataset).await.unwrap();
-    let mut bus = snapshot();
-    set_occurrence(&mut bus, Source::MtaBus, "0A 0808 101/102");
-    bus.trips[0].0.route_id = route_id;
-    bus.trips[0].0.data = TripData::MtaBus(MtaBusData { deviation: None });
-    bus.trips[0].1.clear();
-    bus.positions.clear();
-    let bus = stores.ingestor.ingest(bus).await.unwrap();
-    assert_ne!(subway.trips[0].id, bus.trips[0].id);
-    assert_eq!(
-        bus.trips[0].id,
-        RunId::scheduled_bus(
-            Source::MtaBus,
-            &bus.trips[0].original_id,
-            bus.trips[0].partition_date
-        )
-    );
-    assert_eq!(
-        subway.trips[0].id,
-        RunId::mta_subway(&subway.trips[0].original_id, subway.trips[0].partition_date).unwrap()
-    );
-    assert_eq!(subway.trips[0].original_id, bus.trips[0].original_id);
-    assert_eq!(subway.trips[0].created_at, bus.trips[0].created_at);
+    assert!(std::sync::Arc::ptr_eq(&published, latest));
+    assert_eq!(published.trips[0].original_id, latest.trips[0].original_id);
 }
 
 #[tokio::test]

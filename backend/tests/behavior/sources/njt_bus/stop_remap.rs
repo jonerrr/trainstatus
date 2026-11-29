@@ -1,7 +1,7 @@
 use crate::support::{eastern_service_date, fixed_time, njt_bus_dataset};
 use backend::{
     integrations::gtfs_realtime::remap_realtime_stop_ids,
-    network::index::{NetworkIndex, NetworkRevision},
+    network::index::NetworkRevision,
     operations::identity::RunId,
     operations::types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
@@ -54,20 +54,6 @@ fn vehicle(stop_id: Option<&str>) -> VehicleObservation {
         }),
         geom: None,
     }
-}
-
-#[test]
-fn published_revision_contains_trip_patterns_and_stop_remap() {
-    let dataset = njt_bus_dataset();
-    let index = NetworkIndex::new();
-    index.publish_bundle(vec![NetworkRevision::from_dataset(&dataset)]);
-
-    let revision = index.get(Source::NjtBus).expect("published revision");
-    assert_eq!(
-        revision.trip_patterns["1"].shape_id.as_deref(),
-        Some("87-3")
-    );
-    assert_eq!(revision.stop_remap["16758"], "6509");
 }
 
 /// A published remap rewrites collapsed child gate ids to their canonical stop,

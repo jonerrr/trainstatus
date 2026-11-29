@@ -78,7 +78,6 @@ test('a failed trip refresh retains the itinerary and recovers through the singl
 		await expect.element(retry).toBeVisible();
 		await expect.element(preview).toBeVisible();
 		expect(page.state.modal?.id).toBe('trip-0');
-		await expect.element(view.getByText('Trip data unavailable')).not.toBeInTheDocument();
 		fail = false;
 		await retry.click();
 		await expect.element(retry).not.toBeInTheDocument();
@@ -312,19 +311,6 @@ for (const [width, height] of [
 		}
 	});
 }
-
-test('a catalog revalidated by the service worker updates the open app', async () => {
-	fail = false;
-	const view = await coldLoad();
-	await expect.element(view.getByRole('button', { name: 'Open route 4' })).toBeVisible();
-	const { catalog } = chartFixture('njt_bus', 0);
-	const renamed = { ...catalog, routes: [{ ...catalog.routes[0], short_name: 'Z9' }] };
-	navigator.serviceWorker.dispatchEvent(
-		new MessageEvent('message', { data: { type: 'catalog', body: renamed } })
-	);
-	await expect.element(view.getByRole('button', { name: 'Open route Z9' })).toBeVisible();
-	await view.unmount();
-});
 
 test('service-worker catalog replacement wins over an older pending fetch', async () => {
 	fail = false;

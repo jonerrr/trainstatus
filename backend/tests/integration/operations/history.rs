@@ -89,26 +89,65 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
     let stores = test_owners(storage);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     let at = fixed_time();
-    stores
-        .ingestor
-        .ingest(collected_trip("B94", &B94_STOP_IDS))
-        .await
-        .unwrap();
     let later = at + chrono::Duration::seconds(1);
-    let service = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
-    let first = service
+    let mut input = collected_trip("B94", &B94_STOP_IDS);
+    input.positions.push(VehicleObservation {
+        vehicle_id: input.trips[0].0.vehicle_id.clone(),
+        trip_id: Some((&input.trips[0].0).into()),
+        stop_id: None,
+        geom: Some(Geom::from(geo::Point::new(-73.950969, 40.724258))),
+        updated_at: at,
+        data: PositionData::MtaBus(MtaBusPositionData {
+            bearing: 0.0,
+            passengers: None,
+            capacity: None,
+            status: None,
+            phase: None,
+        }),
+    });
+    stores.ingestor.ingest(input.clone()).await.unwrap();
+    input.positions[0].updated_at = later;
+    input.positions[0].geom = Some(Geom::from(geo::Point::new(-73.954116, 40.730018)));
+    stores.ingestor.ingest(input).await.unwrap();
+
+    let forward = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let first_at = forward
         .snapshot(Source::MtaBus, Some(at))
         .await
         .unwrap()
         .unwrap();
-    let second = service
+    let first_later = forward
         .snapshot(Source::MtaBus, Some(later))
         .await
         .unwrap()
         .unwrap();
-    assert!(!first.trips.is_empty());
-    assert!(!second.trips.is_empty());
-    assert_ne!(first.trips, second.trips);
+
+    let reverse = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let second_later = reverse
+        .snapshot(Source::MtaBus, Some(later))
+        .await
+        .unwrap()
+        .unwrap();
+    let second_at = reverse
+        .snapshot(Source::MtaBus, Some(at))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!first_at.trips.is_empty());
+    assert!(!first_later.trips.is_empty());
+    assert_ne!(
+        first_at.trips[0].trajectory.motion,
+        first_later.trips[0].trajectory.motion
+    );
+    assert_eq!(
+        first_at.trips[0].trajectory.motion,
+        second_at.trips[0].trajectory.motion
+    );
+    assert_eq!(
+        first_later.trips[0].trajectory.motion,
+        second_later.trips[0].trajectory.motion
+    );
 }
 
 #[tokio::test]

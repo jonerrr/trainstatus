@@ -3,7 +3,7 @@ import { decodeCatalog, type CatalogData } from '#lib/data/decode.js';
 
 import { describe, expect, it } from 'vitest';
 
-import { buildActiveRouteShapesGeoJSON, createRouteShapesMemo } from './routes-geojson.js';
+import { createRouteShapesMemo } from './routes-geojson.js';
 import { trajectoryTableFixture } from './trajectory-fixture.js';
 import type { RenderUnitTable } from './trajectory.js';
 
@@ -66,7 +66,7 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 			]
 		]);
 
-		const collection = buildActiveRouteShapesGeoJSON(tables, (source) =>
+		const collection = createRouteShapesMemo()(tables, (source) =>
 			source === 'mta_subway' ? subway : source === 'mta_bus' ? bus : undefined
 		);
 		expect(collection.features).toHaveLength(2);
@@ -84,7 +84,7 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 
 	it('does not overdraw a shared route shape for multiple trips', () => {
 		const table = trajectoryTableFixture(200, { tripIds: ['trip-1', 'trip-2'] });
-		const result = buildActiveRouteShapesGeoJSON(new Map([['mta_subway', table]]), () => subway);
+		const result = createRouteShapesMemo()(new Map([['mta_subway', table]]), () => subway);
 		expect(result.features.map((feature) => feature.geometry.coordinates)).toEqual([
 			[
 				[-74, 40],
@@ -95,7 +95,7 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 	});
 
 	it('returns an empty collection when trajectory tables are absent', () => {
-		expect(buildActiveRouteShapesGeoJSON(new Map(), () => subway).features).toEqual([]);
+		expect(createRouteShapesMemo()(new Map(), () => subway).features).toEqual([]);
 	});
 
 	it('memoizes output when active route shapes and catalogs are unchanged', () => {

@@ -102,7 +102,6 @@ fn overlapping_service_dates_are_isolated_instead_of_guessing_a_run() {
         scheduled("20261014", "2026-10-14T04:20:00Z", "2026-10-14T05:00:00Z"),
     ]);
     let observed = time("2026-10-14T04:25:00Z");
-    assert_eq!(infer_service_date(&revision, "overnight", observed), None);
     assert!(
         NjtBusRealtime::process_trip(update(), &revision, Some(observed))
             .0
@@ -118,28 +117,21 @@ fn overlapping_service_dates_are_isolated_instead_of_guessing_a_run() {
 }
 
 #[test]
-fn missing_or_expired_schedules_do_not_infer_a_service_date() {
-    let mut revision = revision(vec![]);
-    let observed = time("2026-10-14T04:25:00Z");
-    assert_eq!(infer_service_date(&revision, "overnight", observed), None);
-    revision.set_schedules([ScheduledTripEntry {
-        trip: scheduled("20261013", "2026-10-14T03:50:00Z", "2026-10-14T04:30:00Z"),
-        expires_at: observed - chrono::Duration::seconds(1),
-    }]);
-    assert_eq!(infer_service_date(&revision, "overnight", observed), None);
-}
-
-#[test]
 fn capture_clock_controls_expiry_and_update_timestamp_can_supply_it() {
     let observed = time("2026-10-14T04:25:00Z");
+    assert!(
+        NjtBusRealtime::process_trip(update(), &revision(vec![]), Some(observed))
+            .0
+            .is_none()
+    );
     let mut revision = revision(vec![]);
     revision.set_schedules([ScheduledTripEntry {
         trip: scheduled("20261013", "2026-10-14T03:50:00Z", "2026-10-14T04:30:00Z"),
         expires_at: observed + chrono::Duration::seconds(1),
     }]);
-    let mut update = update();
-    update.timestamp = Some(observed.timestamp() as u64);
-    let run = NjtBusRealtime::process_trip(update, &revision, None)
+    let mut active = update();
+    active.timestamp = Some(observed.timestamp() as u64);
+    let run = NjtBusRealtime::process_trip(active, &revision, None)
         .0
         .unwrap();
     assert_eq!(
@@ -153,17 +145,12 @@ fn capture_clock_controls_expiry_and_update_timestamp_can_supply_it() {
     assert_eq!(run.original_id, "overnight");
     assert_eq!(run.vehicle_id, "17113");
     assert_eq!(run.created_at, time("2026-10-14T03:50:00Z"));
-    assert_eq!(
-        infer_service_date(&revision, "overnight", observed),
-        Some("20261013".into())
-    );
-    assert_eq!(
-        infer_service_date(
-            &revision,
-            "overnight",
-            observed + chrono::Duration::seconds(1)
-        ),
-        None
+    let mut expired = update();
+    expired.timestamp = Some((observed + chrono::Duration::seconds(1)).timestamp() as u64);
+    assert!(
+        NjtBusRealtime::process_trip(expired, &revision, None)
+            .0
+            .is_none()
     );
 }
 

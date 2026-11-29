@@ -1,33 +1,6 @@
 use crate::network::schedule::ScheduledStopTime;
-use crate::operations::{
-    identity::RunId,
-    normalize::{gtfs_start, visit_sequence},
-};
-use crate::source::Source;
+use crate::operations::normalize::{gtfs_start, visit_sequence};
 use chrono::{NaiveDate, TimeZone, Utc};
-
-#[test]
-fn run_id_scopes_source_and_service_date() {
-    let date = NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
-    let key = RunId::scheduled_bus(Source::MtaBus, "reused", date);
-    assert_eq!(key, RunId::scheduled_bus(Source::MtaBus, "reused", date));
-    assert_ne!(key, RunId::scheduled_bus(Source::NjtBus, "reused", date));
-    assert_ne!(
-        key,
-        RunId::scheduled_bus(Source::MtaBus, "reused", date + chrono::Duration::days(1))
-    );
-    assert_ne!(key, RunId::scheduled_bus(Source::MtaBus, "other", date));
-}
-
-#[test]
-fn subway_identity_ignores_destination_and_direction() {
-    let date = NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
-    let a = RunId::mta_subway("1W 2009 WHL/DIT", date).unwrap();
-    let b = RunId::mta_subway("1W 2009 WHL/SFT", date).unwrap();
-    assert_eq!(a, b);
-    let c = RunId::mta_subway("1W 2009+ WHL/DIT", date).unwrap();
-    assert_ne!(a, c);
-}
 
 #[test]
 fn overnight_gtfs_start_preserves_service_day_offset() {

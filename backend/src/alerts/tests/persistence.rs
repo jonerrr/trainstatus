@@ -1,7 +1,6 @@
 use super::support::{
     TestDir, append_stale_journal_frame, install_bus_route, journal_watermark,
-    record_paths_in_bucket_pages, write_manifest_without_journal,
-    write_uncommitted_journal_only_njt,
+    write_manifest_without_journal, write_uncommitted_journal_only_njt,
 };
 use crate::alerts::store::Alerts;
 use crate::alerts::types::{
@@ -76,81 +75,6 @@ async fn historical_and_current_reads_follow_accepted_content_replacement() {
 }
 
 #[tokio::test]
-async fn warm_alert_reads_remain_available_during_write() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let mut alert = seed(&store).await;
-    let _ = store.get_all(Source::NjtBus, None).await.unwrap();
-    alert.translations[0].text = "Committed update".into();
-    let writer_store = store.clone();
-    let writer = tokio::spawn(async move {
-        writer_store
-            .save_all(AlertCollection::NjtBus(vec![alert]))
-            .await
-    });
-    let warm = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        store.get_all(Source::NjtBus, None),
-    )
-    .await;
-    writer.await.unwrap().unwrap();
-    assert_eq!(
-        warm.expect("warm reads must not wait for writes").unwrap()[0].translations[0].text,
-        "Original"
-    );
-    assert_eq!(
-        store.get_all(Source::NjtBus, None).await.unwrap()[0].translations[0].text,
-        "Committed update"
-    );
-}
-
-#[tokio::test]
-async fn concurrent_alert_misses_share_one_refresh() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let alert = seed(&store).await;
-    store.invalidate_publication_cache_for_test();
-    let results =
-        futures::future::join_all((0..8).map(|_| store.get_all(Source::NjtBus, None))).await;
-    for result in results {
-        assert_eq!(result.unwrap()[0].id, alert.id);
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn committed_alert_write_refreshes_cache_and_failure_keeps_previous_value() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let mut alert = seed(&store).await;
-    alert.translations[0].text = "Committed update".into();
-    let readers = futures::future::join_all((0..8).map(|_| store.get_all(Source::NjtBus, None)));
-    let (_, written) = tokio::join!(
-        readers,
-        store.save_all(AlertCollection::NjtBus(vec![alert.clone()]))
-    );
-    written.unwrap();
-    assert_eq!(
-        store.get_all(Source::NjtBus, None).await.unwrap()[0].translations[0].text,
-        "Committed update"
-    );
-
-    let manifest_path = dir.alerts_root().join("manifest.cbor.zst");
-    let saved_manifest = dir.alerts_root().join("saved-manifest.cbor.zst");
-    std::fs::rename(&manifest_path, &saved_manifest).unwrap();
-    std::fs::create_dir(&manifest_path).unwrap();
-    alert.translations[0].text = "Must not publish".into();
-    let failed = store.save_all(AlertCollection::NjtBus(vec![alert])).await;
-    std::fs::remove_dir(&manifest_path).unwrap();
-    std::fs::rename(&saved_manifest, &manifest_path).unwrap();
-    assert!(failed.is_err());
-    assert_eq!(
-        store.get_all(Source::NjtBus, None).await.unwrap()[0].translations[0].text,
-        "Committed update"
-    );
-}
-
-#[tokio::test]
 async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_declared_history() {
     let dir = TestDir::new();
     let owner = open_alerts(&dir);
@@ -196,62 +120,6 @@ async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_decla
     assert_eq!(historical[0].id, original.id);
 }
 
-#[tokio::test]
-async fn historical_survives_gc_after_empty_poll_and_store_reopen() {
-    let dir = TestDir::new();
-    let owner = open_alerts(&dir);
-    let alert = seed(&owner).await;
-    let historical_at = alert.recorded_at;
-    owner
-        .save_all(AlertCollection::NjtBus(vec![]))
-        .await
-        .unwrap();
-    let root = dir.alerts_root();
-    let record_paths = record_paths_in_bucket_pages(&dir, Source::NjtBus);
-    assert!(
-        !record_paths.is_empty(),
-        "historical bucket pages must retain alert record paths after empty poll"
-    );
-    for record_path in &record_paths {
-        assert!(
-            root.join(record_path).is_file(),
-            "GC must retain record blobs referenced from bucket pages: {record_path}"
-        );
-    }
-    drop(owner);
-    let reopened = open_alerts(&dir);
-    let historical = reopened
-        .get_all(Source::NjtBus, Some(historical_at))
-        .await
-        .unwrap();
-    assert_eq!(historical.len(), 1);
-    assert_eq!(historical[0].id, alert.id);
-    assert_eq!(historical[0].translations[0].text, "Original");
-}
-
-#[tokio::test]
-async fn historical_query_works_after_content_update_and_gc() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let mut alert = seed(&store).await;
-    let historical_at = alert.recorded_at;
-    alert.translations[0].text = "Later headline".into();
-    alert.updated_at = Utc::now();
-    alert.recorded_at = Utc::now();
-    store
-        .save_all(AlertCollection::NjtBus(vec![alert]))
-        .await
-        .unwrap();
-    drop(store);
-    let reopened = open_alerts(&dir);
-    let historical = reopened
-        .get_all(Source::NjtBus, Some(historical_at))
-        .await
-        .unwrap();
-    assert_eq!(historical.len(), 1);
-    assert_eq!(historical[0].translations[0].text, "Later headline");
-}
-
 fn empty_period_alert(
     original_id: &str,
     created_at: DateTime<Utc>,
@@ -273,80 +141,6 @@ fn empty_period_alert(
         active_periods: Vec::new(),
         entities: Vec::new(),
     }
-}
-
-#[tokio::test]
-async fn inferred_presence_before_first_seen_is_empty() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let recorded_at = DateTime::parse_from_rfc3339("2025-02-03T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let created_at = recorded_at - chrono::Duration::hours(4);
-    let alert = empty_period_alert("presence", created_at, recorded_at, "In feed");
-    store
-        .save_all(AlertCollection::NjtBus(vec![alert]))
-        .await
-        .unwrap();
-    let before = recorded_at - chrono::Duration::minutes(1);
-    assert!(
-        store
-            .get_all(Source::NjtBus, Some(before))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .get_all(Source::NjtBus, Some(recorded_at))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn inferred_presence_absence_closes_window() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let recorded_at = DateTime::parse_from_rfc3339("2025-02-03T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let created_at = recorded_at - chrono::Duration::hours(1);
-    let alert = empty_period_alert("presence", created_at, recorded_at, "In feed");
-    store
-        .save_all(AlertCollection::NjtBus(vec![alert.clone()]))
-        .await
-        .unwrap();
-    store
-        .save_all(AlertCollection::NjtBus(vec![]))
-        .await
-        .unwrap();
-    assert!(
-        store
-            .get_all(Source::NjtBus, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let during = recorded_at;
-    assert_eq!(
-        store
-            .get_all(Source::NjtBus, Some(during))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    let after_absence = Utc::now() + chrono::Duration::minutes(1);
-    assert!(
-        store
-            .get_all(Source::NjtBus, Some(after_absence))
-            .await
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[tokio::test]

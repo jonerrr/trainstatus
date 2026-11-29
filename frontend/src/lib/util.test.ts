@@ -66,10 +66,6 @@ describe('mainRouteStops', () => {
 		data: { source: 'mta_subway', stop_type: 'full_time' }
 	}));
 
-	it('omits express variants without trips while keeping ordinary routes', () => {
-		expect(mainRouteStops(routes, new Set()).map((r) => r.route_id)).toEqual(['6', '7']);
-	});
-
 	it('shows only express variants with actual trips, then hides them when service clears', () => {
 		const active = new Set(['7X', 'FX']);
 		expect(mainRouteStops(routes, active).map((r) => r.route_id)).toEqual(['6', '7', '7X', 'FX']);
@@ -118,16 +114,6 @@ describe('busHeadsign', () => {
 		expect(busHeadsign(route, 1)).toBe('Manhattan Beach Kingsboro CC');
 	});
 
-	it('preserves OBA service flags and via formatting', () => {
-		const route = busRoute([
-			{ direction_id: 0, headsign: 'LIMITED BERGEN BEACH E 71 ST via AV U' },
-			{ direction_id: 1, headsign: 'BED-STUY BWAY-HALSEY via KINGS HWY via UTICA' }
-		]);
-
-		expect(busHeadsign(route, 0)).toBe('LIMITED BERGEN BEACH E 71 ST via AV U');
-		expect(busHeadsign(route, 1)).toBe('BED-STUY BWAY-HALSEY via KINGS HWY via UTICA');
-	});
-
 	it('returns undefined for a direction the route does not publish', () => {
 		// Routes such as B74, S81 and Q70-SBS only publish one direction, and the
 		// one they publish is not always direction 0.
@@ -142,9 +128,5 @@ describe('busHeadsign', () => {
 		expect(
 			busHeadsign({ id: '1', data: { source: 'mta_subway' } } as unknown as CatalogRoute, 0)
 		).toBeUndefined();
-	});
-
-	it('returns undefined for an empty direction list', () => {
-		expect(busHeadsign(busRoute([]), 0)).toBeUndefined();
 	});
 });

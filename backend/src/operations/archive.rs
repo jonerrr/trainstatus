@@ -671,11 +671,6 @@ impl ArchiveStore {
         }
     }
 
-    #[cfg(test)]
-    pub fn load_head_page(&self, date: &str) -> anyhow::Result<Option<ServiceDateHeadPage>> {
-        self.load_selected_heads(&self.manifest, date, |_| true)
-    }
-
     fn load_selected_heads(
         &self,
         root: &ArchiveManifest,

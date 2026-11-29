@@ -1,49 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { countActiveFilters, MapFilters } from './filters.svelte';
+import { MapFilters } from './filters.svelte';
 
 vi.mock('$app/state', () => ({
 	page: { data: { selectedSources: ['mta_subway', 'mta_bus'] } }
 }));
 
-describe('countActiveFilters', () => {
+describe('MapFilters', () => {
 	it('counts source, layer, and property changes', () => {
-		expect(
-			countActiveFilters({
-				initialSources: ['mta_subway', 'mta_bus'],
-				sources: ['mta_subway'],
-				layers: { route: true, stop: false, trip: true },
-				propertyFilters: [
-					{
-						layer: 'stop',
-						filters: { mta_subway: { north_headsign: 'Uptown' }, mta_bus: {}, njt_bus: {} }
-					},
-					{ layer: 'route', filters: { mta_subway: {}, mta_bus: {}, njt_bus: {} } }
-				]
-			})
-		).toBe(3);
+		const filters = new MapFilters();
+		filters.toggleSource('mta_bus');
+		filters.layers.stop = false;
+		filters.stopFilters.mta_subway.north_headsign = 'Uptown';
+
+		expect(filters.activeFilterCount).toBe(3);
 	});
 
-	it('ignores empty property values and equivalent source ordering', () => {
-		expect(
-			countActiveFilters({
-				initialSources: ['mta_bus', 'mta_subway'],
-				sources: ['mta_subway', 'mta_bus'],
-				layers: { route: true, stop: true, trip: true },
-				propertyFilters: [
-					{
-						layer: 'stop',
-						filters: {
-							mta_subway: {
-								north_headsign: ''
-							},
-							mta_bus: { direction: ['sw', 's', 'se', 'e', 'w', 'ne', 'nw', 'n', 'unknown'] },
-							njt_bus: {}
-						}
-					}
-				]
-			})
-		).toBe(0);
+	it('ignores empty property values and selecting all enum options', () => {
+		const filters = new MapFilters();
+		filters.stopFilters.mta_subway.north_headsign = '';
+		filters.stopFilters.mta_bus.direction = ['sw', 's', 'se', 'e', 'w', 'ne', 'nw', 'n', 'unknown'];
+
+		expect(filters.activeFilterCount).toBe(0);
 	});
 
 	it('resets sources, layers, and property filters together', () => {

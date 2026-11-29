@@ -81,8 +81,7 @@ impl JournalOpenOptions {
 /// Append-only typed journal with generation-scoped sequences, durable tail recovery, and poisoned state.
 ///
 /// **Operations / Alerts:** persist `JournalWatermark` in checkpoints; on startup call
-/// [`Journal::open_with_watermark`] (recovery may truncate tails) or
-/// [`Journal::replay_records_with_watermark`] (read-only audit); skip frames with `id <= watermark`.
+/// [`Journal::open_with_watermark`] (recovery may truncate tails); skip frames with `id <= watermark`.
 #[derive(Debug)]
 pub struct Journal<T> {
     path: PathBuf,
@@ -202,40 +201,6 @@ where
         Self::open_with_watermark(path, JournalOpenOptions::default())
     }
 
-    /// Open and replay every frame (no watermark filtering).
-    pub fn open_with_replay<F>(
-        path: &Path,
-        replay: F,
-    ) -> anyhow::Result<(Self, JournalReplaySummary)>
-    where
-        F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
-    {
-        Self::open_with_watermark_replay(path, JournalOpenOptions::default(), replay)
-    }
-
-    /// Read-only replay; never creates, truncates, or mutates the journal file.
-    pub fn replay_records_with_watermark<F>(
-        path: &Path,
-        watermark: JournalWatermark,
-        mut replay: F,
-    ) -> anyhow::Result<JournalReplaySummary>
-    where
-        F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
-    {
-        scan_journal(
-            path,
-            ScanMode::ReadOnly,
-            watermark.generation,
-            watermark.generation,
-            &mut |id, reader| {
-                if id <= JournalRecordId::from(watermark) {
-                    return Ok(());
-                }
-                replay(id, reader)
-            },
-        )
-    }
-
     /// Read-only replay of all frames (no watermark filter).
     pub fn replay_records<F>(path: &Path, mut replay: F) -> anyhow::Result<JournalReplaySummary>
     where
@@ -320,14 +285,6 @@ where
         }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn next_sequence(&self) -> u64 {
-        self.next_seq
-    }
-
     pub fn next_record_id(&self) -> JournalRecordId {
         JournalRecordId {
             generation: self.generation,
@@ -337,10 +294,6 @@ where
 
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {

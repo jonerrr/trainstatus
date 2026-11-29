@@ -1,6 +1,3 @@
-#[cfg(test)]
-use geo::Point;
-
 use super::super::{
     builder::{
         NEXT_STOP_CEILING_TOLERANCE_M, TrajectoryBuilder, collapse_backtracking_knots_with_stats,
@@ -10,8 +7,6 @@ use super::super::{
     types::{GeneratedKnots, KnotGenerationStats, TrajectoryKnot, TripSnapshot},
 };
 use crate::network::types::stop::StopData;
-#[cfg(test)]
-use crate::operations::types::position::PositionData;
 use crate::source::Source;
 
 #[derive(Default)]

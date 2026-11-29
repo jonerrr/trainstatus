@@ -24,15 +24,6 @@ fn storage_rejects_unsafe_owner_names() {
 }
 
 #[test]
-fn storage_clone_shares_root() {
-    let root = TempDir::new();
-    let storage = Storage::open(root.path()).unwrap();
-    let cloned = storage.clone();
-    let path = cloned.directory("network").unwrap();
-    assert!(path.starts_with(root.path()));
-}
-
-#[test]
 fn reopen_removes_only_recognized_abandoned_publications() {
     use std::fs;
     use std::os::unix::fs::symlink;

@@ -44,7 +44,6 @@
 	let map = $state.raw<MapInstance>();
 	let center = $state<[number, number]>([-74.006, 40.7128]);
 	let zoom = $state(12);
-	let bearing = $state(0);
 	let settledZoom = $state(12);
 	let moving = $state(false);
 	let ready = $state(false);
@@ -159,15 +158,12 @@
 	bind:clientHeight={height}
 	data-map-ready={ready}
 	data-map-center={center.join(',')}
-	data-map-zoom={zoom}
-	data-map-bearing={bearing}
 >
 	<Filters {filters} />
 	<MapLibre
 		bind:map
 		bind:center
 		bind:zoom
-		bind:bearing
 		class="size-full"
 		autoloadGlobalCss={false}
 		attributionControl={false}

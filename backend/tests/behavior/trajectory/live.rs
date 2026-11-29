@@ -406,58 +406,69 @@ async fn trajectory_nonfinite_position_does_not_hide_other_trips() {
 }
 
 #[tokio::test]
-async fn trajectory_real_subway_fixture_preserves_ordered_segment_junctions() {
-    let root = support::fixture_root();
-    let manifest =
-        load_manifest_for(&root, Source::MtaSubway, FixtureKind::Realtime, "basic").unwrap();
-    let at = chrono::DateTime::from_timestamp(1783352000, 0).unwrap();
-    let collected =
-        build_realtime_from_fixture(read_json_payload(&root, &manifest, "trips").unwrap()).unwrap();
-    let revision = NetworkRevision::from_dataset(&support::mta_subway_dataset());
-    let cache = TrajectoryCache::new();
-    let trip_count = collected.trips.len();
-    let mut failures = Vec::new();
-    let mut gap_junctions = 0;
-    for (trip, stops) in collected.trips {
-        // Equivalent to the old ordered ST_MakeLine(LineString...) assembly:
-        // retain each segment's coordinate order, and collapse only its first
-        // node when it exactly repeats the preceding segment's final node.
-        let mut expected = Vec::new();
-        for id in &trip.shape_ids {
-            let shape = revision.shape(id).unwrap().unwrap();
-            let geo::Geometry::LineString(line) = &shape.0 else {
-                panic!("fixture shape must be a line")
-            };
-            let shared = expected.last() == line.0.first();
-            if !expected.is_empty() && !shared {
-                gap_junctions += 1;
-            }
-            expected.extend(line.0.iter().skip(usize::from(shared)).copied());
-        }
-        let id = RunId::arbitrary("live-fixture-trip");
-        let trip = trip.with_id(id);
-        let stops = stops
-            .into_iter()
-            .map(|stop| stop.with_trip_id(id))
-            .collect();
-        match snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at).await {
-            Ok(input) => assert_eq!(
-                input.shape.0, expected,
-                "provider segment order and both distinct junction endpoints must survive for {}",
-                trip.original_id
-            ),
-            Err(error) => failures.push(format!("{}: {error}", trip.original_id)),
-        }
-    }
-    assert!(
-        gap_junctions > 100,
-        "fixture must exercise real station junction gaps"
-    );
-    assert!(
-        failures.is_empty(),
-        "{} of {trip_count} real feed trips failed construction; first failures: {:?}",
-        failures.len(),
-        &failures[..failures.len().min(5)]
+async fn trajectory_subway_preserves_ordered_segment_junctions_and_gaps() {
+    let snapshot = fixture();
+    let mut trip = snapshot.trips[0].clone();
+    let mut revision = (*snapshot.network_revision).clone();
+    revision.source = Source::MtaSubway;
+    trip.shape_ids = vec!["10-11".into(), "11-12".into(), "12-13".into()];
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([
+        (
+            "10-11".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-74.00, 40.70),
+                (-73.99, 40.71),
+            ])),
+        ),
+        (
+            "11-12".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-73.99, 40.71),
+                (-73.98, 40.72),
+            ])),
+        ),
+        (
+            "12-13".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-73.97, 40.73),
+                (-73.96, 40.74),
+            ])),
+        ),
+    ]));
+    let input = snapshot_from_persisted_trip(
+        &trip,
+        snapshot.stop_times,
+        vec![],
+        &revision,
+        &TrajectoryCache::new(),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        input.shape.0,
+        vec![
+            geo::Coord {
+                x: -74.00,
+                y: 40.70
+            },
+            geo::Coord {
+                x: -73.99,
+                y: 40.71
+            },
+            geo::Coord {
+                x: -73.98,
+                y: 40.72
+            },
+            geo::Coord {
+                x: -73.97,
+                y: 40.73
+            },
+            geo::Coord {
+                x: -73.96,
+                y: 40.74
+            },
+        ]
     );
 }
 
@@ -508,9 +519,6 @@ async fn captured_subway_trajectories_stay_below_speed_limit_over_ten_minutes() 
     let mut worst = (0.0_f64, String::new(), 0.0);
     let mut frames = 0;
     for (trip, stops) in collected.trips {
-        let id = RunId::arbitrary("live-fixture-trip");
-        let trip = trip.with_id(id);
-        let stops = stops.into_iter().map(|s| s.with_trip_id(id)).collect();
         let input = snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at)
             .await
             .unwrap();

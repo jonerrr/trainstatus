@@ -6,7 +6,7 @@ use backend::api::dto::shapes::ShapesResponse;
 use backend::api::dto::trajectories::Trajectories;
 use backend::source::Source;
 
-pub async fn assert_trajectory(source: Source, expected_units: usize) {
+async fn assert_trajectory(source: Source, expected_units: usize) {
     let ctx = crate::support::TestContext::new();
     let stores = ingest_case(&ctx, source).await;
     let trip_id = stores.live_snapshots.get(source).unwrap().trips[0]

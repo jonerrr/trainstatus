@@ -51,8 +51,6 @@ struct SourceAck {
     stop_ids: Vec<String>,
     /// `History::load` / historical service query instant aligned to selected trip call times.
     history_query_at_unix: i64,
-    /// Journal generation commit instant (wall clock), not used for historical `at` queries.
-    journal_commit_at_unix: i64,
     alert_entity_id: String,
     alert_query_at_unix: i64,
     alert_payload: Value,
@@ -764,7 +762,6 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
                 provider_data: serde_json::to_value(&trip.data)?,
                 stop_ids,
                 history_query_at_unix: history_at.timestamp(),
-                journal_commit_at_unix: snapshot.committed_at.timestamp(),
                 alert_entity_id,
                 alert_query_at_unix,
                 alert_payload,

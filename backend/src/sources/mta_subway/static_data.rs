@@ -467,6 +467,7 @@ fn build_static_dataset(
     }
 }
 
+#[cfg(feature = "fixture-capture")]
 pub fn build_static_dataset_from_fixtures(
     infrastructure: serde_json::Value,
     exit_strategy: serde_json::Value,

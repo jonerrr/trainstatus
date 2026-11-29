@@ -51,54 +51,20 @@ fn make_trip(stops: Vec<TrajectoryStop>, shape_length_m: f64) -> TripSnapshot {
 }
 
 #[test]
-fn generates_single_knot_without_reported_dwell_and_two_with_dwell() {
-    let mut stops = vec![make_stop("A", 1000.0, 100.0), make_stop("B", 1120.0, 300.0)];
-    stops[1].departure_unix = 1135.0;
-    let trip = make_trip(stops, 500.0);
-
-    let knots_a = MtaBusBuilder::build_stop_knots(&trip.stops[0], &trip).unwrap();
-    let knots_b = MtaBusBuilder::build_stop_knots(&trip.stops[1], &trip).unwrap();
-
-    assert_eq!(
-        knots_a.len(),
-        1,
-        "stop A without reported dwell: expected 1 knot"
-    );
-    assert_eq!(
-        knots_b.len(),
-        2,
-        "stop B with reported dwell: expected 2 knots"
-    );
-}
-
-#[test]
 fn dwell_knots_preserve_stationary_plateau() {
     let stops = vec![make_stop("A", 1000.0, 200.0), make_stop("B", 1120.0, 400.0)];
     let mut trip = make_trip(stops, 500.0);
     trip.stops[0].departure_unix += 15.0;
-    let mut knots = MtaBusBuilder::build_stop_knots(&trip.stops[0], &trip).unwrap();
-    knots.extend(MtaBusBuilder::build_stop_knots(&trip.stops[1], &trip).unwrap());
+    let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
+    let result = MtaBusBuilder.generate_knots(&trip, &shape_geom).unwrap();
 
-    assert_eq!(knots[0].s_m, knots[1].s_m, "dwell knots should share s_m");
-    let midpoint = (knots[0].t_event + knots[1].t_event) / 2.0;
-    let motion = PchipMethod.motion(&knots).unwrap();
-    let state = evaluate_motion(&motion, midpoint);
-    assert_eq!(state.s_m, knots[0].s_m);
-    assert_eq!(state.v_mps, 0.0);
-}
-
-#[test]
-fn dwell_uses_reported_departure() {
-    let stops = vec![make_stop("A", 1000.0, 200.0)];
-    let mut trip = make_trip(stops, 500.0);
-    trip.stops[0].departure_unix += 15.0;
-    let knots = MtaBusBuilder::build_stop_knots(&trip.stops[0], &trip).unwrap();
-
-    let dwell = knots[1].t_event - knots[0].t_event;
-    assert!(
-        (dwell - 15.0).abs() < 1e-6,
-        "dwell should use the reported 15s, got {dwell}"
-    );
+    let motion = PchipMethod.motion(&result.knots).unwrap();
+    for t in [1005.0, 1014.9] {
+        let state = evaluate_motion(&motion, t);
+        assert_eq!(state.s_m, 200.0);
+        assert_eq!(state.v_mps, 0.0);
+    }
+    assert!(evaluate_motion(&motion, 1020.0).s_m > 200.0);
 }
 
 #[test]
@@ -106,9 +72,11 @@ fn stop_beyond_shape_length_clamps_to_shape_end() {
     let shape_length = 500.0;
     let stops = vec![make_stop("A", 1000.0, shape_length + 25.0)];
     let trip = make_trip(stops, shape_length);
-    let knots = MtaBusBuilder::build_stop_knots(&trip.stops[0], &trip).unwrap();
+    let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
+    let result = MtaBusBuilder.generate_knots(&trip, &shape_geom).unwrap();
 
-    for (i, k) in knots.iter().enumerate() {
+    assert!(!result.knots.is_empty());
+    for (i, k) in result.knots.iter().enumerate() {
         assert!(
             k.t_event.is_finite() && k.s_m.is_finite(),
             "knot {i} must be finite: t_event={}, s_m={}",
@@ -200,23 +168,4 @@ fn live_anchor_is_kept_when_the_next_stop_is_already_late() {
         "anchor should stay on the live fix, got s_m={}",
         anchor.unwrap().s_m
     );
-}
-
-#[test]
-fn knots_are_time_ordered() {
-    let stops = vec![make_stop("A", 1000.0, 100.0), make_stop("B", 1200.0, 300.0)];
-    let trip = make_trip(stops, 500.0);
-    let builder = MtaBusBuilder;
-    let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
-
-    let result = builder.generate_knots(&trip, &shape_geom).unwrap();
-
-    for pair in result.knots.windows(2) {
-        assert!(
-            pair[1].t_event >= pair[0].t_event,
-            "knots out of time order: {:.2} then {:.2}",
-            pair[0].t_event,
-            pair[1].t_event
-        );
-    }
 }

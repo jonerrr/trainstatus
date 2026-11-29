@@ -401,34 +401,6 @@ impl NetworkBundle {
         };
         read_schedules(storage.root(), &manifest)
     }
-
-    /// Read only the sections needed to rebuild nearby-stop relationships.
-    pub fn load_stops(
-        storage: &crate::storage::store::Storage,
-        source: Source,
-    ) -> anyhow::Result<Option<(Vec<Stop>, Vec<RouteStop>)>> {
-        let Some(manifest) = current_manifest(storage, source)? else {
-            return Ok(None);
-        };
-        let mut stops = read_stops(storage.root(), &manifest)?;
-        let memberships = read_route_stops(storage.root(), &manifest)?;
-        super::dataset::attach_stop_routes(&mut stops, &memberships);
-        Ok(Some((stops, memberships)))
-    }
-    /// Read the exact prepared HTTP representation without restoring lookup sections.
-    pub fn load_catalog(
-        storage: &crate::storage::store::Storage,
-        source: Source,
-    ) -> anyhow::Result<Option<super::catalog::CatalogResponse>> {
-        let Some(manifest) = current_manifest(storage, source)? else {
-            return Ok(None);
-        };
-        let body = read_catalog(storage.root(), &manifest)?;
-        Ok(Some(super::catalog::CatalogResponse {
-            body: bytes::Bytes::from(body),
-            etag: manifest.catalog_etag,
-        }))
-    }
 }
 
 fn current_manifest(

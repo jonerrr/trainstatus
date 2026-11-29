@@ -4,14 +4,8 @@ import type { Call } from '#lib/data/decode.js';
 export interface TripStatusSummary {
 	/** Human readable status string (e.g. "At 14 St-Union Sq", "Approaching Times Sq-42 St", "Not yet departed"). */
 	description: string;
-	/** Target stop name if resolved. */
-	stopName: string | undefined;
-	/** ETA to the displayed stop, or null when its call is unavailable / trip completed. */
-	etaMinutes: number | null;
 	/** ETA label formatted for display (e.g., "2m", "Due", "Now"), or null. */
 	etaLabel: string | null;
-	/** Number of remaining upcoming stops. */
-	stopsRemaining: number;
 }
 
 export interface TripVehicleSummary {
@@ -77,38 +71,30 @@ export function tripStatusSummary(
 		description = 'In service';
 	}
 
-	let etaMinutes: number | null = null;
 	let etaLabel: string | null = null;
 
 	if (targetCall) {
 		if (isAtStop) {
 			const depEta = (targetCall.departure - nowMs) / 60_000;
 			if (depEta > 0.5) {
-				etaMinutes = Math.round(depEta);
-				etaLabel = `${etaMinutes}m`;
+				etaLabel = `${Math.round(depEta)}m`;
 			} else {
-				etaMinutes = 0;
 				etaLabel = 'Now';
 			}
 		} else {
 			const targetTime = targetCall.arrival >= nowMs ? targetCall.arrival : targetCall.departure;
 			const eta = (targetTime - nowMs) / 60_000;
 			if (eta <= 0.5) {
-				etaMinutes = 0;
 				etaLabel = 'Due';
 			} else {
-				etaMinutes = Math.round(eta);
-				etaLabel = `${etaMinutes}m`;
+				etaLabel = `${Math.round(eta)}m`;
 			}
 		}
 	}
 
 	return {
 		description,
-		stopName,
-		etaMinutes,
-		etaLabel,
-		stopsRemaining
+		etaLabel
 	};
 }
 
@@ -158,13 +144,6 @@ export function tripVehicleSummary(trip: ServiceTrip): TripVehicleSummary {
 			const vehicleLabel = trip.vehicle_id ? `Bus #${trip.vehicle_id}` : undefined;
 			return {
 				vehicleLabel,
-				deviationText: undefined,
-				deviationTone: undefined
-			};
-		}
-		default: {
-			return {
-				vehicleLabel: undefined,
 				deviationText: undefined,
 				deviationTone: undefined
 			};

@@ -1,3 +1,5 @@
+use serde_json::json;
+
 use super::*;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -8,18 +10,26 @@ struct Stored<T: Compact> {
 
 #[test]
 fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
-    for status in [
-        SubwayStopStatus::EnRoute,
-        SubwayStopStatus::Arriving,
-        SubwayStopStatus::AtStation,
-        SubwayStopStatus::Departed,
-        SubwayStopStatus::PresumedDeparted,
-        SubwayStopStatus::Other("HOLD".into()),
+    for (status, expected_wire, expected_compact) in [
+        (SubwayStopStatus::EnRoute, json!("EN_ROUTE"), json!(0)),
+        (SubwayStopStatus::Arriving, json!("ARRIVING"), json!(1)),
+        (SubwayStopStatus::AtStation, json!("AT_STATION"), json!(2)),
+        (SubwayStopStatus::Departed, json!("DEPARTED"), json!(3)),
+        (
+            SubwayStopStatus::PresumedDeparted,
+            json!("PRESUMED_DEPARTED"),
+            json!(4),
+        ),
+        (
+            SubwayStopStatus::Other("HOLD".into()),
+            json!("HOLD"),
+            json!("HOLD"),
+        ),
     ] {
-        let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(json, format!("\"{}\"", status.as_str()));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json, expected_wire);
         assert_eq!(
-            serde_json::from_str::<SubwayStopStatus>(&json).unwrap(),
+            serde_json::from_value::<SubwayStopStatus>(json).unwrap(),
             status
         );
         let visit = MtaSubwayStopTimeData {
@@ -30,11 +40,7 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
             value: visit.clone(),
         })
         .unwrap();
-        if let Ok(code) = visit.status.to_code() {
-            assert_eq!(encoded["value"]["status"], code);
-        } else {
-            assert_eq!(encoded["value"]["status"], "HOLD");
-        }
+        assert_eq!(encoded["value"]["status"], expected_compact);
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(
             &Stored {
@@ -47,16 +53,16 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
             ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded.value, visit);
     }
-    for relationship in [
-        StopScheduleRelationship::Scheduled,
-        StopScheduleRelationship::Skipped,
-        StopScheduleRelationship::NoData,
-        StopScheduleRelationship::Unscheduled,
+    for (relationship, expected_wire, expected_compact) in [
+        (StopScheduleRelationship::Scheduled, "Scheduled", 0u8),
+        (StopScheduleRelationship::Skipped, "Skipped", 1),
+        (StopScheduleRelationship::NoData, "NoData", 2),
+        (StopScheduleRelationship::Unscheduled, "Unscheduled", 3),
     ] {
-        let json = serde_json::to_string(&relationship).unwrap();
-        assert!(json.starts_with('"'));
+        let json = serde_json::to_value(relationship).unwrap();
+        assert_eq!(json, expected_wire);
         assert_eq!(
-            serde_json::from_str::<StopScheduleRelationship>(&json).unwrap(),
+            serde_json::from_value::<StopScheduleRelationship>(json).unwrap(),
             relationship
         );
         assert_eq!(
@@ -66,7 +72,7 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
                 }
             })
             .unwrap()["value"],
-            relationship.to_u8()
+            expected_compact
         );
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(
@@ -81,22 +87,39 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
         let decoded: Stored<BusStopTimeData> = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded.value.schedule_relationship, relationship);
     }
-    for code in 0..=8 {
-        let occupancy = OccupancyStatus::from_u8(code).unwrap();
+    for (occupancy, expected_wire, expected_compact) in [
+        (OccupancyStatus::Empty, "Empty", 0u8),
+        (OccupancyStatus::ManySeatsAvailable, "ManySeatsAvailable", 1),
+        (OccupancyStatus::FewSeatsAvailable, "FewSeatsAvailable", 2),
+        (OccupancyStatus::StandingRoomOnly, "StandingRoomOnly", 3),
+        (
+            OccupancyStatus::CrushedStandingRoomOnly,
+            "CrushedStandingRoomOnly",
+            4,
+        ),
+        (OccupancyStatus::Full, "Full", 5),
+        (
+            OccupancyStatus::NotAcceptingPassengers,
+            "NotAcceptingPassengers",
+            6,
+        ),
+        (OccupancyStatus::NoDataAvailable, "NoDataAvailable", 7),
+        (OccupancyStatus::NotBoardable, "NotBoardable", 8),
+    ] {
         let sample = NjtBusSampleData {
             deviation: None,
             occupancy_status: occupancy,
         };
         assert_eq!(
             serde_json::to_value(&sample).unwrap()["occupancy_status"],
-            serde_json::to_value(occupancy).unwrap()
+            expected_wire
         );
         assert_eq!(
             serde_json::to_value(&Stored {
                 value: sample.clone()
             })
             .unwrap()["value"]["occupancy_status"],
-            code
+            expected_compact
         );
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(

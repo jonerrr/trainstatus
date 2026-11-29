@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::support::TempDir;
 use crate::storage::codec::{read, write_atomic};
-use crate::storage::format::{CODEC_MAGIC, FORMAT_EPOCH, MAX_CODEC_UNCOMPRESSED, payload_checksum};
+use crate::storage::format::MAX_CODEC_UNCOMPRESSED;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Sample {
@@ -89,30 +89,6 @@ fn codec_rejects_checksum_tamper() {
 
     assert!(read::<Sample>(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-}
-
-#[test]
-fn codec_header_magic_and_checksum_match_payload() {
-    let dir = TempDir::new();
-    let path = dir.path().join("header.tscb");
-    let value = Sample {
-        id: 3,
-        label: "z".into(),
-    };
-    write_atomic(&path, &value).unwrap();
-
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[..4], &CODEC_MAGIC);
-    assert_eq!(
-        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        FORMAT_EPOCH
-    );
-
-    let uncompressed_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let header_checksum = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let cbor = zstd::decode_all(&bytes[16..]).unwrap();
-    assert_eq!(cbor.len(), uncompressed_len);
-    assert_eq!(header_checksum, payload_checksum(&cbor));
 }
 
 #[test]

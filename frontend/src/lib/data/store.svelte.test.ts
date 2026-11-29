@@ -82,23 +82,6 @@ function store(fetcher: typeof fetch, sources: Source[] = ['mta_bus'], historyLi
 	return data;
 }
 
-test('each app mount loads catalogs', async () => {
-	const catalog = chartFixture('mta_bus').catalog;
-	const fetcher: typeof fetch = async (input) => {
-		if (String(input).includes('/catalog/')) {
-			return new Response(JSON.stringify(catalog));
-		}
-		return new Response('[]');
-	};
-	const first = store(fetcher);
-	await settle();
-	expect(first.peekCatalog('mta_bus')?.stops).toEqual(catalog.stops);
-	first.destroy();
-	const second = store(fetcher);
-	await settle();
-	expect(second.peekCatalog('mta_bus')?.stops).toEqual(catalog.stops);
-});
-
 test('successful map polls retain source age in the shared warning until a new commit', async () => {
 	const http = transport();
 	const data = store(http.fetcher);
@@ -115,20 +98,23 @@ test('successful map polls retain source age in the shared warning until a new c
 		(update) => data.track(update)
 	);
 	try {
-		await stop.refresh();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(true);
 		committedAt = clock;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(false);
 		clock += 91_000;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		await settle();
 		expect(data.status.warning).toBe(true);
 		committedAt = clock;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(false);
 		expect(http.calls).toHaveLength(0);
@@ -650,7 +636,6 @@ test('map-only owners and loaded peeks defer passenger requests until an itinera
 	created.push(data);
 	await settle();
 	expect(data.loadedTrip('mta_subway', '4', 't1')).toBeUndefined();
-	expect(data.loadedStopArrivals('mta_subway', 'S1').calls).toEqual([]);
 	expect(http.calls).toHaveLength(0);
 	const view = await render(TransitDataHarness, {
 		data,

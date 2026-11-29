@@ -214,7 +214,7 @@ async fn duplicate_reader_pins_retain_old_versions_until_the_last_reader_leaves(
 }
 
 #[tokio::test]
-async fn inferred_reappearance_across_months_and_mixed_open_periods_remain_selectable() {
+async fn inferred_reappearance_across_months_remains_selectable() {
     let root = TestRoot::new();
     let store = root.open();
     let mut notice = alert("returns", "2025-01-01T00:00:00Z", None);
@@ -274,17 +274,6 @@ async fn inferred_reappearance_across_months_and_mixed_open_periods_remain_selec
             .unwrap()
             .is_empty()
     );
-    let mixed = vec![
-        ActivePeriod {
-            start_time: at("2025-01-01T00:00:00Z"),
-            end_time: None,
-        },
-        ActivePeriod {
-            start_time: at("2025-02-01T00:00:00Z"),
-            end_time: Some(at("2025-03-01T00:00:00Z")),
-        },
-    ];
-    assert_eq!(period_bucket(&mixed, notice.created_at).unwrap().2, None);
 }
 
 #[tokio::test]
@@ -588,45 +577,4 @@ async fn shared_content_block_survives_when_one_record_is_replaced() {
             .text,
         "revised"
     );
-}
-
-#[tokio::test]
-async fn accepted_wal_contains_references_and_replays_durable_content() {
-    let root = TestRoot::new();
-    let store = root.open();
-    let mut notice = alert("journal-ref", "2025-01-01T00:00:00Z", None);
-    notice.translations[0].text = "distinct-provider-content-not-in-wal".into();
-    let persisted = to_persisted(
-        Alert {
-            details: notice.clone(),
-            data: AlertData::NjtBus,
-        },
-        Source::NjtBus,
-        &store.network_index,
-    );
-    let previous = AlertsManifest::default();
-    let refs =
-        prepare_alert_refs(&store.root, &previous, Source::NjtBus, &[], &[persisted]).unwrap();
-    let record = AlertsJournalRecord {
-        journal_generation: 0,
-        journal_sequence: 1,
-        source: Source::NjtBus,
-        alerts: refs,
-        closed_presence: vec![],
-        tombstone_original_ids: vec![],
-        observed_at: notice.recorded_at,
-    };
-    let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&record, &mut bytes).unwrap();
-    assert!(
-        !bytes
-            .windows(notice.translations[0].text.len())
-            .any(|window| window == notice.translations[0].text.as_bytes())
-    );
-    let manifest = Arc::new(publish_manifest(&store.root, &previous, &record).unwrap());
-    let result = store
-        .query_historical(&manifest, Source::NjtBus, at("2025-02-01T00:00:00Z"))
-        .await
-        .unwrap();
-    assert_eq!(result[0].translations[0].text, notice.translations[0].text);
 }

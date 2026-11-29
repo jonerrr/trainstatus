@@ -87,6 +87,10 @@ fn open(dir: &std::path::Path) -> ArchiveStore {
     .unwrap()
 }
 
+fn load_head_page(store: &ArchiveStore, date: &str) -> anyhow::Result<Option<ServiceDateHeadPage>> {
+    store.load_selected_heads(&store.manifest, date, |_| true)
+}
+
 #[test]
 fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let dir = std::env::temp_dir().join(format!("archive-reuse-{}", uuid::Uuid::new_v4()));
@@ -103,8 +107,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let id = original.trip.id;
     let date = partition_key(at.date_naive());
     store.append_batch(batch(vec![original.clone()])).unwrap();
-    let first = store
-        .load_head_page(&date)
+    let first = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
         .runs
@@ -117,8 +120,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         .remove(&id)
         .unwrap();
     store.append_batch(batch(vec![original.clone()])).unwrap();
-    let second = store
-        .load_head_page(&date)
+    let second = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
         .runs
@@ -143,8 +145,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         point: geo::Point::new(-73.0, 41.0),
     }));
     store.append_batch(batch(vec![original.clone()])).unwrap();
-    let third = store
-        .load_head_page(&date)
+    let third = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
         .runs
@@ -332,7 +333,7 @@ fn live_blocks_include_pinned_roots_until_reader_drops() {
     let id = original.trip.id;
     let date = partition_key(at.date_naive());
     store.append_batch(batch(vec![original.clone()])).unwrap();
-    let old_block = store.load_head_page(&date).unwrap().unwrap().runs[&id]
+    let old_block = load_head_page(&store, &date).unwrap().unwrap().runs[&id]
         .passenger
         .record
         .block;
@@ -420,8 +421,7 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
     let original = run(0, at);
     let id = original.trip.id;
     store.append_batch(batch(vec![original])).unwrap();
-    let entry = store
-        .load_head_page(&partition_key(at.date_naive()))
+    let entry = load_head_page(&store, &partition_key(at.date_naive()))
         .unwrap()
         .unwrap()
         .runs
@@ -483,7 +483,7 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
     );
     store.append_batch(input.clone()).unwrap();
     let date = partition_key(at.date_naive());
-    let first = store.load_head_page(&date).unwrap().unwrap().runs[&original.trip.id]
+    let first = load_head_page(&store, &date).unwrap().unwrap().runs[&original.trip.id]
         .dictionary
         .clone();
     let native: DictionaryRecord<String, String, Geom, NjtBusStopData> =
@@ -500,7 +500,8 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
     let mut reordered = input.clone();
     reordered.dictionary.stops = input.dictionary.stops.into_iter().collect();
     store.append_batch(reordered).unwrap();
-    let second = &store.load_head_page(&date).unwrap().unwrap().runs[&original.trip.id].dictionary;
+    let second =
+        &load_head_page(&store, &date).unwrap().unwrap().runs[&original.trip.id].dictionary;
     assert_eq!(&first, second);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();

@@ -27,8 +27,6 @@ pub struct Network {
     index: NetworkIndex,
     import_lock: Arc<std::sync::Mutex<()>>,
     publication_uncertain: Arc<AtomicBool>,
-    #[cfg(test)]
-    fail_after_pointer_install: Arc<AtomicBool>,
 }
 
 impl Network {
@@ -38,23 +36,9 @@ impl Network {
             index,
             import_lock: Arc::default(),
             publication_uncertain: Arc::default(),
-            #[cfg(test)]
-            fail_after_pointer_install: Arc::default(),
         };
         network.restore_all()?;
         Ok(network)
-    }
-
-    pub fn storage(&self) -> &Storage {
-        &self.storage
-    }
-
-    pub fn index(&self) -> &NetworkIndex {
-        &self.index
-    }
-
-    pub fn import_lock(&self) -> &Arc<std::sync::Mutex<()>> {
-        &self.import_lock
     }
 
     pub async fn needs_import(
@@ -85,8 +69,6 @@ impl Network {
                 &network.storage,
                 prepared.draft,
                 &network.publication_uncertain,
-                #[cfg(test)]
-                &network.fail_after_pointer_install,
             )?;
             revisions.extend(prepared.revisions);
             network
@@ -96,37 +78,6 @@ impl Network {
         })
         .await??;
         Ok(())
-    }
-
-    pub async fn restore_revision(
-        &self,
-        source: Source,
-    ) -> anyhow::Result<Option<NetworkRevision>> {
-        let network = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = network.import_lock.lock().expect("network import lock");
-            network.ensure_publication_certain()?;
-            let publication = load_current_publication(network.storage.root())?;
-            let manifest = match publication.as_ref() {
-                Some(publication) => {
-                    publication_manifest(network.storage.root(), publication, source)?
-                }
-                None => None,
-            };
-            let revision = match manifest {
-                Some(manifest) => {
-                    let revision =
-                        super::artifact::revision_from_manifest(network.storage.root(), &manifest)?;
-                    network
-                        .index
-                        .upsert_revision(revision.clone(), manifest.updated_at);
-                    Some(revision)
-                }
-                None => None,
-            };
-            Ok(revision)
-        })
-        .await?
     }
 
     fn ensure_publication_certain(&self) -> anyhow::Result<()> {

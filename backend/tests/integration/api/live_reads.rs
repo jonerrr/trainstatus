@@ -191,13 +191,7 @@ fn names(source: Source, names: &[&str]) -> Vec<String> {
 }
 
 async fn seed(stores: &support::TestOwners, source: Source) {
-    let static_data = dataset(source);
-    let revision = backend::network::index::NetworkRevision::from_dataset(&static_data);
-    stores.network.persist(static_data).await.unwrap();
-    stores
-        .network
-        .network_index()
-        .publish_bundle(vec![revision]);
+    stores.network.persist(dataset(source)).await.unwrap();
 }
 
 async fn membership_case() {
@@ -271,30 +265,6 @@ async fn membership_case() {
 #[tokio::test]
 async fn live_service_follows_committed_membership() {
     membership_case().await;
-}
-
-#[tokio::test]
-async fn populated_live_service_reads_committed_membership() {
-    let ctx = TestContext::new();
-    let storage = ctx.storage();
-    let stores = support::test_owners(storage);
-    let now = support::fixtures::fixed_time();
-    for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
-        seed(&stores, source).await;
-        stores
-            .ingestor
-            .ingest(generation(source, now))
-            .await
-            .unwrap();
-    }
-    let server = server(&stores);
-    for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
-        let body = service(&server, source, None).await;
-        assert_eq!(
-            membership(&body, "A").0,
-            names(source, &["omitted", "remaining"])
-        );
-    }
 }
 
 #[tokio::test]

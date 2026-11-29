@@ -105,6 +105,7 @@ pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     Ok(fixtures)
 }
 
+#[cfg(feature = "fixture-capture")]
 pub fn build_realtime_from_fixture(
     payload: serde_json::Value,
 ) -> anyhow::Result<CollectedSnapshot> {

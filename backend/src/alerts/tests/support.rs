@@ -103,7 +103,3 @@ pub fn write_uncommitted_journal_only_njt(
 pub fn write_manifest_without_journal(dir: &TestDir) -> anyhow::Result<()> {
     test_support::write_manifest_without_journal(&dir.alerts_root())
 }
-
-pub fn record_paths_in_bucket_pages(dir: &TestDir, source: Source) -> Vec<String> {
-    test_support::record_paths_in_bucket_pages(&dir.alerts_root(), source).unwrap()
-}

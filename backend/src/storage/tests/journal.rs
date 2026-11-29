@@ -24,8 +24,13 @@ fn journal_empty_open_append_replay() {
 
     let (mut journal, replayed) = Journal::<Event>::open(&path).unwrap();
     assert!(replayed.is_empty());
-    assert_eq!(journal.generation(), 0);
-    assert_eq!(journal.next_sequence(), 0);
+    assert_eq!(
+        journal.next_record_id(),
+        JournalRecordId {
+            generation: 0,
+            sequence: 0
+        }
+    );
 
     journal
         .append(&Event {
@@ -132,7 +137,7 @@ fn journal_reset_increments_generation_and_clears_sequence() {
 
     {
         let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
-        assert_eq!(journal.generation(), 0);
+        assert_eq!(journal.next_record_id().generation, 0);
         journal
             .append(&Event {
                 n: 1,
@@ -147,8 +152,13 @@ fn journal_reset_increments_generation_and_clears_sequence() {
             }
         );
         journal.reset().unwrap();
-        assert_eq!(journal.generation(), 1);
-        assert_eq!(journal.next_sequence(), 0);
+        assert_eq!(
+            journal.next_record_id(),
+            JournalRecordId {
+                generation: 1,
+                sequence: 0
+            }
+        );
         journal
             .append(&Event {
                 n: 99,
@@ -270,34 +280,6 @@ fn journal_rejects_oversized_declared_payload() {
 
     assert!(Journal::<Event>::open(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-}
-
-#[test]
-fn journal_streaming_replay_matches_open() {
-    let dir = TempDir::new();
-    let path = dir.path().join("events.tsjl");
-
-    {
-        let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
-        for n in 0..5 {
-            journal
-                .append(&Event {
-                    n,
-                    text: format!("e{n}"),
-                })
-                .unwrap();
-        }
-    }
-
-    let (_, from_open) = Journal::<Event>::open(&path).unwrap();
-    let mut from_stream = Vec::new();
-    Journal::<Event>::replay_records(&path, |_id, payload| {
-        let event: Event = ciborium::de::from_reader(payload).unwrap();
-        from_stream.push(event);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(from_open, from_stream);
 }
 
 #[test]
@@ -531,36 +513,6 @@ fn journal_generation_zero_sequence_zero_is_replayed_unless_checkpointed() {
     drop(journal);
     let (_, records) = Journal::<Event>::open_with_watermark(&path, options).unwrap();
     assert_eq!(records, vec![second, third]);
-}
-
-#[test]
-fn journal_frames_use_monotonic_sequence_within_generation() {
-    let dir = TempDir::new();
-    let path = dir.path().join("events.tsjl");
-
-    {
-        let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
-        for n in 0..3 {
-            journal
-                .append(&Event {
-                    n,
-                    text: format!("e{n}"),
-                })
-                .unwrap();
-        }
-    }
-
-    let bytes = std::fs::read(&path).unwrap();
-    let file_generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let mut offset = JOURNAL_HEADER_LEN;
-    for expected in 0..3u64 {
-        assert!(bytes[offset..].starts_with(&FRAME_MAGIC));
-        let generation = u64::from_le_bytes(bytes[offset + 4..offset + 12].try_into().unwrap());
-        assert_eq!(generation, file_generation);
-        let seq = u64::from_le_bytes(bytes[offset + 12..offset + 20].try_into().unwrap());
-        assert_eq!(seq, expected);
-        offset += frame_len_at(&bytes, offset);
-    }
 }
 
 fn frame_len_at(bytes: &[u8], offset: usize) -> usize {

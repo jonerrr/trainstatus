@@ -16,6 +16,17 @@ async fn historical_endpoints_reject_invalid_timestamps_before_accessing_stores(
                 .assert_status(StatusCode::BAD_REQUEST);
         }
     }
+    for path in [
+        "/service/mta_bus?route_ids=",
+        "/service/njt_bus?route_ids=A,,B",
+        "/service/mta_bus?route_ids=A,",
+        "/service/mta_bus?route_ids=,A",
+    ] {
+        server
+            .get(path)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]

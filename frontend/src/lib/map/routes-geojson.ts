@@ -28,7 +28,7 @@ function coordsToPairs(coords: readonly number[]): [number, number][] {
  * Route polylines for each distinct source/route/shape in the trajectory payload.
  * Feature properties retain catalog route identity for highlight and hit targets.
  */
-export function buildActiveRouteShapesGeoJSON(
+function buildActiveRouteShapesGeoJSON(
 	tables: ReadonlyMap<Source, RenderUnitTable>,
 	catalogFor: (source: Source) => CatalogData | undefined
 ): FeatureCollection<LineString, RouteShapeProperties> {

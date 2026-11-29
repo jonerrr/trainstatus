@@ -83,12 +83,7 @@ async fn njt_static_import_and_restart_memory() {
     let steady_rss = rss_kib();
     let restart = test_owners(storage);
     let start = Instant::now();
-    let restored = restart
-        .network
-        .restore_revision(Source::NjtBus)
-        .await
-        .unwrap()
-        .unwrap();
+    let restored = restart.network.network_index().get(Source::NjtBus).unwrap();
     let restart_ms = start.elapsed().as_millis();
     let restored_count: usize = restored
         .scheduled_trips

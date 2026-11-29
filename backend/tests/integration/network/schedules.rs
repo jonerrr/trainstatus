@@ -36,9 +36,8 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
     let restarted = test_owners(storage.clone());
     let revision = restarted
         .network
-        .restore_revision(Source::NjtBus)
-        .await
-        .unwrap()
+        .network_index()
+        .get(Source::NjtBus)
         .unwrap();
     let original_expiry = stores
         .network
@@ -64,11 +63,10 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
     );
     dataset.scheduled_trips.clear();
     stores.network.persist(dataset).await.unwrap();
-    let empty = restarted
+    let empty = test_owners(storage)
         .network
-        .restore_revision(Source::NjtBus)
-        .await
-        .unwrap()
+        .network_index()
+        .get(Source::NjtBus)
         .unwrap();
     assert!(empty.scheduled_trips.is_empty());
     assert_eq!(
@@ -79,68 +77,6 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
             .headsign,
         "Journal Square",
         "pinned earlier revision keeps its schedules"
-    );
-}
-
-#[tokio::test]
-async fn schedules_expire_at_the_explicit_observation_clock() {
-    let ctx = TestContext::new();
-    let storage = ctx.storage();
-    let stores = test_owners(storage);
-    let mut dataset = njt_bus_dataset();
-    dataset.scheduled_trips = vec![scheduled_trip()];
-    let mut pinned = backend::network::index::NetworkRevision::from_dataset(&dataset);
-    stores.network.persist(dataset).await.unwrap();
-    std::sync::Arc::make_mut(&mut pinned.scheduled_trips)
-        .get_mut("schedule-restart")
-        .unwrap()
-        .get_mut("20260528")
-        .unwrap()
-        .expires_at = fixed_time();
-    assert!(
-        pinned
-            .scheduled_trip(
-                "schedule-restart",
-                "20260528",
-                fixed_time() - chrono::Duration::seconds(1)
-            )
-            .is_some()
-    );
-    assert!(
-        pinned
-            .scheduled_trip("schedule-restart", "20260528", fixed_time())
-            .is_none(),
-        "in-memory lookups respect expiration"
-    );
-}
-
-#[tokio::test]
-async fn failed_schedule_replacement_keeps_published_revision() {
-    let ctx = TestContext::new();
-    let storage = ctx.storage();
-    let stores = test_owners(storage);
-    let mut dataset = njt_bus_dataset();
-    dataset.scheduled_trips = vec![scheduled_trip()];
-    stores.network.persist(dataset.clone()).await.unwrap();
-    let index = stores.network.network_index();
-    let before = index.get(Source::NjtBus).unwrap();
-    std::sync::Arc::make_mut(&mut dataset.scheduled_trips[0].template).headsign =
-        "Rejected replacement".into();
-    dataset.route_stops.push(dataset.route_stops[0].clone());
-    dataset.route_stops[1].route_id = "missing".into();
-    assert!(stores.network.persist(dataset).await.is_err());
-    let current = index.get(Source::NjtBus).unwrap();
-    assert_eq!(
-        current
-            .scheduled_trip("schedule-restart", "20260528", fixed_time())
-            .unwrap()
-            .template
-            .headsign,
-        "Journal Square"
-    );
-    assert_eq!(
-        current.scheduled_trips["schedule-restart"]["20260528"].expires_at,
-        before.scheduled_trips["schedule-restart"]["20260528"].expires_at
     );
 }
 
@@ -179,9 +115,8 @@ async fn rollover_retains_previous_service_day_while_importing_new_dates() {
     );
     let restored = test_owners(storage)
         .network
-        .restore_revision(Source::NjtBus)
-        .await
-        .unwrap()
+        .network_index()
+        .get(Source::NjtBus)
         .unwrap();
     assert!(std::sync::Arc::ptr_eq(
         &restored.scheduled_trips["schedule-restart"]["20260529"]

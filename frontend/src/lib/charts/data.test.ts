@@ -37,34 +37,27 @@ function checkItineraries(input: ChartInput[]) {
 }
 
 describe('chart stop ordering', () => {
-	for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] satisfies Source[]) {
-		it(`${source}: aligns local, express and branch stops despite conflicting static sequences`, () => {
-			const chart = checkItineraries(inputs(source));
-			expect(chart.yDomain.map((key) => chart.stopNames.get(key))).toEqual([
-				'a',
-				'b',
-				'b',
-				'c',
-				'd'
-			]);
-			expect(new Set(chart.yDomain).size).toBe(5);
-		});
-		it(`${source}: keeps every visit in a loop and conflicting service patterns`, () => {
-			const chart = checkItineraries(
-				inputs(source, [
-					['a', 'b', 'a', 'c'],
-					['a', 'c', 'b']
-				])
-			);
-			expect(chart.yDomain.map((key) => chart.stopNames.get(key))).toEqual([
-				'a',
-				'b',
-				'a (2)',
-				'c',
-				'b (2)'
-			]);
-		});
-	}
+	it('aligns local, express and branch stops despite conflicting static sequences', () => {
+		const chart = checkItineraries(inputs('mta_subway'));
+		expect(chart.yDomain.map((key) => chart.stopNames.get(key))).toEqual(['a', 'b', 'b', 'c', 'd']);
+		expect(new Set(chart.yDomain).size).toBe(5);
+	});
+
+	it('keeps every visit in a loop and conflicting service patterns', () => {
+		const chart = checkItineraries(
+			inputs('mta_subway', [
+				['a', 'b', 'a', 'c'],
+				['a', 'c', 'b']
+			])
+		);
+		expect(chart.yDomain.map((key) => chart.stopNames.get(key))).toEqual([
+			'a',
+			'b',
+			'a (2)',
+			'c',
+			'b (2)'
+		]);
+	});
 
 	it('does not merge stop IDs or trip IDs from different sources', () => {
 		const chart = checkItineraries([
@@ -152,7 +145,6 @@ describe('chart stop ordering', () => {
 				: [[]];
 		}
 		const patterns = permutations(['a', 'b', 'c', 'd', 'e']);
-		expect(patterns).toHaveLength(120);
 		checkItineraries(inputs('mta_subway', patterns));
 	});
 });

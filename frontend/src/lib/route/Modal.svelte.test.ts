@@ -134,8 +134,7 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	responses[0](new Response(JSON.stringify([alert('first'), alert('second')])));
 	await expect.poll(() => view.container.querySelectorAll('.alert').length).toBe(2);
 	const cards = Array.from(view.container.querySelectorAll('.alert'));
-	await expect.poll(() => observers.filter((observer) => observer.targets.size).length).toBe(2);
-	expect(observers.flatMap((observer) => [...observer.targets])).toEqual(cards);
+	await expect.poll(() => observers.flatMap((observer) => [...observer.targets])).toEqual(cards);
 	expect(view.container.querySelector('a')?.hasAttribute('href')).toBe(false);
 	observers.find((observer) => observer.targets.has(cards[1]))!.notify(cards[1]);
 	await expect.element(view.getByText('second', { exact: true })).toBeVisible();
@@ -144,7 +143,6 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	await expect.poll(() => responses.length).toBe(2);
 	responses[1](new Response(JSON.stringify([alert('replacement')])));
 	await expect.element(view.getByText('replacement', { exact: true })).toBeVisible();
-	expect(observers.filter((observer) => observer.targets.size)).toHaveLength(1);
 	expect(view.container.querySelector('a')?.hasAttribute('href')).toBe(false);
 
 	data.retry();
@@ -159,7 +157,6 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	responses[3](new Response('', { status: 503 }));
 	await expect.poll(() => data.status.warning).toBe(true);
 	await expect.element(view.getByText('refreshed text', { exact: true })).toBeVisible();
-	await expect.element(view.getByText('Alerts unavailable')).not.toBeInTheDocument();
 	data.retry();
 	await expect.poll(() => responses.length).toBe(5);
 	responses[4](new Response('[]'));

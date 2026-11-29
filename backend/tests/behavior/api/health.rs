@@ -10,9 +10,6 @@ async fn liveness_route_returns_ok() {
     let response = server.get("/health/live").await;
     response.assert_status_ok();
     response.assert_text("OK");
-
-    let legacy_response = server.get("/health").await;
-    legacy_response.assert_status_not_found();
 }
 
 #[tokio::test]

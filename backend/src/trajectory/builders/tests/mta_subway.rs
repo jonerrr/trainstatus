@@ -3,10 +3,11 @@ use chrono::{DateTime, Utc};
 use geo::{Coord, LineString};
 
 use super::super::super::{
-    geometry::{ShapeGeometry, build_shape_geometry, distance_to_coord},
+    geometry::{ShapeGeometry, build_shape_geometry},
     interpolation::hermite,
     platform::select_platform,
     render_units::{build_trip_render, source_render_config},
+    tests::distance_to_coord,
     types::{GeneratedKnots, Trajectory, source_projected_epsg_code},
 };
 use super::*;

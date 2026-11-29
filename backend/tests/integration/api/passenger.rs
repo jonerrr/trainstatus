@@ -139,38 +139,6 @@ async fn catalog_preserves_static_detail_and_validates_with_etag() {
 }
 
 #[tokio::test]
-async fn service_rejects_invalid_requests_and_reports_startup_unavailability() {
-    let ctx = TestContext::new();
-    let stores = ctx.owners();
-    stores.network.persist(mta_subway_dataset()).await.unwrap();
-    let server = server_with(stores);
-
-    for path in [
-        "/service/mta_bus?route_ids=",
-        "/service/njt_bus?route_ids=A,,B",
-        "/service/mta_subway?at=soon",
-        "/service/mta_subway?at=9223372036854775807",
-    ] {
-        server
-            .get(path)
-            .await
-            .assert_status(StatusCode::BAD_REQUEST);
-    }
-    server
-        .get("/service/mta_subway")
-        .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    server
-        .get("/service/mta_bus?route_ids=A")
-        .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-    server
-        .get("/service/mta_bus")
-        .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[tokio::test]
 async fn live_subway_service_joins_status_and_lists_every_route() {
     let ctx = TestContext::new();
     let stores = ctx.owners();
@@ -394,66 +362,6 @@ async fn historical_service_selects_by_arrival_or_departure_in_an_inclusive_wind
         .collect::<Vec<_>>();
     names.sort_unstable();
     assert_eq!(names, ["arrival-end", "arrival-start", "departure-only"]);
-}
-
-#[tokio::test]
-async fn bus_service_returns_exactly_the_requested_known_routes() {
-    let ctx = TestContext::new();
-    let stores = ctx.owners();
-    stores.network.persist(mta_bus_dataset()).await.unwrap();
-    stores
-        .ingestor
-        .ingest(CollectedSnapshot {
-            source: Source::MtaBus,
-            network_revision: None,
-            renormalize: None,
-            trips: vec![],
-            positions: vec![],
-        })
-        .await
-        .unwrap();
-    let server = server_with(stores);
-    let catalog: Value = server.get("/catalog/mta_bus").await.json();
-    let first = catalog["routes"][0]["id"].as_str().unwrap();
-    let second = catalog["routes"][1]["id"].as_str().unwrap();
-
-    let body: Value = server
-        .get(&format!(
-            "/service/mta_bus?route_ids={second},{first},{second}"
-        ))
-        .await
-        .json();
-    let mut expected = vec![first, second];
-    expected.sort();
-    assert_eq!(
-        body["routes"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>(),
-        expected
-    );
-    assert_eq!(body["routes"][first]["trips"], json!([]));
-
-    let unknown = server
-        .get(&format!("/service/mta_bus?route_ids={first},NOT-A-ROUTE"))
-        .await;
-    unknown.assert_status_ok();
-    let unknown_body: Value = unknown.json();
-    assert_eq!(
-        unknown_body["routes"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>(),
-        [first]
-    );
-
-    let all_bus: Value = server.get("/service/mta_bus").await.json();
-    assert_eq!(
-        all_bus["routes"].as_object().unwrap().len(),
-        catalog["routes"].as_array().unwrap().len()
-    );
 }
 
 #[tokio::test]

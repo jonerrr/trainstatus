@@ -7,7 +7,6 @@ mod hot_retirement;
 mod normalize;
 mod partition_date;
 mod samples;
-mod store;
 pub mod support;
 mod time_index;
 mod worker;

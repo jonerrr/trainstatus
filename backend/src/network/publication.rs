@@ -150,7 +150,6 @@ pub fn commit_publication(
     storage: &Storage,
     draft: PublicationDraft,
     publication_uncertain: &AtomicBool,
-    #[cfg(test)] fail_after_pointer_install: &AtomicBool,
 ) -> anyhow::Result<(
     NetworkPublication,
     Vec<NetworkRevision>,
@@ -171,13 +170,7 @@ pub fn commit_publication(
         );
         let revisions = revisions_in_dir(storage.root(), &pub_dir, &draft.sources)?;
         let retired = draft.retired;
-        select_current_pointer(
-            storage.root(),
-            &existing,
-            publication_uncertain,
-            #[cfg(test)]
-            fail_after_pointer_install,
-        )?;
+        select_current_pointer(storage.root(), &existing, publication_uncertain)?;
         return Ok((existing, revisions, retired));
     }
     let build_dir = publications_root.join(format!(".{}.build", draft.id));
@@ -192,13 +185,7 @@ pub fn commit_publication(
     let retired = draft.retired;
     std::fs::rename(&build_dir, &pub_dir).map_err(anyhow::Error::from)?;
     crate::storage::sync::fsync_parent(&pub_dir).map_err(anyhow::Error::from)?;
-    select_current_pointer(
-        storage.root(),
-        &publication,
-        publication_uncertain,
-        #[cfg(test)]
-        fail_after_pointer_install,
-    )?;
+    select_current_pointer(storage.root(), &publication, publication_uncertain)?;
     Ok((publication, revisions, retired))
 }
 
@@ -416,34 +403,20 @@ fn select_current_pointer(
     root: &Path,
     publication: &NetworkPublication,
     publication_uncertain: &AtomicBool,
-    #[cfg(test)] fail_after_pointer_install: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let result = install_current_pointer(
-        root,
-        publication,
-        #[cfg(test)]
-        fail_after_pointer_install,
-    );
+    let result = install_current_pointer(root, publication);
     if result.is_err() {
         publication_uncertain.store(true, Ordering::Release);
     }
     result
 }
 
-fn install_current_pointer(
-    root: &Path,
-    publication: &NetworkPublication,
-    #[cfg(test)] fail_after_pointer_install: &AtomicBool,
-) -> anyhow::Result<()> {
+fn install_current_pointer(root: &Path, publication: &NetworkPublication) -> anyhow::Result<()> {
     let pointer = NetworkCurrentPointer {
         publication_id: publication.id.clone(),
         published_at: publication.published_at,
     };
     crate::storage::codec::write_atomic(&root.join(CURRENT_POINTER_FILE), &pointer)?;
-    #[cfg(test)]
-    if fail_after_pointer_install.swap(false, Ordering::AcqRel) {
-        anyhow::bail!("injected failure after current pointer installation");
-    }
     if let Err(err) = gc_stale_publications(root, &publication.id) {
         warn!(
             error = %err,

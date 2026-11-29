@@ -243,23 +243,6 @@ pub enum StopTimeData {
     NjtBus(BusStopTimeData),
 }
 
-impl<I> TripRun<I> {
-    pub fn with_id<J>(self, id: J) -> TripRun<J> {
-        TripRun {
-            id,
-            original_id: self.original_id,
-            vehicle_id: self.vehicle_id,
-            route_id: self.route_id,
-            shape_ids: self.shape_ids,
-            direction: self.direction,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-            partition_date: self.partition_date,
-            data: self.data,
-        }
-    }
-}
-
 impl<I> StopVisit<I> {
     pub fn with_trip_id<J>(self, trip_id: J) -> StopVisit<J> {
         StopVisit {

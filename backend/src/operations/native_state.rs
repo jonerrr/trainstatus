@@ -11,8 +11,6 @@ use super::history::{GpsSample, ObservationSample};
 use super::identity::RunId;
 use super::native_types::{MtaBus, MtaSubway, NjtBus, Observation, Run, SourceSpec};
 use super::samples::{SampleSeries, SampleStore};
-#[cfg(test)]
-use super::source::CollectedObservation;
 use super::types::position::VehicleObservation;
 use super::types::trip::{StopVisit, TripRun};
 use crate::source::Source;
@@ -176,17 +174,6 @@ impl<S: SourceSpec> State<S> {
             .cloned()
             .map(Observation::into_edge)
             .collect()
-    }
-
-    #[cfg(test)]
-    pub fn restore_positions(&mut self, positions: Vec<CollectedObservation>) -> Result<()> {
-        let mut restored = HashMap::with_capacity(positions.len());
-        for position in positions {
-            let position = Observation::<S>::from_collected(position)?;
-            restored.insert(position.vehicle_id.clone(), position);
-        }
-        self.positions = restored;
-        Ok(())
     }
 
     pub fn drop_run(&mut self, id: &RunId) {
@@ -355,15 +342,6 @@ impl SourceState {
             Self::MtaBus(state) => state.positions(),
             Self::MtaSubway(state) => state.positions(),
             Self::NjtBus(state) => state.positions(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn restore_positions(&mut self, positions: Vec<CollectedObservation>) -> Result<()> {
-        match self {
-            Self::MtaBus(state) => state.restore_positions(positions),
-            Self::MtaSubway(state) => state.restore_positions(positions),
-            Self::NjtBus(state) => state.restore_positions(positions),
         }
     }
 

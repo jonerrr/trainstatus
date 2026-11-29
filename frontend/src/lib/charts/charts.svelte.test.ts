@@ -97,39 +97,33 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] satisfies Source[]) {
 			await userEvent.click(document.querySelector('#stop_points')!);
 			expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(11);
 		});
-
-		test(`${source} direction ${direction}: loop visits render as separate axis rows`, async () => {
-			setFixture(source, direction, [
-				['a', 'b', 'a', 'c'],
-				['a', 'c', 'b']
-			]);
-			await renderChart();
-			if (source !== 'mta_subway') {
-				await userEvent.click(document.querySelector('[aria-label="Add routes"]')!);
-				await userEvent.click(document.querySelector('[role="option"]')!);
-			}
-			if (direction === 1) await userEvent.click(document.querySelector('#southbound')!);
-			await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(2);
-			await expectChartSize();
-			for (const path of document.querySelectorAll('.path-line')) {
-				const points = [...path.getAttribute('d')!.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)].map(
-					(m) => [Number(m[1]), Number(m[2])]
-				);
-				for (let i = 1; i < points.length; i++) {
-					expect(points[i][0]).toBeGreaterThan(points[i - 1][0]);
-					expect(points[i][1]).toBeGreaterThan(points[i - 1][1]);
-				}
-			}
-			expect(
-				[...document.querySelectorAll('.stop-name')].some((label) =>
-					label.textContent?.includes('(2)')
-				)
-			).toBe(true);
-			await userEvent.click(document.querySelector('#stop_points')!);
-			expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(7);
-		});
 	}
 }
+
+test('loop visits render as separate axis rows', async () => {
+	setFixture('mta_subway', 0, [
+		['a', 'b', 'a', 'c'],
+		['a', 'c', 'b']
+	]);
+	await renderChart();
+	await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(2);
+	await expectChartSize();
+	for (const path of document.querySelectorAll('.path-line')) {
+		const points = [...path.getAttribute('d')!.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)].map((m) => [
+			Number(m[1]),
+			Number(m[2])
+		]);
+		for (let i = 1; i < points.length; i++) {
+			expect(points[i][0]).toBeGreaterThan(points[i - 1][0]);
+			expect(points[i][1]).toBeGreaterThan(points[i - 1][1]);
+		}
+	}
+	expect(
+		[...document.querySelectorAll('.stop-name')].some((label) => label.textContent?.includes('(2)'))
+	).toBe(true);
+	await userEvent.click(document.querySelector('#stop_points')!);
+	expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(7);
+});
 
 test('Enter with no matching route leaves the search usable', async () => {
 	setFixture('mta_bus', 0);

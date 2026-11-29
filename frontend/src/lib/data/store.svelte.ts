@@ -37,8 +37,6 @@ export interface TransitDataOptions {
 	/** Map-only layouts defer passenger service until a binding acquires it. */
 	eagerService?: boolean;
 	fetcher?: typeof fetch;
-	/** Live refresh interval while visible and online. */
-	refreshMs?: number;
 	/** Historical entries retained beyond those actively read. */
 	historyLimit?: number;
 	/** Quiet window for new bus routes to share a request (defaults to 200 ms). */
@@ -115,7 +113,6 @@ function serviceUrl(source: Source, routes: readonly string[] | null, at: number
 export class TransitData {
 	readonly status = $state({ warning: false, error: null as Error | null });
 	#fetcher: typeof fetch;
-	#refreshMs: number | undefined;
 	#historyLimit: number;
 	#batchMs: number;
 	#eagerService: boolean;
@@ -136,7 +133,6 @@ export class TransitData {
 
 	constructor(options: TransitDataOptions) {
 		this.#fetcher = options.fetcher ?? ((...args) => fetch(...args));
-		this.#refreshMs = options.refreshMs;
 		this.#historyLimit = options.historyLimit ?? 6;
 		this.#batchMs = options.batchMs ?? 200;
 		this.#eagerService = options.eagerService ?? true;
@@ -445,20 +441,6 @@ export class TransitData {
 		return this.#catalogs.get(source)?.data;
 	}
 
-	loadedStopArrivals(
-		source: Source,
-		stopId: string,
-		at: number | undefined = undefined
-	): Pick<StopArrivals, 'calls' | 'routes'> {
-		const catalog = this.peekCatalog(source);
-		const routes = new Map<string, RouteData>();
-		for (const { route_id: routeId } of catalog?.stopsById.get(stopId)?.routes ?? []) {
-			const route = this.#peek(source, routeId, at);
-			if (route) routes.set(routeId, route);
-		}
-		return { calls: callsAtStop(routes.values(), stopId), routes };
-	}
-
 	loadedTrip(
 		source: Source,
 		routeId: string,
@@ -588,10 +570,9 @@ export class TransitData {
 		entry: Pick<ServiceEntry, 'kind' | 'error' | 'attemptedAt' | 'failures' | 'fetchedAt' | 'source'>
 	) {
 		const interval =
-			this.#refreshMs ??
-			(entry.kind === 'alerts'
+			entry.kind === 'alerts'
 				? sourceConfig[entry.source].alertsRefreshMs
-				: sourceConfig[entry.source].refreshMs);
+				: sourceConfig[entry.source].refreshMs;
 		if (entry.error && entry.attemptedAt !== null) {
 			const backoff = FIRST_RETRY_MS * 2 ** Math.max(0, entry.failures - 1);
 			return entry.attemptedAt + Math.min(interval, backoff);

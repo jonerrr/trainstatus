@@ -93,7 +93,7 @@ function hasFilterValue(value: FilterValue, fieldDef: FilterFieldDef) {
 	return true;
 }
 
-export function countActiveFilters({
+function countActiveFilters({
 	initialSources,
 	sources,
 	layers,

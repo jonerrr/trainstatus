@@ -15,7 +15,6 @@ const SHAPE_BATCH_SIZE = 200;
 export interface TrajectoryQuery {
 	sources: readonly Source[];
 	at: number | undefined;
-	refreshInterval?: number;
 }
 export interface TrajectorySnapshot {
 	tables: ReadonlyMap<Source, RenderUnitTable>;
@@ -43,11 +42,7 @@ export function watchTrajectories(
 	function update(next: TrajectoryQuery) {
 		if (destroyed) return;
 		for (const [source, poller] of pollers) {
-			if (
-				!next.sources.includes(source) ||
-				poller.at !== next.at ||
-				poller.refreshMs !== (next.refreshInterval ?? sourceConfig[source].refreshMs)
-			) {
+			if (!next.sources.includes(source) || poller.at !== next.at) {
 				poller.destroy();
 				pollers.delete(source);
 				tables.delete(source);
@@ -60,7 +55,7 @@ export function watchTrajectories(
 				watchSource(
 					source,
 					next.at,
-					next.refreshInterval ?? sourceConfig[source].refreshMs,
+					sourceConfig[source].refreshMs,
 					shapeCacheFor(source),
 					(table) => {
 						tables.set(source, table);
@@ -76,9 +71,6 @@ export function watchTrajectories(
 	update(query);
 	return {
 		update,
-		async refresh() {
-			await Promise.all([...pollers.values()].map((poller) => poller.load()));
-		},
 		destroy() {
 			destroyed = true;
 			for (const poller of pollers.values()) poller.destroy();
@@ -212,8 +204,6 @@ function watchSource(
 	void load();
 	return {
 		at,
-		refreshMs,
-		load,
 		destroy() {
 			controller.abort();
 			clearTimeout(timer);

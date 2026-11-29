@@ -1799,13 +1799,6 @@ fn normalize_entities(
 }
 
 #[cfg(test)]
-impl Alerts {
-    pub fn invalidate_publication_cache_for_test(&self) {
-        self.publication_cache.invalidate_all();
-    }
-}
-
-#[cfg(test)]
 pub mod test_support {
     use super::*;
     use crate::storage::journal::Journal;
@@ -1869,26 +1862,6 @@ pub mod test_support {
             tombstone_original_ids: Vec::new(),
             observed_at: Utc::now(),
         })
-    }
-
-    pub fn record_paths_in_bucket_pages(
-        root: &Path,
-        source: Source,
-    ) -> anyhow::Result<Vec<String>> {
-        let manifest: AlertsManifest = codec::read(&root.join("manifest.cbor.zst"))?;
-        let publication = manifest
-            .sources
-            .get(&source)
-            .ok_or_else(|| anyhow::anyhow!("missing publication for {source}"))?;
-        let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
-        let mut paths = Vec::new();
-        for descriptor in &index.buckets {
-            let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
-            for entry in page.entries.values() {
-                paths.push(rel_path(root, &block_path(root, &entry.record_path))?);
-            }
-        }
-        Ok(paths)
     }
 
     pub fn write_manifest_without_journal(root: &Path) -> anyhow::Result<()> {

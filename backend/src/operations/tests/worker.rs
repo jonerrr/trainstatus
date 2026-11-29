@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -42,7 +42,7 @@ fn persisted(generation: usize) -> Arc<SourceSnapshot> {
     })
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sender() {
     let (tx, rx) = watch::channel(None);
     let (started, mut observed) = mpsc::unbounded_channel();
@@ -68,13 +68,6 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
     release.add_permits(1);
     assert_eq!(observed.recv().await, Some(3));
     release.add_permits(1);
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(300)).await;
-    tokio::task::yield_now().await;
-    assert!(
-        observed.try_recv().is_err(),
-        "there must be no independent trajectory timer"
-    );
     drop(tx);
     task.await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();

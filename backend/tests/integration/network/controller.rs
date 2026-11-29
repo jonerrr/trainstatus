@@ -167,9 +167,8 @@ async fn fresh_and_restored_revisions_share_canonical_keys_and_colors() {
     let restarted = test_owners(storage);
     let restored = restarted
         .network
-        .restore_revision(Source::MtaBus)
-        .await
-        .unwrap()
+        .network_index()
+        .get(Source::MtaBus)
         .unwrap();
     assert_eq!(
         fresh.catalog.as_ref().unwrap().body,

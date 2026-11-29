@@ -1,5 +1,7 @@
+use crate::network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision};
 use crate::operations::active::{
-    ArchivedRun, apply_archived_shadow, drop_run, prune_stale_positions, runs_for_window,
+    ArchivedRun, PreparedPoll, apply_archived_shadow, apply_prepared, drop_run, prepare_poll,
+    prune_stale_positions, runs_for_window,
 };
 use crate::operations::identity::{RunId, RunRef};
 use crate::operations::samples::SourceSampleSeries;
@@ -77,10 +79,15 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
     let now = t + chrono::Duration::hours(3);
     let live = archived_run("live", t);
     let live_id = live.trip.id;
-    let stale_id = RunId::scheduled_bus(Source::NjtBus, "stale", t.date_naive());
+    let stale = archived_run("stale", t);
+    let stale_id = stale.trip.id;
     let context = super::support::TempStore::new();
     let mut state = context.active(Source::NjtBus);
-    apply_archived_shadow(&mut state, &HashMap::from([(live_id, live)])).unwrap();
+    apply_archived_shadow(
+        &mut state,
+        &HashMap::from([(live_id, live.clone()), (stale_id, stale.clone())]),
+    )
+    .unwrap();
 
     let obs = |vehicle: &str, trip_id: Option<RunId>, at: DateTime<Utc>| VehicleObservation {
         vehicle_id: vehicle.into(),
@@ -95,13 +102,24 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
         }),
         geom: None,
     };
-    state
-        .restore_positions(vec![
+    let assets = ShapeAssets::open_root(&context.root, Source::NjtBus).unwrap();
+    let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
+    let PreparedPoll { frame, .. } = prepare_poll(
+        &state,
+        &[(live.trip, live.visits), (stale.trip, stale.visits)],
+        vec![
             obs("recent-unlinked", None, now - chrono::Duration::minutes(30)),
             obs("live-bus", Some(live_id), t - chrono::Duration::hours(5)),
             obs("stale-bus", Some(stale_id), t - chrono::Duration::hours(5)),
-        ])
-        .unwrap();
+        ],
+        &revision,
+        &HashMap::new(),
+        &assets,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_prepared(&mut state, frame);
+    drop_run(&mut state, stale_id);
     prune_stale_positions(&mut state, now);
     let positions = state.positions();
     assert!(

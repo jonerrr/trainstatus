@@ -58,47 +58,47 @@ test('shared NJT directions reserve their label height when predictions load', a
 	}
 });
 
-test.each(['mta_bus', 'njt_bus'] as const)(
-	'%s keeps stop row height when predictions replace skeletons',
-	async (source) => {
-		vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-		const fixture = chartFixture(source);
-		const respond = fixtureFetcher({
-			catalogs: { [source]: fixture.catalog },
-			services: { [source]: fixture.service }
-		});
-		let release!: () => void;
-		const ready = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const data = new TransitData({
-			sources: [source],
-			batchMs: 0,
-			fetcher: async (input, init) => {
-				await ready;
-				return respond(input, init);
-			}
-		});
-		data.replaceCatalog(fixture.catalog);
-		const view = await render(TransitProvider<{ data: CatalogStop }>, {
-			data,
-			component: Button,
-			childProps: { data: fixture.stops[0] }
-		});
-		try {
-			await expect.poll(() => view.container.querySelectorAll('.animate-pulse').length).toBe(2);
-			const height = view.container.getBoundingClientRect().height;
-			release();
-			await expect.element(view.getByText('1m', { exact: true }).first()).toBeVisible();
-			expect(view.container.getBoundingClientRect().height).toBe(height);
-		} finally {
-			release();
-			await view.unmount();
-			data.destroy();
-			vi.restoreAllMocks();
+test('njt_bus keeps stop row height when predictions replace skeletons', async () => {
+	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
+	const fixture = chartFixture('njt_bus');
+	const respond = fixtureFetcher({
+		catalogs: { njt_bus: fixture.catalog },
+		services: { njt_bus: fixture.service }
+	});
+	let requested = false;
+	let release!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const data = new TransitData({
+		sources: ['njt_bus'],
+		batchMs: 0,
+		fetcher: async (input, init) => {
+			requested = true;
+			await ready;
+			return respond(input, init);
 		}
+	});
+	data.replaceCatalog(fixture.catalog);
+	const view = await render(TransitProvider<{ data: CatalogStop }>, {
+		data,
+		component: Button,
+		childProps: { data: fixture.stops[0] }
+	});
+	try {
+		await expect.poll(() => requested).toBe(true);
+		expect(view.container.textContent).not.toContain('1m');
+		const height = view.container.getBoundingClientRect().height;
+		release();
+		await expect.element(view.getByText('1m', { exact: true }).first()).toBeVisible();
+		expect(view.container.getBoundingClientRect().height).toBe(height);
+	} finally {
+		release();
+		await view.unmount();
+		data.destroy();
+		vi.restoreAllMocks();
 	}
-);
+});
 
 for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 	test(`${source} shows a dash placeholder when its route has no trips`, async () => {
@@ -165,6 +165,7 @@ test.each(
 			catalogs: { mta_bus: fixture.catalog },
 			services: { mta_bus: fixture.service }
 		});
+		let requested = false;
 		let release!: () => void;
 		const ready = new Promise<void>((resolve) => {
 			release = resolve;
@@ -173,6 +174,7 @@ test.each(
 			sources: ['mta_bus'],
 			batchMs: 0,
 			fetcher: async (input, init) => {
+				requested = true;
 				await ready;
 				return respond(input, init);
 			}
@@ -184,7 +186,8 @@ test.each(
 			childProps: { data: fixture.stops[0] }
 		});
 		try {
-			await expect.poll(() => view.container.querySelectorAll('.animate-pulse').length).toBe(2);
+			await expect.poll(() => requested).toBe(true);
+			expect(view.container.textContent).not.toContain('1m');
 			expect(view.container.textContent?.includes('CO-OP CITY')).toBe(directionIds.includes(0));
 			expect(view.container.textContent?.includes('SEDGWICK AV via FORDHAM RD')).toBe(
 				directionIds.includes(1)

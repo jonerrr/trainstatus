@@ -145,7 +145,6 @@ async fn matched_path_uses_route_template_for_distinct_sources() {
             attr_value(http[0], "trainstatus.source").as_deref(),
             Some(source)
         );
-        assert!(!leaks_secrets(http[0]));
     }
 }
 

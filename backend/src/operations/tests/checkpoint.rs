@@ -4,8 +4,12 @@ use chrono::{TimeZone, Utc};
 
 use super::support::{TempStore, subway_series};
 use crate::{
+    network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision},
     operations::{
-        active::{ActiveState, ArchivedRun, apply_archived_shadow, materialize_run},
+        active::{
+            ActiveState, ArchivedRun, PreparedPoll, apply_archived_shadow, apply_prepared,
+            materialize_run, prepare_poll,
+        },
         checkpoint::{
             LoadedCheckpoint, MANIFEST_NAME, SourceCheckpointMeta, load_active, write_active,
         },
@@ -43,38 +47,40 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
             point: geo::Point::new(longitude, 40.7),
         }],
     ));
+    let trip = TripRun {
+        id,
+        original_id: label.into(),
+        vehicle_id: format!("vehicle-{label}"),
+        route_id: "A".into(),
+        shape_ids: vec![],
+        direction: 1,
+        created_at: at,
+        updated_at: at,
+        partition_date: at.date_naive(),
+        data: TripData::MtaSubway(MtaSubwayTripData {
+            consist: None,
+            consist_cars: vec![],
+        }),
+    };
+    let visits = vec![StopVisit {
+        trip_id: id,
+        stop_sequence: 0,
+        stop_id: stop.into(),
+        arrival: at + chrono::Duration::minutes(5),
+        departure: at + chrono::Duration::minutes(6),
+        updated_at: at,
+        data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
+            status: SubwayStopStatus::EnRoute,
+            platform_edges: vec![],
+        }),
+    }];
     apply_archived_shadow(
         &mut active,
         &HashMap::from([(
             id,
             ArchivedRun {
-                trip: TripRun {
-                    id,
-                    original_id: label.into(),
-                    vehicle_id: format!("vehicle-{label}"),
-                    route_id: "A".into(),
-                    shape_ids: vec![],
-                    direction: 1,
-                    created_at: at,
-                    updated_at: at,
-                    partition_date: at.date_naive(),
-                    data: TripData::MtaSubway(MtaSubwayTripData {
-                        consist: None,
-                        consist_cars: vec![],
-                    }),
-                },
-                visits: vec![StopVisit {
-                    trip_id: id,
-                    stop_sequence: 0,
-                    stop_id: stop.into(),
-                    arrival: at + chrono::Duration::minutes(5),
-                    departure: at + chrono::Duration::minutes(6),
-                    updated_at: at,
-                    data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                        status: SubwayStopStatus::EnRoute,
-                        platform_edges: vec![],
-                    }),
-                }],
+                trip: trip.clone(),
+                visits: visits.clone(),
                 samples,
                 shapes: vec![],
                 min_call: at + chrono::Duration::minutes(5),
@@ -83,8 +89,12 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
         )]),
     )
     .unwrap();
-    active
-        .restore_positions(vec![VehicleObservation {
+    let assets = ShapeAssets::open_root(&context.root, Source::MtaSubway).unwrap();
+    let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::MtaSubway));
+    let PreparedPoll { frame, .. } = prepare_poll(
+        &active,
+        &[(trip, visits)],
+        vec![VehicleObservation {
             vehicle_id: format!("vehicle-{label}"),
             trip_id: Some(RunRef {
                 id,
@@ -97,8 +107,14 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
                 status: None,
             }),
             geom: None,
-        }])
-        .unwrap();
+        }],
+        &revision,
+        &HashMap::new(),
+        &assets,
+        &HashMap::new(),
+    )
+    .unwrap();
+    apply_prepared(&mut active, frame);
     (active, id)
 }
 

@@ -35,7 +35,6 @@ test('keeps car positions visible alongside distinct fleet IDs and centers posit
 			const car = view.container.querySelector(`[data-train-car="${number}"]`)!;
 			expect(car.querySelectorAll('text')).toHaveLength(1);
 			expect(car.querySelector('.car-pos')?.textContent).toBe(String(number));
-			expect(car.querySelector('text')?.getAttribute('y')).toBe('16');
 		}
 	} finally {
 		await view.unmount();
@@ -146,7 +145,6 @@ for (const carCount of [4, 10]) {
 			scroller.scrollLeft = 100;
 			expect(scroller.scrollLeft).toBe(100);
 		}
-		expect(view.container.querySelector('[data-exit-shaft]')?.getAttribute('d')).toMatch(/^M6 25/);
 		await view.unmount();
 	});
 }

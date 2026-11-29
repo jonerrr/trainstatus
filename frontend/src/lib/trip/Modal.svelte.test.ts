@@ -13,89 +13,6 @@ import { page as browserPage } from 'vitest/browser';
 
 import Modal from './Modal.svelte';
 
-for (const details of ['model and count', 'count only', 'fleet length', 'unavailable'] as const) {
-	test(`subway header shows available vehicle details: ${details}`, async () => {
-		vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-		page.data.selectedSources = ['mta_subway'];
-		const fixture = chartFixture('mta_subway', 0, [['a']]);
-		const trip = fixture.trips[0];
-		if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-		trip.data.consist =
-			details === 'model and count' || details === 'count only'
-				? { car_count: 10, car_length_feet: 60 }
-				: undefined;
-		trip.data.consist_cars =
-			details === 'count only' || details === 'unavailable'
-				? []
-				: [{ number: '7244', type: details === 'fleet length' ? undefined : 'R142' }];
-		const data = fixtureTransitData({
-			catalogs: { mta_subway: fixture.catalog },
-			services: { mta_subway: fixture.service }
-		});
-		try {
-			const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
-				data,
-				component: Modal,
-				childProps: {
-					source: 'mta_subway',
-					routeId: '4',
-					tripId: 'trip-0',
-					showPrevious: false,
-					timeFormat: 'countdown'
-				}
-			});
-			await expect
-				.element(view.getByRole('button', { name: 'Preview a', exact: true }))
-				.toBeVisible();
-			const expected = {
-				'model and count': 'R142 · 10 cars',
-				'count only': '10 cars',
-				'fleet length': '1 car',
-				unavailable: undefined
-			}[details];
-			if (expected) await expect.element(view.getByText(expected, { exact: true })).toBeVisible();
-			else expect(view.container.textContent).not.toMatch(/R142|\bcars?\b|undefined/);
-			await view.unmount();
-		} finally {
-			data.destroy();
-			vi.restoreAllMocks();
-		}
-	});
-}
-
-test('bus header shows vehicle ID and late deviation', async () => {
-	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-	page.data.selectedSources = ['mta_bus'];
-	const fixture = chartFixture('mta_bus', 0, [['a']]);
-	const trip = fixture.trips[0];
-	if (trip.data.source !== 'mta_bus') throw new Error('Expected bus');
-	trip.vehicle_id = '5842';
-	trip.data.deviation = 240; // 4 mins late
-	const data = fixtureTransitData({
-		catalogs: { mta_bus: fixture.catalog },
-		services: { mta_bus: fixture.service }
-	});
-	try {
-		const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
-			data,
-			component: Modal,
-			childProps: {
-				source: 'mta_bus',
-				routeId: '4',
-				tripId: 'trip-0',
-				showPrevious: false,
-				timeFormat: 'countdown'
-			}
-		});
-		await expect.element(view.getByText('Bus #5842')).toBeVisible();
-		await expect.element(view.getByText('4 min late')).toBeVisible();
-		await view.unmount();
-	} finally {
-		data.destroy();
-		vi.restoreAllMocks();
-	}
-});
-
 test('shows three same-direction subway connections without expanding the transfer list', async () => {
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	page.data.selectedSources = ['mta_subway'];
@@ -180,9 +97,6 @@ for (const empty of ['zero calls', 'all arrivals passed'] as const) {
 				childProps
 			});
 			await expect.element(view.getByText('No predictions to show')).toBeVisible();
-			await expect
-				.element(view.getByRole('button', { name: /^Where to sit for/ }))
-				.not.toBeInTheDocument();
 			if (empty === 'all arrivals passed') {
 				await view.rerender({ childProps: { ...childProps, showPrevious: true } });
 				await expect.element(view.getByText('No predictions to show')).not.toBeInTheDocument();

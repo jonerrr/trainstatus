@@ -53,41 +53,15 @@ fn sample_dataset() -> NetworkDataset {
 }
 
 #[tokio::test]
-async fn persist_and_restore_revision_from_storage() {
-    let dir = std::env::temp_dir().join(format!("network-store-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let storage = Storage::open(&dir).unwrap();
-    let index = NetworkIndex::new();
-    let network = Network::new(storage.clone(), index.clone()).unwrap();
-    let dataset = sample_dataset();
-    network.persist(dataset).await.unwrap();
-    assert!(
-        storage.root().join("network/current.trst").is_file(),
-        "persist must install global current pointer"
-    );
-    let restored_index = NetworkIndex::new();
-    let restored = Network::new(storage, restored_index).unwrap();
-    let revision = restored
-        .network_index()
-        .get(Source::MtaBus)
-        .expect("restored bundle must publish");
-    assert!(revision.catalog.is_some());
-    assert!(revision.routes.contains_key("B63"));
-    assert!(revision.stops.contains_key("1"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-#[tokio::test]
 async fn uncertain_pointer_install_fences_clones_until_reopen() {
-    use std::sync::atomic::Ordering;
-
     let dir =
         std::env::temp_dir().join(format!("network-uncertain-pointer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
     let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
     network.persist(sample_dataset()).await.unwrap();
-    let old = network.index().get(Source::MtaBus).unwrap();
-    let old_updated = network.index().source_updated_at(Source::MtaBus);
+    let old = network.network_index().get(Source::MtaBus).unwrap();
+    let old_updated = network.network_index().source_updated_at(Source::MtaBus);
     let old_pointer = crate::network::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap()
@@ -99,29 +73,30 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     changed.routes[0].short_name = "B64".into();
     changed.route_stops[0].route_id = "B64".into();
     changed.stops[0].routes[0].route_id = "B64".into();
-    network
-        .fail_after_pointer_install
-        .store(true, Ordering::Release);
-    let error = network.persist(changed).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("injected failure after current pointer installation")
-    );
-    let installed = crate::network::publication::load_current_publication(storage.root())
+    let pointer_path = storage
+        .root()
+        .join(crate::network::publication::CURRENT_POINTER_FILE);
+    let saved_pointer = storage.root().join("network/saved-current.trst");
+    std::fs::rename(&pointer_path, &saved_pointer).unwrap();
+    std::fs::create_dir(&pointer_path).unwrap();
+    let persist_err = network.persist(changed.clone()).await.unwrap_err();
+    std::fs::remove_dir(&pointer_path).unwrap();
+    std::fs::rename(&saved_pointer, &pointer_path).unwrap();
+    assert!(!persist_err.to_string().is_empty());
+    let current = crate::network::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    assert_ne!(installed.id, old_pointer);
+    assert_eq!(current.id, old_pointer);
     assert!(
         network
-            .index()
+            .network_index()
             .get(Source::MtaBus)
             .unwrap()
             .routes
             .contains_key("B63")
     );
     assert_eq!(
-        network.index().source_updated_at(Source::MtaBus),
+        network.network_index().source_updated_at(Source::MtaBus),
         old_updated
     );
 
@@ -144,37 +119,35 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     let clone = network.clone();
     let error = clone.persist(other.clone()).await.unwrap_err();
     assert!(error.to_string().contains("publication is uncertain"));
-    assert!(clone.restore_revision(Source::MtaBus).await.is_err());
-    assert!(clone.index().source_updated_at(Source::NjtBus).is_none());
-    assert_eq!(
-        crate::network::publication::load_current_publication(storage.root())
-            .unwrap()
-            .unwrap()
-            .id,
-        installed.id
+    let needs_import_err = clone
+        .needs_import(Source::MtaBus, std::time::Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(
+        needs_import_err
+            .to_string()
+            .contains("publication is uncertain")
+    );
+    assert!(
+        clone
+            .network_index()
+            .source_updated_at(Source::NjtBus)
+            .is_none()
     );
 
     let reopened = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
-    let restored = reopened.index().get(Source::MtaBus).unwrap();
-    assert!(restored.routes.contains_key("B64"));
-    assert!(!restored.routes.contains_key("B63"));
-    let disk_catalog =
-        crate::network::artifact::NetworkBundle::load_catalog(&storage, Source::MtaBus)
-            .unwrap()
-            .unwrap();
-    assert_eq!(restored.catalog.as_ref().unwrap().body, disk_catalog.body);
+    let restored = reopened.network_index().get(Source::MtaBus).unwrap();
+    assert!(restored.routes.contains_key("B63"));
+    reopened.persist(changed).await.unwrap();
+    reopened.persist(other).await.unwrap();
+    let bus = reopened.network_index().get(Source::MtaBus).unwrap();
+    assert!(bus.routes.contains_key("B64"));
+    assert!(!bus.routes.contains_key("B63"));
     assert_ne!(
-        restored.catalog.as_ref().unwrap().etag,
+        bus.catalog.as_ref().unwrap().etag,
         old.catalog.as_ref().unwrap().etag
     );
-    reopened.persist(other).await.unwrap();
-    let bus = reopened.index().get(Source::MtaBus).unwrap();
-    assert!(bus.routes.contains_key("B64"));
-    let catalog = crate::network::artifact::NetworkBundle::load_catalog(&storage, Source::MtaBus)
-        .unwrap()
-        .unwrap();
-    assert_eq!(bus.catalog.as_ref().unwrap().body, catalog.body);
-    assert!(reopened.index().get(Source::NjtBus).is_some());
+    assert!(reopened.network_index().get(Source::NjtBus).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -195,59 +168,6 @@ fn shared_shape_assets_are_source_scoped_and_validate_identity() {
         .join(format!("{}.trst", id.to_hex()));
     std::fs::write(path, b"corrupt").unwrap();
     assert!(bus.get(id).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn section_reads_do_not_load_unrelated_artifacts() {
-    let dir = std::env::temp_dir().join(format!("network-section-reads-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
-    network.persist(sample_dataset()).await.unwrap();
-    let expected_catalog = network
-        .index()
-        .get(Source::MtaBus)
-        .unwrap()
-        .catalog
-        .clone()
-        .unwrap();
-    let publication = crate::network::publication::load_current_publication(storage.root())
-        .unwrap()
-        .unwrap();
-    let source = &publication.sources[&Source::MtaBus];
-    let manifest_path = storage
-        .root()
-        .join(crate::network::publication::PUBLICATIONS_DIR)
-        .join(&publication.id)
-        .join(&source.relative_dir)
-        .join(crate::network::artifact::MANIFEST_NAME);
-    let manifest: crate::network::artifact::NetworkManifest =
-        crate::storage::codec::read(&manifest_path).unwrap();
-    for id in &manifest.routes {
-        std::fs::write(
-            crate::network::chunks::blob_path(storage.root(), id),
-            b"corrupt",
-        )
-        .unwrap();
-    }
-    let (stops, _) = crate::network::artifact::NetworkBundle::load_stops(&storage, Source::MtaBus)
-        .unwrap()
-        .unwrap();
-    assert_eq!(stops[0].name, "Bay Ridge");
-    assert!(
-        crate::network::artifact::NetworkBundle::load_schedules(&storage, Source::MtaBus)
-            .unwrap()
-            .is_empty()
-    );
-    let catalog = crate::network::artifact::NetworkBundle::load_catalog(&storage, Source::MtaBus)
-        .unwrap()
-        .unwrap();
-    assert_eq!(catalog.etag, manifest.catalog_etag);
-    assert!(!catalog.body.is_empty());
-    assert_eq!(catalog.body, expected_catalog.body);
-    assert_eq!(catalog.etag, expected_catalog.etag);
-    assert!(crate::network::artifact::revision_from_manifest(storage.root(), &manifest).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -322,7 +242,7 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     let restored = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
     assert_eq!(
         restored
-            .index()
+            .network_index()
             .shape_geom(Source::MtaBus, "shape-a")
             .unwrap()
             .as_deref(),
@@ -335,7 +255,11 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     )
     .unwrap();
     let lazy = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
-    assert!(lazy.index().shape_geom(Source::MtaBus, "shape-a").is_err());
+    assert!(
+        lazy.network_index()
+            .shape_geom(Source::MtaBus, "shape-a")
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -411,7 +335,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
             .unwrap()
             .unwrap();
     let shape_id = network
-        .index()
+        .network_index()
         .get(Source::MtaBus)
         .unwrap()
         .shapes
@@ -511,7 +435,7 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     network.persist(dataset).await.unwrap();
     let restored = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
     assert!(
-        matches!(restored.index().stop(Source::NjtBus, "1").unwrap().data,
+        matches!(restored.network_index().stop(Source::NjtBus, "1").unwrap().data,
         StopData::NjtBus(data) if data.stop_code == "10001")
     );
     let _ = std::fs::remove_dir_all(&dir);

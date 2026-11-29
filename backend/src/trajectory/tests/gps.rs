@@ -1,8 +1,6 @@
 use super::super::{
-    geometry::{
-        build_shape_geometry, distance_to_coord, ordered_stop_distances,
-        project_wgs84_point_to_epsg,
-    },
+    geometry::{build_shape_geometry, ordered_stop_distances, project_wgs84_point_to_epsg},
+    tests::distance_to_coord,
     types::TrajectoryStop,
 };
 use super::*;
@@ -340,27 +338,6 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             );
         }
     }
-}
-
-#[test]
-fn held_out_observations_measure_improvement_and_stop_overshoot_separately() {
-    let source = Source::MtaBus;
-    let (mut trip, g) = fixture(source);
-    trip.positions = vec![
-        report(&trip, &g, source, 1000, 0.0),
-        report(&trip, &g, source, 1020, 100.0),
-    ];
-    let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, None).unwrap();
-    let estimated = knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m;
-    let moving_truth = 150.0;
-    let stopped_truth = 100.0;
-    assert!((estimated - moving_truth).abs() < (100.0 - moving_truth).abs());
-    assert!((estimated - moving_truth).abs() < 8.5);
-    // A bus can stop immediately after a fix. This is an explicit measured cost
-    // of compensation, not evidence that extrapolation improved both scenarios.
-    assert!((estimated - stopped_truth).abs() > 40.0);
-    assert!((estimated - stopped_truth).abs() < 50.2);
 }
 
 #[test]

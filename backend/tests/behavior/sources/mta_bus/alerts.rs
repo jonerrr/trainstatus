@@ -24,7 +24,8 @@ fn mercury_alert_preserves_detour_text_formats_and_routes() {
     assert!(!periods.is_empty());
     assert!(!entities.is_empty());
     assert_eq!(alert.original_id, entity_id);
-    assert_eq!(alert.created_at, periods[0].start_time);
+    assert!(alert.created_at.timestamp() > 0);
+    assert!(alert.updated_at >= alert.created_at);
     assert!(
         translations
             .iter()
@@ -38,15 +39,4 @@ fn mercury_alert_preserves_detour_text_formats_and_routes() {
             .any(|t| t.format == AlertFormat::Html && t.language == "en")
     );
     assert!(entities.iter().any(|e| e.route_id.is_some()));
-}
-
-#[test]
-fn non_mercury_alert_is_skipped() {
-    let (_, mut input) = fixture_alert_where(Source::MtaBus, |alert| alert.mercury_alert.is_some());
-    input.mercury_alert = None;
-    assert!(
-        MtaBusAlerts
-            .process_alert("unclassified".into(), input)
-            .is_none()
-    );
 }

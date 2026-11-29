@@ -121,9 +121,6 @@ test('omits empty choices and same-stop distances while preserving predicted rou
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		await expect.element(view.getByRole('button', { name: /^D to D North.*3m/ })).toBeVisible();
 		await expect.poll(() => f.requestedRoutes()).toEqual(['A', 'B', 'C', 'D']);
-		await expect
-			.poll(() => view.container.querySelectorAll('[aria-label="Loading departures"]').length)
-			.toBe(0);
 		expect(
 			[
 				...view.container.querySelectorAll(

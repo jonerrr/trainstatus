@@ -7,9 +7,10 @@ use super::super::super::{
 use super::*;
 use crate::network::types::stop::NjtBusStopData;
 use crate::operations::types::{
-    position::{NjtBusPositionData, OccupancyStatus, VehicleObservation},
+    position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
     trip::{BusStopTimeData, StopTimeData},
 };
+use geo::Point;
 fn trip() -> (TripSnapshot, ShapeGeometry) {
     let shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.7)]);
     let geometry = build_shape_geometry(&shape, 6538).unwrap();
@@ -121,23 +122,8 @@ fn newest_usable_fix_wins_and_behind_stop_does_not_truncate() {
     assert!(k.knots.iter().any(|k| k.s_m == t.shape_length_m));
 }
 #[test]
-fn continuity_is_monotonic_and_bad_trip_does_not_poison_builder() {
+fn rejects_non_finite_stop_times() {
     let (mut t, g) = trip();
-    let config = TrajectoryConfig::for_source(Source::NjtBus);
-    let first = compute_trajectory(&NjtBusBuilder, &t, None, &g, &PchipMethod, &config).unwrap();
-    t.as_of += chrono::Duration::seconds(30);
-    let next = compute_trajectory(
-        &NjtBusBuilder,
-        &t,
-        Some(&first.trajectory),
-        &g,
-        &PchipMethod,
-        &config,
-    )
-    .unwrap();
-    assert!(next.trajectory.motion.iter().all(|p| p.is_monotonic()));
     t.stops[0].arrival_unix = f64::NAN;
     assert!(NjtBusBuilder.generate_knots(&t, &g).is_err());
-    let (valid, _) = trip();
-    assert!(NjtBusBuilder.generate_knots(&valid, &g).is_ok());
 }
