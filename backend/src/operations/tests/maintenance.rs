@@ -4,12 +4,18 @@ use crate::operations::types::position::{
     NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation,
 };
 use crate::storage::codec::read;
+use crate::utils::clock::Clock;
 
 #[test]
 fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
     let root =
         std::env::temp_dir().join(format!("trainstatus-maintenance-{}", uuid::Uuid::new_v4()));
-    let owner = OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     let source = Source::NjtBus;
     let revision = Arc::new(NetworkRevision::from_dataset(&NetworkDataset::new(source)));
     let observed_at = Utc::now().trunc_subsecs(6);
@@ -77,8 +83,12 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         })
     );
     drop(owner);
-    let reopened =
-        OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let reopened = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     assert_eq!(
         reopened.sources[source.index()]
             .lock()

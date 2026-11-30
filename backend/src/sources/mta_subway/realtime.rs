@@ -1,11 +1,11 @@
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
-
+use crate::integrations::{
+    http,
+    provider::{Input, Inputs},
+};
 use crate::operations::{
     identity::{RunId, RunRef, eastern_service_date},
     source::{
         CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-        RealtimeSourceConfig,
     },
     types::{
         position::{MtaSubwayPositionData, PositionData},
@@ -84,25 +84,15 @@ struct HeliumTripStop {
 
 pub struct MtaSubwayRealtime;
 
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let response = crate::integrations::http::fetch(
-        crate::integrations::http::realtime().get(SUBWAY_TRIPS_URL),
-        |response| async move {
-            response
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await
-        },
-    )
-    .await?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert(
-        "trips.json".to_string(),
-        serde_json::to_vec_pretty(&response)?,
-    );
-    Ok(fixtures)
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<CollectedSnapshot> {
+    let response = inputs
+        .json(
+            Input::new("trips"),
+            || http::realtime().get(SUBWAY_TRIPS_URL),
+            true,
+        )
+        .await?;
+    Ok(build_realtime_from_response(response))
 }
 
 #[cfg(feature = "fixture-capture")]
@@ -261,28 +251,15 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
 
 #[async_trait]
 impl RealtimeSource for MtaSubwayRealtime {
-    fn config(&self) -> RealtimeSourceConfig {
-        RealtimeSourceConfig {
-            source: Source::MtaSubway,
-            refresh_interval: std::time::Duration::from_secs(30),
-        }
+    fn source(&self) -> Source {
+        Source::MtaSubway
     }
 
     async fn collect(
         &self,
         revision: std::sync::Arc<crate::network::index::NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
-        let response = crate::integrations::http::fetch(
-            crate::integrations::http::realtime().get(SUBWAY_TRIPS_URL),
-            |response| async move {
-                response
-                    .error_for_status()?
-                    .json::<HeliumTripsResponse>()
-                    .await
-            },
-        )
-        .await?;
-        let mut snapshot = build_realtime_from_response(response);
+        let mut snapshot = collect(Inputs::Live).await?;
         snapshot.network_revision = Some(revision);
         Ok(snapshot)
     }

@@ -24,6 +24,17 @@ checksum_source = "mise-versions"
 url = "https://github.com/jdx/hk/releases/download/v2.11.1/hk-x86_64-unknown-linux-gnu.tar.gz"
 url_api = "https://api.github.com/repos/jdx/hk/releases/assets/706553774"
 
+[[tools."aqua:oras-project/oras"]]
+version = "1.4.0"
+backend = "aqua:oras-project/oras"
+specifiers = ["latest"]
+
+[tools."aqua:oras-project/oras"."platforms.linux-x64"]
+checksum = "sha256:d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
+url = "https://github.com/oras-project/oras/releases/download/v1.4.0/oras_1.4.0_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/oras-project/oras/releases/assets/759440697"
+provenance = "github-attestations"
+
 [[tools."aqua:pnpm/pnpm"]]
 version = "12.18.0"
 backend = "aqua:pnpm/pnpm"

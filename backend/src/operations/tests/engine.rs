@@ -1,3 +1,4 @@
+use crate::integrations::provider::Inputs;
 use crate::network::{
     controller,
     dataset::NetworkDataset,
@@ -9,25 +10,23 @@ use crate::operations::{
     engine::RealtimeEngine,
     ingestor::OperationsIngestor,
     live::LiveSnapshots,
-    source::{CollectedSnapshot, RealtimeSource, RealtimeSourceConfig},
+    source::{CollectedSnapshot, RealtimeSource},
     types::trip::{NjtBusData, TripData, TripRun},
 };
 use crate::source::Source;
 use crate::sources::StaticAdapter;
 use crate::storage::store::Storage;
 use crate::trajectory::service::TrajectoryService;
-use std::{sync::Arc, time::Duration};
+use crate::utils::clock::Clock;
+use std::sync::Arc;
 
 struct LiteralSource {
     fail: bool,
 }
 #[async_trait::async_trait]
 impl RealtimeSource for LiteralSource {
-    fn config(&self) -> RealtimeSourceConfig {
-        RealtimeSourceConfig {
-            source: Source::NjtBus,
-            refresh_interval: Duration::from_secs(3600),
-        }
+    fn source(&self) -> Source {
+        Source::NjtBus
     }
     async fn collect(
         &self,
@@ -76,10 +75,7 @@ impl StaticAdapter for LiteralStatic {
     fn source(&self) -> Source {
         Source::NjtBus
     }
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(3600)
-    }
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
+    async fn collect(&self, _inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
         let mut dataset = NetworkDataset::new(Source::NjtBus);
         dataset.routes.push(Route {
             id: "A".into(),
@@ -122,10 +118,16 @@ async fn successful_collection_publishes_snapshot() {
     let storage = temp_storage();
     let live = LiveSnapshots::default();
     let index = NetworkIndex::new();
-    let network = crate::network::store::Network::new(storage.clone(), index.clone()).unwrap();
-    let controller = controller::run(&network, vec![Arc::new(LiteralStatic)]).await;
-    let ingestor =
-        OperationsIngestor::new(storage.clone(), live.clone(), controller.network_index()).unwrap();
+    let network =
+        crate::network::store::Network::new(storage.clone(), index.clone(), Clock::System).unwrap();
+    let controller = controller::run(&network, vec![Arc::new(LiteralStatic)], &Clock::System).await;
+    let ingestor = OperationsIngestor::new(
+        storage.clone(),
+        live.clone(),
+        controller.network_index(),
+        Clock::System,
+    )
+    .unwrap();
     let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
     let engine = RealtimeEngine::new(ingestor, controller, trajectories);
     let source = Arc::new(LiteralSource { fail: false });

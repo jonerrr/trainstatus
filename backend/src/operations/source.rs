@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
 
 use super::{
@@ -10,12 +8,6 @@ use super::{
     },
 };
 use crate::source::Source;
-
-#[derive(Debug, Clone, Copy)]
-pub struct RealtimeSourceConfig {
-    pub source: Source,
-    pub refresh_interval: Duration,
-}
 
 /// Provider decoding returns stable [`RunId`] values; persistence keeps those ids.
 pub type CollectedTrip = TripRun<RunId>;
@@ -37,7 +29,7 @@ pub struct CollectedSnapshot {
 
 #[async_trait]
 pub trait RealtimeSource: Send + Sync {
-    fn config(&self) -> RealtimeSourceConfig;
+    fn source(&self) -> Source;
     async fn collect(
         &self,
         revision: std::sync::Arc<crate::network::index::NetworkRevision>,

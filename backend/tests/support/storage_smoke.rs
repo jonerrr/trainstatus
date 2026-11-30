@@ -33,6 +33,7 @@ use backend::{
         njt_bus::{alerts::NjtBusAlerts, realtime::NjtBusRealtime},
     },
     storage::store::Storage,
+    utils::clock::Clock,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -815,7 +816,7 @@ async fn alert_marker(local: &LocalApplication, source: Source) -> anyhow::Resul
 
 fn open_application(storage: Storage) -> anyhow::Result<LocalApplication> {
     let started = Instant::now();
-    let local = LocalApplication::open(storage)?;
+    let local = LocalApplication::open(storage, Clock::System)?;
     eprintln!(
         "storage-smoke: owner_open_ms={}",
         started.elapsed().as_millis()
@@ -1157,7 +1158,7 @@ async fn save_source_alerts<A: GtfsAlertSource>(
         let Some(alert) = entity.alert else {
             continue;
         };
-        if let Some(details) = adapter.process_alert(entity.id, alert) {
+        if let Some(details) = adapter.process_alert(entity.id, alert, Clock::System.now()) {
             parsed.push(details);
         }
     }

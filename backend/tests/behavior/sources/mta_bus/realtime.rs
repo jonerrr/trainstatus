@@ -1,48 +1,97 @@
 use crate::support::fixture_root;
 use backend::{
     fixtures::{self, FixtureKind},
+    integrations::provider::{CapturedResponse, Inputs, ResponseOutcome},
     operations::{
         source::CollectedSnapshot,
         types::{
             position::PositionData,
-            trip::{StopScheduleRelationship, StopTimeData},
+            trip::{MtaBusData, StopScheduleRelationship, StopTimeData, TripData},
         },
     },
     source::Source,
     sources::mta_bus::realtime::MtaBusRealtime,
 };
 
-#[test]
-fn realtime_fixture_maps_trips_and_merges_oba_positions() {
+#[tokio::test]
+async fn realtime_fixture_maps_trips_and_merges_oba_positions() {
     let root = fixture_root();
     let manifest =
         fixtures::load_manifest_for(&root, Source::MtaBus, FixtureKind::Realtime, "basic")
             .expect("MTA bus realtime manifest should load");
-    let feeds = ["trip_updates", "vehicle_positions"]
-        .into_iter()
-        .map(|name| {
-            fixtures::read_gtfs_realtime_payload(&root, &manifest, name)
-                .expect("feed should decode")
-        })
-        .collect();
-    let oba = serde_json::from_value(
-        fixtures::read_json_payload(&root, &manifest, "oba_vehicles")
-            .expect("OBA fixture should load"),
-    )
-    .expect("OBA fixture should decode");
-    let snapshot: CollectedSnapshot = MtaBusRealtime.build_snapshot(feeds, oba);
+    let mut responses = [
+        ("mta_bus-trips", "trip_updates"),
+        ("mta_bus-positions", "vehicle_positions"),
+    ]
+    .into_iter()
+    .map(|(name, payload)| CapturedResponse {
+        name: name.to_owned(),
+        key: None,
+        outcome: ResponseOutcome::Body(
+            fixtures::read_payload(&root, &manifest, payload).expect("feed should load"),
+        ),
+    })
+    .collect::<Vec<_>>();
+    let vehicles = fixtures::read_json_payload(&root, &manifest, "oba_vehicles")
+        .expect("OBA fixture should load");
+    // The committed snapshot flattens OBA's agency responses into one vehicle list.
+    responses.extend([
+        CapturedResponse {
+            name: "oba_vehicles".into(),
+            key: Some("MTA NYCT".into()),
+            outcome: ResponseOutcome::Body(
+                serde_json::to_vec(&serde_json::json!({
+                    "data": {"list": vehicles, "limitExceeded": false, "outOfRange": false}
+                }))
+                .unwrap(),
+            ),
+        },
+        CapturedResponse {
+            name: "oba_vehicles".into(),
+            key: Some("MTABC".into()),
+            outcome: ResponseOutcome::Http(503),
+        },
+    ]);
+    let snapshot: CollectedSnapshot = MtaBusRealtime
+        .collect_inputs(Inputs::Replay(&responses))
+        .await
+        .unwrap();
 
     assert_eq!(snapshot.source, Source::MtaBus);
-    let sample = snapshot.trips.iter().take(5).cloned().collect::<Vec<_>>();
-    fixtures::assert_expected_json(
-        &root,
-        &manifest,
-        "domain_summary",
-        serde_json::json!({
-            "processed_trip_count": snapshot.trips.len(),
-            "sample": fixtures::realtime_expected_value(&sample, &[]),
-        }),
-    );
+    for (trip_id, route_id, vehicle_id, deviation, stop_id) in [
+        (
+            "EN_D6-Weekday-SDon-133500_B65_863",
+            "B65",
+            "7113",
+            317,
+            "301110",
+        ),
+        (
+            "JA_D6-Weekday-SDon-136000_Q3_11",
+            "Q3",
+            "8443",
+            -181,
+            "500145",
+        ),
+    ] {
+        let (trip, visits) = snapshot
+            .trips
+            .iter()
+            .find(|(trip, _)| trip.original_id == trip_id)
+            .expect("captured trip with schedule deviation");
+        assert_eq!(trip.route_id, route_id);
+        assert_eq!(trip.vehicle_id, vehicle_id);
+        assert!(
+            visits.iter().any(|visit| visit.stop_id == stop_id),
+            "{trip_id} should visit {stop_id}"
+        );
+        assert_eq!(
+            trip.data,
+            TripData::MtaBus(MtaBusData {
+                deviation: Some(deviation)
+            })
+        );
+    }
 
     assert!(
         !snapshot.trips.is_empty(),

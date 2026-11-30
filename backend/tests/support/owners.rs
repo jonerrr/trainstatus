@@ -3,6 +3,7 @@ use backend::app::LocalApplication;
 use backend::network::{catalog::CatalogReader, index::NetworkIndex, store::Network};
 use backend::operations::{ingestor::OperationsIngestor, live::LiveSnapshots};
 use backend::storage::store::Storage;
+use backend::utils::clock::Clock;
 
 #[derive(Clone)]
 pub struct TestOwners {
@@ -18,10 +19,16 @@ pub fn test_owners(storage: Storage) -> TestOwners {
     let index = NetworkIndex::new();
     let live_snapshots = LiveSnapshots::default();
     let catalog = CatalogReader::new(index.clone());
-    let network = Network::new(storage.clone(), index.clone()).expect("network owner");
-    let ingestor = OperationsIngestor::new(storage.clone(), live_snapshots.clone(), index.clone())
-        .expect("operations ingestor");
-    let alerts = Alerts::new(storage.clone(), index).expect("alerts owner");
+    let network =
+        Network::new(storage.clone(), index.clone(), Clock::System).expect("network owner");
+    let ingestor = OperationsIngestor::new(
+        storage.clone(),
+        live_snapshots.clone(),
+        index.clone(),
+        Clock::System,
+    )
+    .expect("operations ingestor");
+    let alerts = Alerts::new(storage.clone(), index, Clock::System).expect("alerts owner");
     TestOwners {
         storage,
         ingestor,
@@ -33,5 +40,5 @@ pub fn test_owners(storage: Storage) -> TestOwners {
 }
 
 pub fn local_application(storage: Storage) -> LocalApplication {
-    LocalApplication::open(storage).expect("local application")
+    LocalApplication::open(storage, Clock::System).expect("local application")
 }

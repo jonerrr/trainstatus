@@ -7,7 +7,7 @@ default-run = "backend"
 
 [[bin]]
 name = "fixtures"
-path = "src/bin/fixtures.rs"
+path = "src/fixtures/main.rs"
 required-features = ["fixture-capture"]
 
 [dependencies]

@@ -70,13 +70,13 @@ pub struct ScheduledTripEntry {
 pub fn merge_schedules_on_import(
     existing: &[ScheduledTripRecord],
     imported: &[ScheduledTrip],
+    imported_at: DateTime<Utc>,
 ) -> Vec<ScheduledTripRecord> {
-    let now = Utc::now();
-    let expires_at = now + chrono::Duration::hours(48);
+    let expires_at = imported_at + chrono::Duration::hours(48);
     let service_dates: HashSet<_> = imported.iter().map(|trip| trip.start_date).collect();
     let mut schedules: Vec<_> = existing
         .iter()
-        .filter(|entry| entry.expires_at > now)
+        .filter(|entry| entry.expires_at > imported_at)
         .cloned()
         .collect();
     if imported.is_empty() {

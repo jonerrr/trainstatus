@@ -7,6 +7,7 @@ use crate::network::types::stop::CompassDirection;
 use crate::network::types::stop::{MtaBusStopData, RouteStop, RouteStopData, Stop, StopData};
 use crate::source::Source;
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use geo::Point;
 
 fn sample_dataset() -> NetworkDataset {
@@ -58,7 +59,7 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
         std::env::temp_dir().join(format!("network-uncertain-pointer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     network.persist(sample_dataset()).await.unwrap();
     let old = network.network_index().get(Source::MtaBus).unwrap();
     let old_updated = network.network_index().source_updated_at(Source::MtaBus);
@@ -135,7 +136,7 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
             .is_none()
     );
 
-    let reopened = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let reopened = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     let restored = reopened.network_index().get(Source::MtaBus).unwrap();
     assert!(restored.routes.contains_key("B63"));
     reopened.persist(changed).await.unwrap();
@@ -179,7 +180,13 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         std::env::temp_dir().join(format!("network-schedule-template-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    #[cfg(feature = "fixture-capture")]
+    let imported_at: chrono::DateTime<chrono::Utc> = "2026-03-08T12:00:00Z".parse().unwrap();
+    #[cfg(feature = "fixture-capture")]
+    let clock = Clock::Recorded(Arc::new(std::sync::Mutex::new(imported_at)));
+    #[cfg(not(feature = "fixture-capture"))]
+    let clock = Clock::System;
+    let network = Network::new(storage.clone(), NetworkIndex::new(), clock).unwrap();
     let template = Arc::new(TripTemplate {
         trip_id: "t".into(),
         route_id: "b63".into(),
@@ -213,6 +220,22 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         &records[1].trip.template
     ));
     assert_eq!(records[0].expires_at, records[1].expires_at);
+    #[cfg(feature = "fixture-capture")]
+    {
+        let expires_at = imported_at + chrono::Duration::hours(48);
+        assert_eq!(records[0].expires_at, expires_at);
+        let revision = network.network_index().get(Source::MtaBus).unwrap();
+        assert!(
+            revision
+                .scheduled_trip("t", "20260308", expires_at - chrono::Duration::seconds(1))
+                .is_some()
+        );
+        assert!(
+            revision
+                .scheduled_trip("t", "20260308", expires_at)
+                .is_none()
+        );
+    }
     assert_eq!(records[0].trip.template.stop_times[0].departure, 90_120);
     assert_eq!(
         records[0].trip.start_date,
@@ -226,7 +249,7 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     let dir = std::env::temp_dir().join(format!("network-shape-retirement-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     let mut dataset = sample_dataset();
     let geom = Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into());
     dataset.shapes.push(crate::network::types::shape::Shape {
@@ -239,7 +262,7 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     let id = assets.put(&geom).unwrap();
     dataset.shapes.clear();
     network.persist(dataset).await.unwrap();
-    let restored = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let restored = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     assert_eq!(
         restored
             .network_index()
@@ -254,7 +277,7 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
             .join(format!("{id}.trst")),
     )
     .unwrap();
-    let lazy = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let lazy = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     assert!(
         lazy.network_index()
             .shape_geom(Source::MtaBus, "shape-a")
@@ -308,7 +331,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
     let dir = std::env::temp_dir().join(format!("network-selective-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     let mut bus = sample_dataset();
     bus.shapes.push(crate::network::types::shape::Shape {
         id: "shape-a".into(),
@@ -396,7 +419,7 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     let dir = std::env::temp_dir().join(format!("network-njt-wire-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     let mut dataset = sample_dataset();
     dataset.source = Source::NjtBus;
     dataset.routes[0].data = RouteData::NjtBus;
@@ -433,7 +456,7 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     dataset.stops[0].id = "2".into();
     dataset.route_stops[0].stop_id = "2".into();
     network.persist(dataset).await.unwrap();
-    let restored = Network::new(storage.clone(), NetworkIndex::new()).unwrap();
+    let restored = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     assert!(
         matches!(restored.network_index().stop(Source::NjtBus, "1").unwrap().data,
         StopData::NjtBus(data) if data.stop_code == "10001")

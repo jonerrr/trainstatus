@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::active::{ArchivedRun, ShapeBinding, choose_shapes};
 use super::identity::RunId;
-use super::ingestor::IngestionChanges;
+use super::ingestor::{IngestionChanges, ProviderPollRejected};
 use super::native_state::State;
 use super::native_types::{
     FrozenVisit, Observation, Run, RunGeometry, RunMetadata, RunSample, SourceSpec, Visit,
@@ -272,7 +272,9 @@ pub fn prepare<S: SamplePageCodec>(
             let _ = Visit::<S>::from_edge(visit.clone(), trip.id, trip.updated_at)?;
             match seen.entry((trip.id, visit.stop_sequence)) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
-                    ensure!(entry.get() == &visit, "Conflicting visit sequence")
+                    if entry.get() != &visit {
+                        return Err(ProviderPollRejected("Conflicting visit sequence").into());
+                    }
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(visit.clone());

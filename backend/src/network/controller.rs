@@ -1,7 +1,9 @@
 use super::{index::NetworkIndex, store::Network};
+use crate::integrations::provider::Inputs;
 use crate::source::Source;
 use crate::sources::StaticAdapter;
 use crate::telemetry::{Operation, operation, operation_error_type};
+use crate::utils::clock::Clock;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
@@ -72,7 +74,11 @@ impl NetworkController {
     }
 }
 
-pub async fn run(network: &Network, adapters: Vec<Arc<dyn StaticAdapter>>) -> NetworkController {
+pub async fn run(
+    network: &Network,
+    adapters: Vec<Arc<dyn StaticAdapter>>,
+    clock: &Clock,
+) -> NetworkController {
     let network_index = network.network_index();
     let mut senders = HashMap::new();
     let mut tasks = Vec::new();
@@ -82,10 +88,11 @@ pub async fn run(network: &Network, adapters: Vec<Arc<dyn StaticAdapter>>) -> Ne
         senders.insert(adapter.source(), tx);
 
         let network = network.clone();
+        let clock = clock.clone();
 
         // Spawn handler for each source
         tasks.push(tokio::spawn(async move {
-            run_source_handler(network, adapter, rx).await;
+            run_source_handler(network, adapter, rx, clock).await;
         }));
     }
 
@@ -105,7 +112,10 @@ async fn run_source_handler(
     network: Network,
     adapter: Arc<dyn StaticAdapter>,
     mut rx: mpsc::Receiver<UpdateRequest>,
+    clock: Clock,
 ) {
+    let source = adapter.source();
+    let refresh_interval = source.static_refresh_interval();
     let mut pending_waiters: Vec<ResponseSender> = Vec::new();
     let mut imports = tokio::task::JoinSet::new();
     loop {
@@ -128,7 +138,7 @@ async fn run_source_handler(
                     continue;
                 }
                 if !force {
-                    match network.needs_import(adapter.source(), adapter.refresh_interval()).await {
+                    match network.needs_import(source, refresh_interval).await {
                         Ok(false) => { let _ = waiter.send(Ok(())); continue; }
                         Err(error) => { let _ = waiter.send(Err(error)); continue; }
                         Ok(true) => {}
@@ -143,13 +153,13 @@ async fn run_source_handler(
                 }
                 let network = network.clone();
                 let adapter = adapter.clone();
-                let source = adapter.source();
+                let clock = clock.clone();
                 imports.spawn(async move {
                     operation(source, Operation::StaticImport, async move {
                         let result = async {
-                            let dataset = adapter.collect().await?;
+                            let dataset = adapter.collect(Inputs::Live, &clock).await?;
                             anyhow::ensure!(
-                                dataset.source == adapter.source(),
+                                dataset.source == source,
                                 "Static adapter returned another source"
                             );
                             network.persist(dataset).await

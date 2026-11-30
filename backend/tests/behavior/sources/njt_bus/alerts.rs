@@ -7,13 +7,14 @@ use backend::sources::njt_bus::alerts::NjtBusAlerts;
 
 #[test]
 fn detour_alert_uses_period_identity_and_description_with_default_language() {
+    let observed_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
     let (entity_id, input) = fixture_alert_where(Source::NjtBus, |alert| {
         alert.description_text.is_some()
             && !alert.active_period.is_empty()
             && !alert.informed_entity.is_empty()
     });
     let alert = NjtBusAlerts
-        .process_alert(entity_id.clone(), input.clone())
+        .process_alert(entity_id.clone(), input.clone(), observed_at)
         .unwrap();
     let translations = &alert.translations;
     let periods = &alert.active_periods;
@@ -21,9 +22,10 @@ fn detour_alert_uses_period_identity_and_description_with_default_language() {
     assert!(!periods.is_empty());
     assert!(!entities.is_empty());
     assert_eq!(alert.original_id, entity_id.clone());
+    assert_eq!(alert.recorded_at, observed_at);
     assert_eq!(
         NjtBusAlerts
-            .process_alert(entity_id, input)
+            .process_alert(entity_id, input, observed_at + chrono::Duration::minutes(1))
             .unwrap()
             .created_at,
         alert.created_at
@@ -42,6 +44,7 @@ fn detour_alert_uses_period_identity_and_description_with_default_language() {
 
 #[test]
 fn route_only_or_undated_alert_is_skipped() {
+    let observed_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
     let (_, input) = fixture_alert_where(Source::NjtBus, |alert| {
         alert.description_text.is_some() && !alert.active_period.is_empty()
     });
@@ -49,14 +52,14 @@ fn route_only_or_undated_alert_is_skipped() {
     route_only.description_text = None;
     assert!(
         NjtBusAlerts
-            .process_alert("route-only".into(), route_only)
+            .process_alert("route-only".into(), route_only, observed_at)
             .is_none()
     );
     let mut undated = input;
     undated.active_period.clear();
     assert!(
         NjtBusAlerts
-            .process_alert("undated".into(), undated)
+            .process_alert("undated".into(), undated, observed_at)
             .is_none()
     );
 }

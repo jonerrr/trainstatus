@@ -52,6 +52,67 @@ Before deleting a test, identify the obsolete requirement or surviving test that
 
 ## Fixture commands
 
-Use `mise run fixtures --help` for the complete command help and examples. `capture` fetches provider data; `list`, `verify`, and `update-expected` inspect existing bundles without fetching. Capture needs the source's provider credentials. `update-expected` rewrites supported expected summaries and requires review of the resulting diff; `verify` compares only expected files that already exist and does not replace domain tests.
+The fixture CLI and library live in `backend/src/fixtures/`. Use `mise run fixtures --help` for command help and examples. `list` shows committed test bundles. `mise run test:unit` validates committed payloads and checks adapter behavior with explicit assertions.
 
-`--scenario` is an optional bundle label, defaulting to `basic`: `<root>/<source>/<kind>/<scenario>`. It lets you store another captured case alongside the basic capture. It does not change normalization, simulate a detour, or register a new test; a test must load the label explicitly. Reusing the same label overwrites that bundle's captured files. Use `--output /tmp/trainstatus-fixtures` to inspect a capture before updating committed fixtures.
+Committed test bundles use `<root>/<source>/<kind>/<scenario>`. A scenario is a directory label, such as `basic`, that the consuming test selects explicitly.
+
+### Continuous raw capture
+
+Use a spool on a persistent disk outside `TRAINSTATUS_DATA_DIR`. The recorder issues its own requests using the fixture task's provider credentials. It uses the live collectors and the intervals defined in `Source`, saves raw responses, and attaches the active static capture ID to realtime and alert polls. Static changes wait for in-flight realtime polls to finish. A bounded run is useful for checking feed access and estimating disk use before an overnight capture.
+
+```sh
+mise run fixtures record --source all --root /var/tmp/trainstatus-capture --duration-seconds 900
+mise run fixtures:inspect-recording --root /var/tmp/trainstatus-capture
+```
+
+Omit `--duration-seconds` to keep recording until Ctrl+C or SIGTERM. `--source` accepts a single source name or `all`. The spool defaults to a 64 GiB data budget, configurable with `--max-spool-gib`. Leave extra disk space for one segment's temporary compressed copy. Recording exits visibly on budget exhaustion and retains captured inputs. Increase the budget or archive older sealed data and then restart. To resume with its existing active revision, keep the newest poll segment for each source and the static blobs referenced by retained segments.
+
+The spool syncs checksummed CBOR frames and compresses segments with zstd when they reach a UTC-hour or size boundary. Polls are queued in event order. Static blobs are compressed and synced independently of the append worker before their activations enter the queue. A segment's name carries its poll bounds and final active static ID. Restart reads the latest segment metadata and recovers complete polls in the active file. The collector starts a fresh static refresh for each selected source. `inspect-recording` works offline and verifies sealed segments and their referenced static blobs. Its JSON reports UTC coverage, skipped and failed polls, empty polls, response failures, and realtime polls without a static baseline. Stop cleanly to see the newest active segment in the report.
+
+### Replay a local recording
+
+```sh
+mise run fixtures:replay --root /var/tmp/trainstatus-capture --data-dir /var/tmp/trainstatus-replay-1
+```
+
+The data directory must be a new path with an existing parent. Replay uses the production decoders and storage owners without provider workers or credentials. The application clock advances from recorded events, and provider observation times come from the captured responses. Replay imports the referenced static inputs and expands NJT schedules against the recorded interval.
+
+`--source` defaults to `all`. Use RFC 3339 `--from` and `--to` for a half-open interval and `--warmup-from` to build earlier state outside the reported poll counts. Replay opens only segments that overlap the interval, including warm-up. `--paced` waits between captured poll times. The default runs as fast as the storage and fixture readers allow. Provider-data rejections preserve the last committed snapshot and replay continues. The JSON report includes applied, failed, and rejected polls, committed changes, and empty collections after normalization. The storage root is retained for inspection.
+
+### Publish and fetch OCI fixtures
+
+Mise supplies ORAS. For a registry that requires credentials, run `mise exec -- oras login <host>`. Publish one UTC date at a time after its segments have sealed. The daily artifact includes all captured sources for that day and each static capture that its segments reference. The compressed files keep their spool paths, so adjacent days can reuse identical blobs. Use `--revision` for a corrected day and save the manifest digest ORAS prints for repeatable tests.
+
+For a disposable local registry, start OCI Distribution with Podman in a separate terminal.
+
+```sh
+podman run --rm --publish 127.0.0.1:5000:5000 docker.io/library/registry:3
+```
+
+Fetch one day by tag or digest. `--plain-http` selects HTTP for this localhost registry. Set `ORAS_CACHE` to reuse downloaded content between runs. [ORAS pull cache](https://oras.land/docs/commands/oras_pull/)
+
+```sh
+mise run fixtures:publish --root /var/tmp/trainstatus-capture \
+  --date 2026-10-07 --repository 127.0.0.1:5000/trainstatus-fixtures --plain-http
+export ORAS_CACHE=/var/tmp/trainstatus-oras-cache
+mise run fixtures:fetch --root /var/tmp/trainstatus-fetched \
+  --reference 127.0.0.1:5000/trainstatus-fixtures:v1-day-20261007-r1 --plain-http
+mise run fixtures:replay --root /var/tmp/trainstatus-fetched \
+  --data-dir /var/tmp/trainstatus-replay-1
+```
+
+`fetch` validates the files and installs a new spool. Repeat `--reference` to assemble several days, choosing one revision per day. A segment that straddles midnight can appear in both artifacts and is restored once. Replay defaults to all polls in the assembled spool. Use `--from` and `--to` when the test needs exact day boundaries.
+
+For an incident regression, record the artifact digests and replay arguments with the test. The following example uses the previous day's polls to build state before measuring a ten-minute interval. Substitute the two daily artifact digests from ORAS, including the `sha256:` prefix.
+
+```sh
+mise run fixtures:fetch --root /var/tmp/trainstatus-incident \
+  --reference "127.0.0.1:5000/trainstatus-fixtures@${previous_day_digest}" \
+  --reference "127.0.0.1:5000/trainstatus-fixtures@${incident_day_digest}" --plain-http
+mise run fixtures:replay --root /var/tmp/trainstatus-incident \
+  --data-dir /var/tmp/trainstatus-incident-replay --source njt_bus \
+  --warmup-from 2026-10-06T23:45:00Z \
+  --from 2026-10-07T00:00:00Z --to 2026-10-07T00:10:00Z
+```
+
+Run `TRAINSTATUS_FIXTURE_REGISTRY=127.0.0.1:5000 mise run fixtures:oci-smoke` against the disposable registry to exercise single-day and multi-day fetch, shared blobs, and replay into fresh storage. The test uses committed captures and a unique registry repository.

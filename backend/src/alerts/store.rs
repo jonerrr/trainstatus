@@ -14,6 +14,7 @@ use crate::storage::content::ContentId;
 use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId};
 use crate::storage::store::Storage;
 use crate::storage::sync::create_dir_durable;
+use crate::utils::clock::Clock;
 use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, Utc};
@@ -267,6 +268,7 @@ struct CachedLiveAlerts {
 
 #[derive(Clone)]
 pub struct Alerts {
+    clock: Clock,
     _storage: Storage,
     root: PathBuf,
     blocks: BlockStore,
@@ -291,7 +293,11 @@ impl Alerts {
     /// **Affected entities:** route/stop references are kept when [`NetworkIndex::route`] or
     /// [`NetworkIndex::stop`] resolves them (current or retained). When neither resolves, entities
     /// are normalized (uppercase, deduplicated) but not dropped if the source has no static revision yet.
-    pub fn new(storage: Storage, network_index: NetworkIndex) -> anyhow::Result<Self> {
+    pub fn new(
+        storage: Storage,
+        network_index: NetworkIndex,
+        clock: Clock,
+    ) -> anyhow::Result<Self> {
         let root = storage.directory("alerts")?;
         create_dir_durable(&root)?;
         create_dir_durable(&root.join("records"))?;
@@ -315,6 +321,7 @@ impl Alerts {
         let blocks = BlockStore::open(root.join("records"))?;
 
         Ok(Self {
+            clock,
             _storage: storage,
             root,
             blocks,
@@ -411,7 +418,9 @@ impl Alerts {
         let manifest = guard.clone();
         let _pin = self.pin_registry.pin(manifest.clone());
         drop(guard);
-        let alerts = self.query_current(&manifest, source, Utc::now()).await?;
+        let alerts = self
+            .query_current(&manifest, source, self.clock.now())
+            .await?;
         let cached = Arc::new(CachedLiveAlerts {
             alerts,
             encoded: OnceLock::new(),
@@ -546,13 +555,13 @@ impl Alerts {
     }
 
     #[tracing::instrument(skip_all, level = "debug")]
-    pub async fn save_all(&self, collection: AlertCollection) -> anyhow::Result<()> {
+    pub async fn save_all(&self, collection: AlertCollection) -> anyhow::Result<usize> {
         let owner = self.clone();
         tokio::spawn(async move { owner.save_all_owned(collection).await }.in_current_span())
             .await?
     }
 
-    async fn save_all_owned(&self, collection: AlertCollection) -> anyhow::Result<()> {
+    async fn save_all_owned(&self, collection: AlertCollection) -> anyhow::Result<usize> {
         let (source, alerts) = collection.into_alerts();
         let cloned_mta_ids: Vec<String> = alerts
             .iter()
@@ -568,6 +577,7 @@ impl Alerts {
             .filter(|a| !cloned_mta_ids.contains(&a.original_id))
             .filter(|a| seen.insert((a.created_at, a.original_id.clone())))
             .collect();
+        let published_count = alerts.len();
 
         let _mutation = self.mutation.lock().await;
         anyhow::ensure!(
@@ -575,7 +585,7 @@ impl Alerts {
             "alerts manifest publication is uncertain; reopen storage before further writes"
         );
         let owner = self.clone();
-        let Some((pinned, new_manifest, persisted, published_count)) =
+        let Some((pinned, new_manifest, persisted)) =
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let pinned = owner.manifest.blocking_read().clone();
                 let mut journal = owner.journal.blocking_lock();
@@ -594,11 +604,10 @@ impl Alerts {
                 let persisted: Vec<PersistedAlert> = alerts.into_iter()
                     .map(|alert| to_persisted(alert, source, &owner.network_index))
                     .collect();
-                let observed_at = Utc::now();
+                let observed_at = owner.clock.now();
                 if !source_needs_publish(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)? {
                     return Ok(None);
                 }
-                let published_count = persisted.len();
                 let journal_id = journal.next_record_id();
                 let refs = prepare_alert_refs(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)?;
                 let closed_presence = prepare_closed_presence(&pinned, source, &refs, observed_at);
@@ -631,15 +640,15 @@ impl Alerts {
                 if let Err(error) = journal.reset() {
                     tracing::warn!(error = %format!("{error:#}"), "alerts journal reset failed after durable publish; poll accepted, next save will recover");
                 }
-                Ok(Some((pinned, new_manifest, persisted, published_count)))
+                Ok(Some((pinned, new_manifest, persisted)))
             }).await.inspect_err(|_| {
                 self.publication_uncertain.store(true, Ordering::Release);
             })??
         else {
-            return Ok(());
+            return Ok(published_count);
         };
 
-        let at = Utc::now();
+        let at = self.clock.now();
         let refreshed = materialize_current_live(&new_manifest, source, &persisted, at);
 
         let _fill = self.fill_locks[&source].lock().await;
@@ -693,7 +702,7 @@ impl Alerts {
             metrics.alerts_published(source, published_count);
         }
 
-        Ok(())
+        Ok(published_count)
     }
 }
 

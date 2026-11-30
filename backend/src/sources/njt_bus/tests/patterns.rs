@@ -148,3 +148,36 @@ fn pagination_rejects_errors_duplicates_and_nonprogress() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn recorded_patterns_follow_provider_pagination() {
+    use crate::integrations::provider::{CapturedResponse, ResponseOutcome};
+
+    let page = |offset: &str, object_id, more| CapturedResponse {
+        name: "operating_patterns".into(),
+        key: Some(offset.into()),
+        outcome: ResponseOutcome::Body(
+            serde_json::to_vec(&serde_json::json!({
+                "features": [{"attributes": {"OBJECTID": object_id}}],
+                "exceededTransferLimit": more,
+            }))
+            .unwrap(),
+        ),
+    };
+    let responses = [page("1", 11, false), page("0", 10, true)];
+    let patterns = fetch_patterns(Inputs::Replay(&responses)).await.unwrap();
+    assert_eq!(
+        patterns
+            .iter()
+            .map(|pattern| pattern.attributes.objectid)
+            .collect::<Vec<_>>(),
+        [10, 11]
+    );
+    assert!(
+        fetch_patterns(Inputs::Replay(&responses[1..]))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing operating_patterns")
+    );
+}

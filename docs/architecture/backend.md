@@ -1,6 +1,6 @@
 # Backend architecture
 
-Rust/Axum, authoritative local-SSD files, immutable live snapshots and bounded Moka caches. Sources: `mta_subway` (Helium), `mta_bus` (GTFS-RT/OBA), `njt_bus` (GTFS-RT). Testing policy lives in [backend/TESTING.md](../../backend/TESTING.md).
+Rust/Axum, authoritative local-SSD files, immutable live snapshots and bounded Moka caches. Sources: `mta_subway` (Helium), `mta_bus` (GTFS-RT/OBA), `njt_bus` (GTFS-RT).
 
 ## Data flow
 
@@ -17,7 +17,7 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 | `trajectory/`   | Source builders, geometry, PCHIP, continuity. See [trajectories](trajectories.md).                                                                                |
 | `sources/`      | `RealtimeSource`, `AlertsAdapter`, `StaticAdapter` per provider.                                                                                                  |
 | `api/`          | Request validation, handlers, borrowed domain-to-DTO encoding, OpenAPI. `AppState` holds owner read handles and a readiness check.                                |
-| `integrations/` | GTFS-RT/OBA protocol helpers, Valhalla routing.                                                                                                                   |
+| `integrations/` | Provider input transport, GTFS-RT/OBA protocol helpers, Valhalla routing.                                                                                         |
 | `telemetry/`    | Optional OTLP lifecycle, finite operation/HTTP spans, bounded instruments, committed-state callbacks and publication summaries.                                   |
 | `protos/`       | GTFS-RT protobuf compiled in `build.rs` into `crate::feed`; provider enums are translated at collection.                                                          |
 | `storage/`      | Exclusive root lock, bounded typed CBOR/zstd codec, packed independently addressable records, checksummed journals and durable filesystem publication.            |
@@ -42,8 +42,8 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 - `RealtimeEngine` calls `NetworkController::ensure_updated(source)` before collection. A typed missing-static-reference error permits one forced import and one renormalization/retry of the same provider batch.
 - Empty routes/stops are rejected as incomplete imports; empty schedules are allowed. Retained route/stop descriptions remain readable after removal from current membership. Nearby candidates use EPSG:6538 coordinates with exact directed 150 m boarding eligibility.
 - Geometry is content-addressed per source. Ordered accepted bindings cannot be rewritten by reusing a provider name. Live and historical binding views share a byte-weighted decoded cache; retired shapes retain asset references, not coordinate copies. Subway leg IDs preserve station junctions. Runtime imports are the only publication workflow; no separate catalog builder/promotion CLI remains.
-- Schedules share immutable `Arc<TripTemplate>` calls across dated occurrences. NJT keeps each occurrence's original expiration across rollover/restart; patterns and child-stop remaps stay pinned during enrichment.
-- GTFS times use local noon minus twelve hours plus elapsed seconds, preserving DST and offsets above 24 hours. Helium origin IDs remain wall-clock codes. Missing-date inference and schedule expiry use the provider observation clock rather than polling time.
+- Schedules share immutable `Arc<TripTemplate>` calls across dated occurrences. NJT occurrences expire 48 hours after their import according to the application clock, including during replay, and retain that expiration across rollover and restart. Patterns and child-stop remaps stay pinned during enrichment.
+- GTFS times use local noon minus twelve hours plus elapsed seconds, preserving DST and offsets above 24 hours. Helium origin IDs remain wall-clock codes. Missing-date inference checks schedule eligibility at the provider observation time.
 
 ## Operations and reads
 
@@ -72,7 +72,7 @@ An owned save task serializes mutations through durable and in-memory publicatio
 
 ## Development checks
 
-Rust embeds `MTA_API_URL` at compile time. Checks and capture-replay smoke use `https://mta.invalid` without credentials. Tests use committed captures, explicit dates and isolated filesystem roots. Live collection and fixture capture retain their explicit mise secret grants. From the root run `mise run check`, `mise run test:unit` and `mise run smoke:storage`.
+From the repository root, run `mise run check`, `mise run test:unit`, and `mise run smoke:storage`. See [backend/TESTING.md](../../backend/TESTING.md) for testing and fixture commands.
 
 ## Local storage
 
@@ -80,7 +80,7 @@ Rust embeds `MTA_API_URL` at compile time. Checks and capture-replay smoke use `
 
 The native codec/block epoch is 4; journal version is 5. Typed CBOR/zstd records have declared-size bounds and checksums; packed directories permit selected-record positional reads. Atomic publication uses unique temporary names and syncs content and containing directories. Established corruption fails closed; only incomplete unsealed WAL tails are truncated. Old experimental formats are rejected, not silently migrated or wiped.
 
-`LocalApplication::open` constructs the real owners without provider workers. `mise run smoke:storage` selects an ignored integration test that invokes its own executable for crash/reopen phases and exercises actual TCP HTTP with all-source captures. There is no standalone smoke executable, serving CLI or fixture persistence fallback.
+`LocalApplication::open` takes a clock and constructs the owners without provider workers. The live application passes its system clock to the owners and collection workers.
 
 For a consistent simple backup, stop the writer and copy the complete root to an independent device/host. Restore into another stopped root and validate before serving. Checksums do not reconstruct lost bytes. Unknown epochs require offline conversion of a copy, not fallback readers. See the [storage plan](../../Train%20Status%20storage%20architecture%20v2.md) for the format/recovery contract and research limitations.
 

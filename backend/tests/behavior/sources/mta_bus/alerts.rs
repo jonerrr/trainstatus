@@ -7,6 +7,7 @@ use backend::sources::mta_bus::alerts::MtaBusAlerts;
 
 #[test]
 fn mercury_alert_preserves_detour_text_formats_and_routes() {
+    let observed_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
     let (entity_id, input) = fixture_alert_where(Source::MtaBus, |alert| {
         alert.mercury_alert.is_some()
             && !alert.active_period.is_empty()
@@ -15,7 +16,7 @@ fn mercury_alert_preserves_detour_text_formats_and_routes() {
             && !alert.informed_entity.is_empty()
     });
     let alert = MtaBusAlerts
-        .process_alert(entity_id.clone(), input)
+        .process_alert(entity_id.clone(), input, observed_at)
         .unwrap()
         .details;
     let translations = &alert.translations;
@@ -24,6 +25,7 @@ fn mercury_alert_preserves_detour_text_formats_and_routes() {
     assert!(!periods.is_empty());
     assert!(!entities.is_empty());
     assert_eq!(alert.original_id, entity_id);
+    assert_eq!(alert.recorded_at, observed_at);
     assert!(alert.created_at.timestamp() > 0);
     assert!(alert.updated_at >= alert.created_at);
     assert!(

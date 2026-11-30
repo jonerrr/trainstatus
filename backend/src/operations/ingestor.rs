@@ -10,8 +10,20 @@ use super::{
 use crate::network::index::{NetworkIndex, NetworkRevision};
 use crate::source::Source;
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use chrono::{DateTime, Utc};
 use std::{collections::HashMap, sync::Arc};
+
+#[derive(Debug)]
+pub struct ProviderPollRejected(pub &'static str);
+
+impl std::fmt::Display for ProviderPollRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ProviderPollRejected {}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IngestionChanges {
@@ -46,8 +58,9 @@ impl OperationsIngestor {
         storage: Storage,
         live_snapshots: LiveSnapshots,
         network_index: NetworkIndex,
+        clock: Clock,
     ) -> anyhow::Result<Self> {
-        let owner = OperationsOwner::open(storage, network_index)?;
+        let owner = OperationsOwner::open(storage, network_index, clock)?;
         Ok(Self {
             owner,
             live_snapshots,

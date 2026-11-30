@@ -20,6 +20,7 @@ use crate::source::Source;
 use crate::storage::content::ContentId;
 use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId, JournalWatermark};
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use anyhow::Context;
 use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use std::collections::{HashMap, HashSet};
@@ -83,6 +84,7 @@ struct SourceWriter {
 }
 
 pub struct OperationsOwner {
+    clock: Clock,
     _storage: Storage,
     network_index: NetworkIndex,
     sources: Arc<[Mutex<SourceWriter>; Source::ALL.len()]>,
@@ -91,6 +93,7 @@ pub struct OperationsOwner {
 impl Clone for OperationsOwner {
     fn clone(&self) -> Self {
         Self {
+            clock: self.clock.clone(),
             _storage: self._storage.clone(),
             network_index: self.network_index.clone(),
             sources: Arc::clone(&self.sources),
@@ -99,16 +102,23 @@ impl Clone for OperationsOwner {
 }
 
 impl OperationsOwner {
-    pub fn open(storage: Storage, network_index: NetworkIndex) -> anyhow::Result<Arc<Self>> {
+    pub fn open(
+        storage: Storage,
+        network_index: NetworkIndex,
+        clock: Clock,
+    ) -> anyhow::Result<Arc<Self>> {
         let root = storage.directory("operations")?;
         let mut writers = Vec::new();
         for source in Source::ALL {
             let assets = ShapeAssets::open(&storage, source)?;
-            writers.push(Mutex::new(open_source_writer(source, &root, assets)?));
+            writers.push(Mutex::new(open_source_writer(
+                source, &root, assets, &clock,
+            )?));
         }
         let sources: Arc<[Mutex<SourceWriter>; 3]> =
             Arc::new([writers.remove(0), writers.remove(0), writers.remove(0)]);
         Ok(Arc::new(Self {
+            clock,
             _storage: storage,
             network_index,
             sources,
@@ -155,7 +165,7 @@ impl OperationsOwner {
             .expect("operations source writer lock");
         if (writer.maintenance_blocked
             || writer.frames_since_checkpoint >= MAX_JOURNAL_FRAMES_WITHOUT_CHECKPOINT)
-            && let Err(error) = maintain(&mut writer, &revision, true)
+            && let Err(error) = maintain(&mut writer, &revision, true, &self.clock)
         {
             record_maintenance_failure(&mut writer, &error);
             return Err(anyhow::Error::new(OperationsMaintenancePending {
@@ -190,7 +200,7 @@ impl OperationsOwner {
             &handles,
         )?;
 
-        let committed_at = Utc::now().trunc_subsecs(6);
+        let committed_at = self.clock.now().trunc_subsecs(6);
         frame.committed_at = committed_at;
         frame.source = source;
         frame.verify_invariants()?;
@@ -202,7 +212,7 @@ impl OperationsOwner {
 
         apply_prepared(&mut writer.active, frame);
 
-        if let Err(error) = maintain(&mut writer, &revision, false) {
+        if let Err(error) = maintain(&mut writer, &revision, false, &self.clock) {
             record_maintenance_failure(&mut writer, &error);
         }
 
@@ -437,6 +447,7 @@ fn open_source_writer(
     source: Source,
     root: &Path,
     assets: ShapeAssets,
+    clock: &Clock,
 ) -> anyhow::Result<SourceWriter> {
     let source_dir = root.join(source.as_str());
     std::fs::create_dir_all(&source_dir)?;
@@ -493,7 +504,7 @@ fn open_source_writer(
     }
     if let Some(record_id) = max_replayed {
         archive.reconcile_publication()?;
-        let checkpointed_at = Utc::now().trunc_subsecs(6);
+        let checkpointed_at = clock.now().trunc_subsecs(6);
         checkpoint::write_active(
             &checkpoint_dir,
             &mut active,
@@ -557,15 +568,16 @@ fn maintain(
     writer: &mut SourceWriter,
     revision: &NetworkRevision,
     force_checkpoint: bool,
+    clock: &Clock,
 ) -> anyhow::Result<()> {
-    maybe_archive(writer, revision)?;
-    if force_checkpoint || should_checkpoint(writer) {
+    maybe_archive(writer, revision, clock.now())?;
+    if force_checkpoint || should_checkpoint(writer, clock.now()) {
         let watermark = writer
             .last_appended
             .context("maintenance requires an accepted watermark")?;
-        write_checkpoint(writer, watermark)?;
+        write_checkpoint(writer, watermark, clock.now())?;
         writer.frames_since_checkpoint = 0;
-        writer.last_checkpoint_at = Some(Utc::now());
+        writer.last_checkpoint_at = Some(clock.now());
     }
     writer.maintenance_failures = 0;
     writer.maintenance_blocked = false;
@@ -588,21 +600,25 @@ fn record_maintenance_failure(writer: &mut SourceWriter, error: &anyhow::Error) 
     );
 }
 
-fn should_checkpoint(writer: &SourceWriter) -> bool {
+fn should_checkpoint(writer: &SourceWriter, now: DateTime<Utc>) -> bool {
     writer.frames_since_checkpoint >= CHECKPOINT_FRAME_INTERVAL
         || writer
             .last_checkpoint_at
-            .is_none_or(|at| Utc::now() - at > CHECKPOINT_MAX_AGE)
+            .is_none_or(|at| now - at > CHECKPOINT_MAX_AGE)
 }
 
-fn write_checkpoint(writer: &mut SourceWriter, watermark: JournalRecordId) -> anyhow::Result<()> {
+fn write_checkpoint(
+    writer: &mut SourceWriter,
+    watermark: JournalRecordId,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
     writer.archive.reconcile_publication()?;
     checkpoint::write_active(
         &writer.checkpoint_dir,
         &mut writer.active,
         watermark,
         writer.archive.manifest_seq(),
-        Utc::now().trunc_subsecs(6),
+        now.trunc_subsecs(6),
     )?;
     writer.journal.reset()?;
     let mut live = writer.archive.live_blocks(&writer.checkpoint_dir)?;
@@ -625,8 +641,11 @@ pub fn select_poll_run_winner(
     Ok(best)
 }
 
-fn maybe_archive(writer: &mut SourceWriter, revision: &NetworkRevision) -> anyhow::Result<()> {
-    let now = Utc::now();
+fn maybe_archive(
+    writer: &mut SourceWriter,
+    revision: &NetworkRevision,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
     let cutoff = now - chrono::Duration::hours(2);
     let mut to_archive = Vec::new();
     let mut run_ids = Vec::new();

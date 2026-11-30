@@ -7,6 +7,7 @@ use crate::sources::mta_bus::realtime::MtaBusRealtime;
 use crate::sources::mta_subway::realtime::MtaSubwayRealtime;
 use crate::sources::njt_bus::realtime::NjtBusRealtime;
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use crate::{AppState, alerts, integrations, network, sources, valhalla_tile_extract};
 use anyhow::Context;
 use axum::{
@@ -120,13 +121,14 @@ pub struct LocalApplication {
 }
 
 impl LocalApplication {
-    pub fn open(storage: Storage) -> anyhow::Result<Self> {
+    pub fn open(storage: Storage, clock: Clock) -> anyhow::Result<Self> {
         let live = LiveSnapshots::default();
         let index = network::index::NetworkIndex::new();
-        let network = network::store::Network::new(storage.clone(), index.clone())?;
-        let ingestor = OperationsIngestor::new(storage.clone(), live.clone(), index.clone())?;
+        let network = network::store::Network::new(storage.clone(), index.clone(), clock.clone())?;
+        let ingestor =
+            OperationsIngestor::new(storage.clone(), live.clone(), index.clone(), clock.clone())?;
         let history = ingestor.history();
-        let alerts = alerts::store::Alerts::new(storage.clone(), index.clone())?;
+        let alerts = alerts::store::Alerts::new(storage.clone(), index.clone(), clock)?;
         let trajectories =
             crate::trajectory::service::TrajectoryService::open(history.clone(), &storage)?;
         crate::telemetry::metrics::register_state(live.clone(), index.clone());
@@ -155,8 +157,10 @@ impl LocalApplication {
 
 pub async fn build() -> anyhow::Result<Application> {
     let directory = var("TRAINSTATUS_DATA_DIR").unwrap_or_else(|_| "data".into());
+    let clock = Clock::System;
     let local = LocalApplication::open(
         Storage::open(&directory).context("Failed to open local transit storage")?,
+        clock.clone(),
     )?;
     let valhalla_manager = integrations::valhalla::ValhallaManager::new(
         integrations::valhalla::ValhallaConfig::from_tile_extract(
@@ -170,7 +174,7 @@ pub async fn build() -> anyhow::Result<Application> {
         )),
         Arc::new(sources::njt_bus::static_data::NjtBusStatic),
     ];
-    let static_controller = network::controller::run(&local.network, static_adapters).await;
+    let static_controller = network::controller::run(&local.network, static_adapters, &clock).await;
     let realtime_sources: Vec<Arc<dyn RealtimeSource>> = vec![
         Arc::new(MtaSubwayRealtime),
         Arc::new(MtaBusRealtime),
@@ -188,7 +192,7 @@ pub async fn build() -> anyhow::Result<Application> {
         Arc::new(sources::mta_subway::alerts::MtaSubwayAlerts),
         Arc::new(sources::njt_bus::alerts::NjtBusAlerts),
     ];
-    workers.extend(alerts::worker::run(&local.state.alerts, alert_adapters).await);
+    workers.extend(alerts::worker::run(&local.state.alerts, alert_adapters, &clock).await);
     Ok(Application {
         network: static_controller,
         workers,

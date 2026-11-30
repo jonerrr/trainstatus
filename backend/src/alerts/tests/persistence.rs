@@ -10,10 +10,11 @@ use crate::alerts::types::{
 use crate::network::index::NetworkIndex;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
+use crate::utils::clock::Clock;
 use chrono::{DateTime, Utc};
 
 fn open_alerts(dir: &TestDir) -> Alerts {
-    Alerts::new(dir.storage(), NetworkIndex::new()).expect("open alerts")
+    Alerts::new(dir.storage(), NetworkIndex::new(), Clock::System).expect("open alerts")
 }
 
 async fn seed(store: &Alerts) -> AlertDetails {
@@ -215,14 +216,14 @@ async fn inferred_presence_survives_store_restart() {
         .with_timezone(&Utc);
     let created_at = recorded_at - chrono::Duration::hours(1);
     {
-        let store = Alerts::new(storage.clone(), NetworkIndex::new()).unwrap();
+        let store = Alerts::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
         let alert = empty_period_alert("presence", created_at, recorded_at, "Restart");
         store
             .save_all(AlertCollection::NjtBus(vec![alert]))
             .await
             .unwrap();
     }
-    let reopened = Alerts::new(storage, NetworkIndex::new()).unwrap();
+    let reopened = Alerts::new(storage, NetworkIndex::new(), Clock::System).unwrap();
     assert_eq!(
         reopened
             .get_all(Source::NjtBus, Some(recorded_at))
@@ -249,7 +250,7 @@ async fn typed_writes_inherit_source_and_keep_other_sources_current() {
     let index = NetworkIndex::new();
     let route_id = "TEST_ROUTE";
     install_bus_route(&index, route_id);
-    let alerts = Alerts::new(dir.storage(), index).unwrap();
+    let alerts = Alerts::new(dir.storage(), index, Clock::System).unwrap();
     let njt = seed(&alerts).await;
     let mut bus = MtaAlert {
         details: AlertDetails {
@@ -403,7 +404,7 @@ fn missing_journal_with_existing_manifest_fails_closed() {
     assert!(dir.alerts_root().join("manifest.cbor.zst").exists());
     assert!(!dir.alerts_root().join("journal").exists());
     assert!(
-        Alerts::new(dir.storage(), NetworkIndex::new()).is_err(),
+        Alerts::new(dir.storage(), NetworkIndex::new(), Clock::System).is_err(),
         "manifest without journal must fail closed"
     );
 }
@@ -413,7 +414,7 @@ async fn restart_replays_journal_and_retains_history() {
     let dir = TestDir::new();
     let storage = dir.storage();
     let alert = {
-        let store = Alerts::new(storage.clone(), NetworkIndex::new()).unwrap();
+        let store = Alerts::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
         let alert = seed(&store).await;
         store
             .save_all(AlertCollection::NjtBus(vec![]))
@@ -421,7 +422,7 @@ async fn restart_replays_journal_and_retains_history() {
             .unwrap();
         alert
     };
-    let reopened = Alerts::new(storage, NetworkIndex::new()).unwrap();
+    let reopened = Alerts::new(storage, NetworkIndex::new(), Clock::System).unwrap();
     assert!(
         reopened
             .get_all(Source::NjtBus, None)

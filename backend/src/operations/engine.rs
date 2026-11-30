@@ -41,13 +41,13 @@ impl RealtimeEngine {
         sources: Vec<Arc<dyn RealtimeSource>>,
     ) -> Vec<tokio::task::AbortHandle> {
         let mut workers = Vec::new();
-        for source in sources {
-            let config = source.config();
-            let rx = self.ingestor.live_snapshots.subscribe(config.source);
+        for adapter in sources {
+            let source = adapter.source();
+            let rx = self.ingestor.live_snapshots.subscribe(source);
             let deriver = self.trajectories.clone();
             workers.push(
                 tokio::spawn(trajectory_worker(
-                    config.source,
+                    source,
                     rx,
                     self.trajectories.clone(),
                     move |snapshot| {
@@ -57,18 +57,17 @@ impl RealtimeEngine {
                 ))
                 .abort_handle(),
             );
-            workers.push(tokio::spawn(self.clone().collect_source(source)).abort_handle());
+            workers.push(tokio::spawn(self.clone().collect_source(adapter)).abort_handle());
         }
         workers
     }
 
     pub async fn collect_source(self, source: Arc<dyn RealtimeSource>) {
-        let config = source.config();
         loop {
             // `collect_once` logs and records its own failures.
             let _ = self.collect_once(source.as_ref()).await;
             // Match the existing delay after every attempt, including errors.
-            sleep(config.refresh_interval).await;
+            sleep(Source::REALTIME_INTERVAL).await;
         }
     }
 
@@ -76,8 +75,7 @@ impl RealtimeEngine {
         &self,
         source: &dyn RealtimeSource,
     ) -> anyhow::Result<Arc<SourceSnapshot>> {
-        let config = source.config();
-        let source_id = config.source;
+        let source_id = source.source();
         operation(source_id, Operation::RealtimePoll, async {
             let result = self.collect_once_body(source, source_id).await;
             if let Err(error) = &result {

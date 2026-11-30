@@ -1,3 +1,4 @@
+use super::provider::{Input, Inputs};
 use crate::debug_rt_data;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
@@ -6,15 +7,14 @@ use tracing::error;
 // TODO: combine other oba fetchers (like static mta bus data) into a common module
 
 /// Generic OBA API fetch function that works with any OneBusAway-compatible API
-pub async fn fetch_vehicles(url: &str, api_key: &str) -> anyhow::Result<Vec<VehicleStatus>> {
-    let res = crate::integrations::http::fetch(
-        crate::integrations::http::realtime()
-            .get(url)
-            .query(&[("key", api_key)])
-            .timeout(std::time::Duration::from_secs(5)),
-        |response| async move { response.error_for_status()?.json::<Response>().await },
-    )
-    .await?;
+pub async fn fetch_vehicles(
+    inputs: Inputs<'_>,
+    agency: &str,
+    request: impl FnOnce() -> reqwest::RequestBuilder,
+) -> anyhow::Result<Vec<VehicleStatus>> {
+    let res: Response = inputs
+        .json(Input::keyed("oba_vehicles", agency), request, true)
+        .await?;
 
     if res.data.limit_exceeded {
         bail!("OBA API limit exceeded");
@@ -23,7 +23,7 @@ pub async fn fetch_vehicles(url: &str, api_key: &str) -> anyhow::Result<Vec<Vehi
         bail!("OBA API request out of range");
     }
     // TODO: put gtfs and oba data in one common directory (and maybe common format)
-    if *debug_rt_data() {
+    if !inputs.is_replay() && *debug_rt_data() {
         create_dir_all("./debug_data/oba").await.ok();
 
         let json_path = "./debug_data/oba/vehicles.json";

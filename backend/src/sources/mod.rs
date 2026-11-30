@@ -1,8 +1,9 @@
 use crate::alerts::store::Alerts;
+use crate::integrations::provider::Inputs;
 use crate::network::dataset::NetworkDataset;
 use crate::source::Source;
+use crate::utils::clock::Clock;
 use async_trait::async_trait;
-use tokio::time::Duration;
 
 pub mod mta_bus;
 pub mod mta_subway;
@@ -12,19 +13,12 @@ pub mod njt_bus;
 pub trait AlertsAdapter: Send + Sync {
     fn source(&self) -> Source;
 
-    fn refresh_interval(&self) -> Duration;
-
-    async fn run(&self, alerts_store: &Alerts) -> anyhow::Result<()>;
+    async fn run(&self, alerts_store: &Alerts, clock: &Clock) -> anyhow::Result<()>;
 }
 
 #[async_trait]
 pub trait StaticAdapter: Send + Sync {
     fn source(&self) -> Source;
 
-    // implement string on source enum instead?
-    // fn name(&self) -> &str;
-
-    fn refresh_interval(&self) -> Duration;
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset>;
+    async fn collect(&self, inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<NetworkDataset>;
 }

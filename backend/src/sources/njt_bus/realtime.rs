@@ -1,21 +1,18 @@
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
-
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
 use tracing::{debug, warn};
 
-use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, get_token, njt_post_future};
+use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, njt_post_future, token_for};
 use crate::feed::{FeedMessage, TripUpdate, VehiclePosition};
 use crate::integrations::gtfs_realtime;
+use crate::integrations::provider::Inputs;
 use crate::network::index::NetworkRevision;
 use crate::operations::{
     identity::{RunId, RunRef},
     normalize::{gtfs_start, visit_sequence},
     source::{
         CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-        RealtimeSourceConfig,
     },
     types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData},
@@ -26,35 +23,34 @@ use crate::source::Source;
 
 pub struct NjtBusRealtime;
 
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let token = get_token().await?;
-    let trip_updates = njt_post_future(NJT_TRIP_UPDATES_URL, token.clone()).await?;
-    let vehicle_positions = njt_post_future(NJT_VEHICLE_POSITIONS_URL, token).await?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert("trip_updates.pb".to_string(), trip_updates.to_vec());
-    fixtures.insert(
-        "vehicle_positions.pb".to_string(),
-        vehicle_positions.to_vec(),
-    );
-    Ok(fixtures)
-}
+const TRIP_UPDATES: &str = "njt_bus_getTripUpdates";
+const VEHICLE_POSITIONS: &str = "njt_bus_getVehiclePositions";
 
 impl NjtBusRealtime {
-    async fn fetch_feeds(&self) -> anyhow::Result<Vec<FeedMessage>> {
-        let token = get_token().await?;
-        gtfs_realtime::fetch_feeds(vec![
-            (
-                "njt_bus_getTripUpdates".into(),
-                njt_post_future(NJT_TRIP_UPDATES_URL, token.clone()),
-            ),
-            (
-                "njt_bus_getVehiclePositions".into(),
-                njt_post_future(NJT_VEHICLE_POSITIONS_URL, token),
-            ),
-        ])
+    pub async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
+        let token = token_for(inputs).await?;
+        gtfs_realtime::fetch_feeds(
+            inputs,
+            vec![
+                (
+                    TRIP_UPDATES,
+                    njt_post_future(inputs, TRIP_UPDATES, NJT_TRIP_UPDATES_URL, token.clone()),
+                ),
+                (
+                    VEHICLE_POSITIONS,
+                    njt_post_future(inputs, VEHICLE_POSITIONS, NJT_VEHICLE_POSITIONS_URL, token),
+                ),
+            ],
+        )
         .await
+    }
+
+    pub async fn collect_inputs(
+        &self,
+        inputs: Inputs<'_>,
+        revision: std::sync::Arc<NetworkRevision>,
+    ) -> anyhow::Result<CollectedSnapshot> {
+        Self::build_snapshot(self.fetch_feeds(inputs).await?, revision)
     }
 
     pub fn build_snapshot(
@@ -297,18 +293,15 @@ impl NjtBusRealtime {
 
 #[async_trait]
 impl RealtimeSource for NjtBusRealtime {
-    fn config(&self) -> RealtimeSourceConfig {
-        RealtimeSourceConfig {
-            source: Source::NjtBus,
-            refresh_interval: std::time::Duration::from_secs(30),
-        }
+    fn source(&self) -> Source {
+        Source::NjtBus
     }
 
     async fn collect(
         &self,
         revision: std::sync::Arc<NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
-        Self::build_snapshot(self.fetch_feeds().await?, revision)
+        self.collect_inputs(Inputs::Live, revision).await
     }
 }
 

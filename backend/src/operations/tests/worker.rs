@@ -1,3 +1,4 @@
+use crate::utils::clock::Clock;
 use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -17,6 +18,7 @@ fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
         storage.clone(),
         crate::operations::live::LiveSnapshots::default(),
         crate::network::index::NetworkIndex::new(),
+        Clock::System,
     )
     .unwrap();
     (

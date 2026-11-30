@@ -11,6 +11,7 @@ use super::schedule::merge_schedules_on_import;
 use crate::api::dto::catalog;
 use crate::source::Source;
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ struct PreparedPublication {
 
 #[derive(Clone)]
 pub struct Network {
+    clock: Clock,
     storage: Storage,
     index: NetworkIndex,
     import_lock: Arc<std::sync::Mutex<()>>,
@@ -30,8 +32,9 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn new(storage: Storage, index: NetworkIndex) -> anyhow::Result<Self> {
+    pub fn new(storage: Storage, index: NetworkIndex, clock: Clock) -> anyhow::Result<Self> {
         let network = Self {
+            clock,
             storage,
             index,
             import_lock: Arc::default(),
@@ -48,7 +51,11 @@ impl Network {
     ) -> anyhow::Result<bool> {
         self.ensure_publication_certain()?;
         match self.index.source_updated_at(source) {
-            Some(updated_at) => Ok(Utc::now().signed_duration_since(updated_at).num_seconds()
+            Some(updated_at) => Ok(self
+                .clock
+                .now()
+                .signed_duration_since(updated_at)
+                .num_seconds()
                 > refresh.as_secs() as i64),
             None => Ok(self.index.get(source).is_none()),
         }
@@ -99,20 +106,14 @@ impl Network {
         Ok(())
     }
 
-    fn load_schedules(&self, source: Source) -> anyhow::Result<Vec<ScheduledTripRecord>> {
-        Ok(NetworkBundle::load_schedules(&self.storage, source)?
-            .into_iter()
-            .filter(|entry| entry.expires_at > Utc::now())
-            .collect())
-    }
-
     fn prepare_publication(
         &self,
         source: Source,
         dataset: NetworkDataset,
     ) -> anyhow::Result<PreparedPublication> {
-        let existing = self.load_schedules(source)?;
-        let schedules = merge_schedules_on_import(&existing, &dataset.scheduled_trips);
+        let imported_at = self.clock.now();
+        let existing = NetworkBundle::load_schedules(&self.storage, source)?;
+        let schedules = merge_schedules_on_import(&existing, &dataset.scheduled_trips, imported_at);
 
         let mut normalized = normalize_import_dataset(dataset)?;
         let root = self.storage.root();
@@ -141,7 +142,7 @@ impl Network {
             .remove(&source)
             .expect("importing source stops");
         let catalog = catalog::encode(source, &normalized.routes, &normalized.stops)?;
-        let imported = build_bundle(normalized, schedules, catalog, Utc::now());
+        let imported = build_bundle(normalized, schedules, catalog, imported_at);
 
         let mut retired = match &current {
             Some(publication) => publication.retired_index(root)?,

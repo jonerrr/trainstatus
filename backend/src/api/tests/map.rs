@@ -2,6 +2,7 @@ use super::router;
 use crate::MapAssetsConfig;
 use crate::app::{LocalApplication, http_service};
 use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
 use axum::body::{Body, to_bytes};
 use http::{Request, StatusCode, header};
 use std::path::{Path, PathBuf};
@@ -132,7 +133,7 @@ async fn http_service_bypasses_compression_for_map_assets() {
     let config = write_test_assets(&assets_dir);
 
     let storage = Storage::open(&storage_dir).expect("open storage");
-    let mut local = LocalApplication::open(storage).expect("open app");
+    let mut local = LocalApplication::open(storage, Clock::System).expect("open app");
     local.state.map_assets = config;
 
     let response = http_service(local.state)

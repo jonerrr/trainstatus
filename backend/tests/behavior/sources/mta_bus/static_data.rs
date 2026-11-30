@@ -1,10 +1,6 @@
 use crate::support::contracts;
-use crate::support::fixture_root;
 use crate::support::mta_bus_dataset;
-use backend::fixtures;
-use backend::fixtures::FixtureKind;
-use backend::network::types::route::RouteData;
-use backend::source::Source;
+use backend::network::types::{route::RouteData, stop::RouteStopData};
 
 #[test]
 fn static_fixture_normalizes_routes_stops_and_shapes() {
@@ -31,13 +27,30 @@ fn static_fixture_normalizes_routes_stops_and_shapes() {
             expected
         );
     }
-    let root = fixture_root();
-    let manifest =
-        fixtures::load_manifest_for(&root, Source::MtaBus, FixtureKind::Static, "basic").unwrap();
-    fixtures::assert_expected_json(
-        &root,
-        &manifest,
-        "dataset",
-        fixtures::static_dataset_expected_value(&dataset),
-    );
+
+    let route = dataset
+        .routes
+        .iter()
+        .find(|route| route.id == "Q70+")
+        .unwrap();
+    let RouteData::MtaBus(data) = &route.data else {
+        panic!("Q70+ should have MTA bus route data");
+    };
+    assert_eq!(data.shape_ids, ["SBS700048"]);
+    let airport_stop = dataset
+        .route_stops
+        .iter()
+        .find(|stop| stop.route_id == "Q70+" && stop.stop_id == "904246")
+        .expect("Q70+ serves stop 904246");
+    assert_eq!(airport_stop.stop_sequence, 2);
+    let RouteStopData::MtaBus {
+        direction_ids,
+        shape_ids,
+    } = &airport_stop.data
+    else {
+        panic!("Q70+ stop should have MTA bus route-stop data");
+    };
+    assert_eq!(direction_ids.as_slice(), [0]);
+    assert_eq!(shape_ids.as_slice(), ["SBS700048"]);
+    assert!(dataset.shapes.iter().any(|shape| shape.id == "SBS700048"));
 }

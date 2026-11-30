@@ -1,5 +1,6 @@
 use super::*;
 use crate::alerts::types::{AlertDetails, AlertFormat, AlertSection};
+use crate::utils::clock::Clock;
 
 struct TestRoot(PathBuf);
 impl TestRoot {
@@ -7,7 +8,12 @@ impl TestRoot {
         Self(std::env::temp_dir().join(format!("alerts-index-{}", uuid::Uuid::new_v4())))
     }
     fn open(&self) -> Alerts {
-        Alerts::new(Storage::open(&self.0).unwrap(), NetworkIndex::new()).unwrap()
+        Alerts::new(
+            Storage::open(&self.0).unwrap(),
+            NetworkIndex::new(),
+            Clock::System,
+        )
+        .unwrap()
     }
 }
 impl Drop for TestRoot {

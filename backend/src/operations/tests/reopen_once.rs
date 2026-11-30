@@ -18,6 +18,7 @@ use crate::{
             trip::{BusStopTimeData, NjtBusData, StopTimeData, TripData},
         },
     },
+    utils::clock::Clock,
 };
 
 fn poll(at: DateTime<Utc>) -> CollectedSnapshot {
@@ -88,7 +89,12 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
     let at = Utc::now().trunc_subsecs(6);
     let mut input = poll(at);
     let id = input.trips[0].0.id;
-    let owner = OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     owner
         .commit_blocking(CollectedSnapshot {
             trips: vec![],
@@ -176,8 +182,12 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
             && delta.seals.is_empty()
     );
     drop(owner);
-    let recovered =
-        OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let recovered = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     assert_eq!(
         recovered
             .load_service_blocking(source, at, None)
@@ -211,7 +221,12 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         visit.departure = observed_at;
     }
     let id = input.trips[0].0.id;
-    let owner = OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     owner
         .commit_blocking(CollectedSnapshot {
             trips: vec![],
@@ -286,8 +301,12 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         point
     );
     drop(owner);
-    let recovered =
-        OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let recovered = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     assert_eq!(
         recovered
             .load_service_blocking(source, at, None)
@@ -315,7 +334,12 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
     let at = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
     let mut input = poll(at);
     let id = input.trips[0].0.id;
-    let owner = OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     owner
         .commit_blocking(CollectedSnapshot {
             trips: vec![],
@@ -355,8 +379,12 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
             .is_none()
     );
     drop(owner);
-    let recovered =
-        OperationsOwner::open(Storage::open(&root).unwrap(), NetworkIndex::new()).unwrap();
+    let recovered = OperationsOwner::open(
+        Storage::open(&root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     let service = recovered.load_service_blocking(source, at, None).unwrap();
     assert_eq!(
         service
@@ -387,8 +415,12 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
 fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
     let context = crate::operations::tests::support::TempStore::new();
     let source = Source::NjtBus;
-    let owner =
-        OperationsOwner::open(Storage::open(&context.root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&context.root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     let input = poll(Utc::now().trunc_subsecs(6));
     owner
         .commit_blocking(CollectedSnapshot {
@@ -405,7 +437,12 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
     let before = std::fs::read(&journal).unwrap();
     std::fs::remove_file(&manifest).unwrap();
     assert!(
-        OperationsOwner::open(Storage::open(&context.root).unwrap(), NetworkIndex::new()).is_err()
+        OperationsOwner::open(
+            Storage::open(&context.root).unwrap(),
+            NetworkIndex::new(),
+            Clock::System
+        )
+        .is_err()
     );
     assert!(!manifest.exists());
     assert_eq!(std::fs::read(journal).unwrap(), before);
@@ -415,8 +452,12 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
 fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wal() {
     let context = crate::operations::tests::support::TempStore::new();
     let source = Source::NjtBus;
-    let owner =
-        OperationsOwner::open(Storage::open(&context.root).unwrap(), NetworkIndex::new()).unwrap();
+    let owner = OperationsOwner::open(
+        Storage::open(&context.root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
     owner
         .commit_blocking(poll(DateTime::from_timestamp(1_700_000_000, 0).unwrap()))
         .unwrap();
@@ -431,7 +472,12 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
     let journal_before = std::fs::read(&journal).unwrap();
     std::fs::remove_file(archived_path(&operations, source).join("manifest.trst")).unwrap();
     assert!(
-        OperationsOwner::open(Storage::open(&context.root).unwrap(), NetworkIndex::new()).is_err()
+        OperationsOwner::open(
+            Storage::open(&context.root).unwrap(),
+            NetworkIndex::new(),
+            Clock::System
+        )
+        .is_err()
     );
     assert_eq!(std::fs::read(checkpoint).unwrap(), checkpoint_before);
     assert_eq!(std::fs::read(journal).unwrap(), journal_before);

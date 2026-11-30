@@ -6,7 +6,7 @@ use backend::{
     network::index::NetworkRevision,
     operations::{
         identity::RunId,
-        ingestor::OperationsIngestor,
+        ingestor::{OperationsIngestor, ProviderPollRejected},
         live::LiveSnapshots,
         source::CollectedSnapshot,
         types::{
@@ -572,7 +572,9 @@ async fn conflicting_visit_sequence_rejects_collection_without_publication() {
     let first = ingestor.ingest(snapshot()).await.unwrap();
     let mut input = snapshot();
     input.trips[0].1[1].stop_sequence = input.trips[0].1[0].stop_sequence;
-    assert!(ingestor.ingest(input).await.is_err());
+    let error = ingestor.ingest(input).await.err().unwrap();
+    assert!(error.is::<ProviderPollRejected>());
+    assert!(format!("{error:#}").contains("Conflicting visit sequence"));
     assert!(std::sync::Arc::ptr_eq(
         &first,
         &live.get(Source::MtaSubway).unwrap()

@@ -1,18 +1,17 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
 
 use crate::support::{TestContext, mta_bus_dataset, njt_bus_dataset, test_owners};
 use backend::{
+    integrations::provider::Inputs,
     network::{controller, dataset::NetworkDataset},
     source::Source,
     sources::StaticAdapter,
+    utils::clock::Clock,
 };
 
 struct CountingStaticAdapter {
@@ -25,11 +24,7 @@ impl StaticAdapter for CountingStaticAdapter {
         Source::MtaBus
     }
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(24 * 60 * 60)
-    }
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
+    async fn collect(&self, _inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
         self.imports.fetch_add(1, Ordering::SeqCst);
         Ok(mta_bus_dataset())
     }
@@ -46,6 +41,7 @@ async fn static_controller_initializes_empty_index_from_storage() {
         vec![Arc::new(CountingStaticAdapter {
             imports: imports.clone(),
         })],
+        &Clock::System,
     )
     .await;
 
@@ -102,10 +98,7 @@ impl StaticAdapter for CountingNjtAdapter {
     fn source(&self) -> Source {
         Source::NjtBus
     }
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(24 * 60 * 60)
-    }
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
+    async fn collect(&self, _inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
         self.imports.fetch_add(1, Ordering::SeqCst);
         let mut dataset = njt_bus_dataset();
         dataset.scheduled_trips.push(restart_schedule());
@@ -129,6 +122,7 @@ async fn njt_restart_restores_without_collection() {
             vec![Arc::new(CountingNjtAdapter {
                 imports: imports.clone(),
             })],
+            &Clock::System,
         )
         .await;
         controller.ensure_updated(Source::NjtBus).await.unwrap();

@@ -10,6 +10,7 @@ config_roots = ["backend", "frontend", "geo", "science"]
 "aqua:pnpm/pnpm" = "latest"
 "aqua:jdx/hk" = "latest"
 "pipx:pyvalhalla" = { version = "latest", uvx = true }
+"aqua:oras-project/oras" = "latest"
 fnox = "latest"
 # installing with mise caused the rust vscode extension not to work, and a
 # newer mise protoc breaks Valhalla's CMake (mismatched vs system libprotobuf)

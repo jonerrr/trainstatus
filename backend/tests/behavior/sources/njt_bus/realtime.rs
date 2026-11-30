@@ -1,6 +1,7 @@
 use crate::support::fixture_root;
 use backend::{
     fixtures::{self, FixtureKind},
+    integrations::provider::{CapturedResponse, Inputs, ResponseOutcome},
     network::{index::NetworkRevision, schedule::ScheduledTrip},
     operations::{
         source::CollectedSnapshot,
@@ -29,8 +30,6 @@ async fn realtime_infers_missing_service_date_from_schedule() {
             .filter_map(|entity| entity.trip_update.as_ref())
             .all(|update| update.trip.start_date.is_none())
     );
-    let vehicles = fixtures::read_gtfs_realtime_payload(&root, &manifest, "vehicle_positions")
-        .expect("NJT positions fixture should decode");
     // Keep the provider payload unchanged: NJT omits start_date. Pin real
     // scheduled times to the capture's explicit New York service day.
     let gtfs = gtfs_structures::GtfsReader::default()
@@ -78,11 +77,22 @@ async fn realtime_infers_missing_service_date_from_schedule() {
     let mut dataset = backend::network::dataset::NetworkDataset::new(Source::NjtBus);
     dataset.scheduled_trips = scheduled_trips;
     drop(gtfs);
-    let snapshot: CollectedSnapshot = NjtBusRealtime::build_snapshot(
-        vec![fixture, vehicles],
-        std::sync::Arc::new(NetworkRevision::from_dataset(&dataset)),
-    )
-    .expect("NJT snapshot should normalize");
+    let responses = [
+        ("njt_bus_getTripUpdates", "trip_updates"),
+        ("njt_bus_getVehiclePositions", "vehicle_positions"),
+    ]
+    .map(|(name, payload)| CapturedResponse {
+        name: name.into(),
+        key: None,
+        outcome: ResponseOutcome::Body(fixtures::read_payload(&root, &manifest, payload).unwrap()),
+    });
+    let snapshot: CollectedSnapshot = NjtBusRealtime
+        .collect_inputs(
+            Inputs::Replay(&responses),
+            std::sync::Arc::new(NetworkRevision::from_dataset(&dataset)),
+        )
+        .await
+        .expect("NJT snapshot should normalize");
     assert_eq!(snapshot.source, Source::NjtBus);
     let (trip, times) = snapshot
         .trips
