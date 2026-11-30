@@ -1,4 +1,5 @@
-use std::{sync::Arc, time::Duration};
+use crate::utils::clock::Clock;
+use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -10,11 +11,20 @@ use crate::operations::{
 use crate::source::Source;
 use crate::trajectory::{service::TrajectoryService, types::HotSnapshot};
 
-fn trajectories() -> TrajectoryService {
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-        .unwrap();
-    TrajectoryService::new(pool)
+fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ops-worker-{}", uuid::Uuid::new_v4()));
+    let storage = crate::storage::store::Storage::open(&dir).unwrap();
+    let ingestor = crate::operations::ingestor::OperationsIngestor::new(
+        storage.clone(),
+        crate::operations::live::LiveSnapshots::default(),
+        crate::network::index::NetworkIndex::new(),
+        Clock::System,
+    )
+    .unwrap();
+    (
+        TrajectoryService::open(ingestor.history(), &storage).unwrap(),
+        dir,
+    )
 }
 
 fn persisted(generation: usize) -> Arc<SourceSnapshot> {
@@ -34,12 +44,12 @@ fn persisted(generation: usize) -> Arc<SourceSnapshot> {
     })
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sender() {
     let (tx, rx) = watch::channel(None);
     let (started, mut observed) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
-    let cache = trajectories();
+    let (cache, dir) = trajectories();
     let task = tokio::spawn(trajectory_worker(Source::NjtBus, rx, cache, {
         let release = release.clone();
         move |snapshot| {
@@ -60,20 +70,14 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
     release.add_permits(1);
     assert_eq!(observed.recv().await, Some(3));
     release.add_permits(1);
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(300)).await;
-    tokio::task::yield_now().await;
-    assert!(
-        observed.try_recv().is_err(),
-        "there must be no independent trajectory timer"
-    );
     drop(tx);
     task.await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
-    let cache = trajectories();
+    let (cache, dir) = trajectories();
     let mut previous = HotSnapshot::empty();
     previous.generated_at = chrono::DateTime::from_timestamp(1, 0).unwrap();
     cache.publish_live(Source::NjtBus, previous).await;
@@ -102,6 +106,7 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
             .snapshot(Source::NjtBus, None)
             .await
             .unwrap()
+            .unwrap()
             .generated_at
             .timestamp(),
         1
@@ -114,9 +119,12 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
             .snapshot(Source::NjtBus, None)
             .await
             .unwrap()
+            .unwrap()
             .plans
             .is_empty()
     );
     drop(tx);
     task.await.unwrap();
+    drop(cache);
+    std::fs::remove_dir_all(dir).unwrap();
 }

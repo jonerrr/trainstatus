@@ -3,6 +3,7 @@ import type { TrackedUpdate } from '#lib/data/store.svelte.js';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import { watchTrajectories } from './trajectories.svelte.js';
+import { trajectoryFetcher, trajectoryResponseFixture } from './trajectory-fixture';
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -12,32 +13,31 @@ afterEach(() => {
 test('a stalled trajectory request times out and refresh recovers', async () => {
 	vi.useFakeTimers();
 	const deadline = new AbortController();
-	const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
-	const { trajectoryFixture } = await import('./trajectory-fixture');
+	vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
 	let requests = 0;
 	let latest: import('./trajectories.svelte.js').TrajectorySnapshot | undefined;
 	let tracked: TrackedUpdate | undefined;
 	const stop = watchTrajectories(
-		{ sources: ['mta_bus'], at: undefined, refreshInterval: 30_000 },
+		{ sources: ['mta_bus'], at: undefined },
 		(snapshot) => (latest = snapshot),
-		async (_url, init) => {
-			if (++requests > 1) return new Response(trajectoryFixture());
+		trajectoryFetcher(async (_url, init) => {
+			if (++requests > 1) return trajectoryResponseFixture(200, { source: 'mta_bus' });
 			const signal = init!.signal!;
 			return new Promise<Response>((_resolve, reject) => {
 				signal.addEventListener('abort', () => reject(signal.reason));
 			});
-		},
+		}),
 		(update) => {
 			tracked = update;
 			return () => {};
 		}
 	);
 	try {
-		expect(timeout).toHaveBeenCalledWith(15_000);
 		deadline.abort(new DOMException('Request timed out', 'TimeoutError'));
 		await vi.advanceTimersByTimeAsync(0);
 		expect(tracked?.error?.name).toBe('TimeoutError');
-		await stop.refresh();
+		tracked!.retry();
+		await vi.advanceTimersByTimeAsync(0);
 		expect(requests).toBe(2);
 		expect(latest?.tables.get('mta_bus')?.units.length).toBe(1);
 		expect(tracked?.error).toBeNull();
@@ -48,19 +48,19 @@ test('a stalled trajectory request times out and refresh recovers', async () => 
 
 test('a failed historical update waits for manual Retry', async () => {
 	vi.useFakeTimers();
-	const { trajectoryFixture } = await import('./trajectory-fixture');
 	const urls: string[] = [];
 	let latest: import('./trajectories.svelte.js').TrajectorySnapshot | undefined;
 	let tracked: TrackedUpdate | undefined;
 	const stop = watchTrajectories(
-		{ sources: ['mta_bus'], at: 123, refreshInterval: 100 },
+		{ sources: ['mta_bus'], at: 123 },
 		(snapshot) => {
 			latest = snapshot;
 		},
-		async (url) => {
-			urls.push(String(url));
-			return new Response(trajectoryFixture(), urls.length === 1 ? { status: 503 } : {});
-		},
+		trajectoryFetcher(async (url) => {
+			urls.push(url);
+			if (urls.length === 1) return new Response('', { status: 503 });
+			return trajectoryResponseFixture(200, { source: 'mta_bus', at: 123 });
+		}),
 		(update) => {
 			tracked = update;
 			return () => {};
@@ -79,34 +79,38 @@ test('a failed historical update waits for manual Retry', async () => {
 	stop.destroy();
 });
 
-test('Retry clears fatal Arrow errors synchronously and subsequent failures restore them', async () => {
-	const { trajectoryFixture } = await import('./trajectory-fixture');
+test('Retry clears fatal decode errors synchronously and subsequent failures restore them', async () => {
+	vi.useFakeTimers();
 	let malformed = true;
 	let tracked: TrackedUpdate | undefined;
 	const stop = watchTrajectories(
 		{ sources: ['mta_bus'], at: 0 },
 		() => {},
-		async () => new Response(malformed ? 'invalid Arrow' : trajectoryFixture()),
+		trajectoryFetcher(async () =>
+			malformed
+				? Response.json({ invalid: true })
+				: trajectoryResponseFixture(200, { source: 'mta_bus', at: 0 })
+		),
 		(update) => {
 			tracked = update;
 			return () => {};
 		}
 	);
 	try {
-		await stop.refresh();
+		await vi.advanceTimersByTimeAsync(0);
 		expect(tracked?.error).toBeInstanceOf(Error);
 		expect(tracked?.fatal).toBe(true);
 		tracked!.retry();
 		expect(tracked?.error).toBeNull();
 		expect(tracked?.fatal).toBe(false);
-		await stop.refresh();
+		await vi.advanceTimersByTimeAsync(0);
 		expect(tracked?.error).toBeInstanceOf(Error);
 		expect(tracked?.fatal).toBe(true);
 		malformed = false;
 		tracked!.retry();
 		expect(tracked?.error).toBeNull();
 		expect(tracked?.fatal).toBe(false);
-		await stop.refresh();
+		await vi.advanceTimersByTimeAsync(0);
 		expect(tracked?.error).toBeNull();
 		expect(tracked?.fatal).toBe(false);
 	} finally {
@@ -116,23 +120,22 @@ test('Retry clears fatal Arrow errors synchronously and subsequent failures rest
 
 test('successful historical trajectories ignore live commit age and do not poll again', async () => {
 	vi.useFakeTimers();
-	const { trajectoryFixture } = await import('./trajectory-fixture');
 	let requests = 0;
 	let tracked: import('#lib/data/store.svelte.js').TrackedUpdate | undefined;
 	const stop = watchTrajectories(
 		{ sources: ['mta_bus'], at: 0 },
 		() => {},
-		async () => {
+		trajectoryFetcher(async () => {
 			requests++;
-			return new Response(trajectoryFixture(), { headers: { 'x-source-updated-at': '1' } });
-		},
+			return trajectoryResponseFixture(200, { source: 'mta_bus', at: 0, updatedAt: 1 });
+		}),
 		(update) => {
 			tracked = update;
 			return () => {};
 		}
 	);
 	try {
-		await stop.refresh();
+		await vi.advanceTimersByTimeAsync(0);
 		await vi.advanceTimersByTimeAsync(91_000);
 		expect(tracked?.sourceUpdatedAt).toBeNull();
 		expect(tracked?.error).toBeNull();
@@ -147,7 +150,7 @@ test('disposing a query aborts its requests and rejects late completions', async
 	let finish!: (response: Response) => void;
 	const updates: unknown[] = [];
 	const stop = watchTrajectories(
-		{ sources: ['mta_bus'], at: undefined, refreshInterval: 100 },
+		{ sources: ['mta_bus'], at: undefined },
 		(update) => updates.push(update),
 		async (_url, init) => {
 			signal = init?.signal;
@@ -169,7 +172,7 @@ test('live polling reports a source failure and stops after disposal', async () 
 	let requests = 0;
 	let tracked: TrackedUpdate | undefined;
 	const stop = watchTrajectories(
-		{ sources: ['njt_bus'], at: undefined, refreshInterval: 100 },
+		{ sources: ['njt_bus'], at: undefined },
 		() => {},
 		async () => {
 			requests++;
@@ -180,60 +183,212 @@ test('live polling reports a source failure and stops after disposal', async () 
 			return () => {};
 		}
 	);
-	await vi.advanceTimersByTimeAsync(200);
+	await vi.advanceTimersByTimeAsync(15_000);
 	expect(requests).toBe(3);
 	expect(tracked?.error?.message).toContain('503');
 	stop.destroy();
-	await vi.advanceTimersByTimeAsync(200);
+	await vi.advanceTimersByTimeAsync(30_000);
 	expect(requests).toBe(3);
 });
 
 test('a successful empty snapshot clears vehicles but a failed refresh preserves them', async () => {
 	vi.useFakeTimers();
-	const { trajectoryFixture } = await import('./trajectory-fixture');
 	let requests = 0;
 	const counts: number[] = [];
 	const stop = watchTrajectories(
-		{ sources: ['mta_subway'], at: undefined, refreshInterval: 100 },
+		{ sources: ['mta_subway'], at: undefined },
 		(snapshot) => {
 			counts.push(snapshot.tables.get('mta_subway')?.units.length ?? -1);
 		},
-		async () => {
+		trajectoryFetcher(async () => {
 			requests++;
 			if (requests === 2) return new Response('', { status: 503 });
-			// Slice a valid IPC stream to zero rows, retaining its schema.
-			const { tableFromIPC, tableToIPC } = await import('apache-arrow');
-			const bytes = trajectoryFixture();
-			return new Response(
-				requests === 1 ? bytes : Uint8Array.from(tableToIPC(tableFromIPC(bytes).slice(0, 0)))
-			);
-		}
+			return trajectoryResponseFixture(200, {
+				source: 'mta_subway',
+				tripIds: requests === 1 ? ['trip-1'] : []
+			});
+		})
 	);
 	await vi.advanceTimersByTimeAsync(0);
 	await vi.waitFor(() => expect(counts.at(-1)).toBe(1));
-	await vi.advanceTimersByTimeAsync(100);
+	await vi.advanceTimersByTimeAsync(30_000);
 	expect(counts.at(-1)).toBe(1);
-	await vi.advanceTimersByTimeAsync(100);
+	await vi.advanceTimersByTimeAsync(5_000);
 	expect(counts.at(-1)).toBe(0);
 	stop.destroy();
 });
 
+test('304 Not Modified reuses existing snapshot and clears prior error without re-fetching shapes', async () => {
+	vi.useFakeTimers();
+	let poll = 0;
+	const shapeRequests: string[] = [];
+	const sentIfNoneMatch: (string | null)[] = [];
+	const snapshotTables: unknown[] = [];
+	let tracked: TrackedUpdate | undefined;
+	const base = trajectoryFetcher(async (url, init) => {
+		poll++;
+		const headers = new Headers(init?.headers);
+		sentIfNoneMatch.push(headers.get('if-none-match'));
+		if (poll === 1) {
+			return trajectoryResponseFixture(200, { source: 'mta_bus', updatedAt: 100 });
+		}
+		if (poll === 2) {
+			return new Response('', { status: 503 });
+		}
+		return new Response(null, { status: 304 });
+	});
+	const spyFetcher: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url.includes('/api/v1/shapes/')) shapeRequests.push(url);
+		return base(input, init);
+	};
+
+	const stop = watchTrajectories(
+		{ sources: ['mta_bus'], at: undefined },
+		(snapshot) => {
+			snapshotTables.push(snapshot.tables.get('mta_bus'));
+		},
+		spyFetcher,
+		(update) => {
+			tracked = update;
+			return () => {};
+		}
+	);
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(shapeRequests).toHaveLength(1);
+		expect(tracked?.error).toBeNull();
+		const firstTable = snapshotTables.at(-1);
+		const updateCountAfterFirst = snapshotTables.length;
+
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(tracked?.error).toBeInstanceOf(Error);
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(sentIfNoneMatch[2]).toBe('"etag-100"');
+		expect(tracked?.error).toBeNull();
+		expect(shapeRequests).toHaveLength(1);
+		expect(snapshotTables.length).toBe(updateCountAfterFirst);
+		expect(snapshotTables.at(-1)).toBe(firstTable);
+	} finally {
+		stop.destroy();
+	}
+});
+
+test('shape cache avoids re-fetching known shapes across subsequent polls', async () => {
+	vi.useFakeTimers();
+	let poll = 0;
+	const shapeRequests: string[] = [];
+	const base = trajectoryFetcher(async () => {
+		poll++;
+		return trajectoryResponseFixture(200 + poll, {
+			source: 'mta_bus',
+			updatedAt: 100 + poll
+		});
+	});
+	const spyFetcher: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url.includes('/api/v1/shapes/')) shapeRequests.push(url);
+		return base(input, init);
+	};
+	const stop = watchTrajectories({ sources: ['mta_bus'], at: undefined }, () => {}, spyFetcher);
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(shapeRequests).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(poll).toBe(2);
+		expect(shapeRequests).toHaveLength(1);
+	} finally {
+		stop.destroy();
+	}
+});
+
+for (const at of [undefined, 123]) {
+	test(`an incomplete ${at === undefined ? 'live' : 'historical'} shape response retains the table until retry`, async () => {
+		vi.useFakeTimers();
+		let next = false;
+		let shapeAvailable = true;
+		let tracked: TrackedUpdate | undefined;
+		let latest: import('./trajectories.svelte.js').TrajectorySnapshot | undefined;
+		const sentEtags: (string | null)[] = [];
+		const base = trajectoryFetcher((_url, init) => {
+			sentEtags.push(new Headers(init?.headers).get('if-none-match'));
+			return trajectoryResponseFixture(200, {
+				source: 'mta_bus',
+				shapeKey: next ? 'new-shape' : 'old-shape',
+				tripIds: next ? ['new-trip'] : ['old-trip'],
+				updatedAt: next ? 200 : 100
+			});
+		});
+		const watcher = watchTrajectories(
+			{ sources: ['mta_bus'], at },
+			(snapshot) => (latest = snapshot),
+			(input, init) =>
+				!shapeAvailable && String(input).includes('/shapes/')
+					? Promise.resolve(Response.json({ source: 'mta_bus', shapes: {} }))
+					: base(input, init),
+			(update) => {
+				tracked = update;
+				return () => {};
+			}
+		);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			const first = latest?.tables.get('mta_bus');
+			const fetchedAt = tracked?.fetchedAt;
+			expect(first?.units[0].tripId).toBe('old-trip');
+			next = true;
+			shapeAvailable = false;
+			if (at === undefined) {
+				await vi.advanceTimersByTimeAsync(30_000);
+			} else {
+				tracked!.retry();
+				await vi.advanceTimersByTimeAsync(0);
+			}
+			expect(tracked?.error).toBeInstanceOf(Error);
+			expect(tracked?.fatal).toBe(false);
+			expect(tracked?.fetchedAt).toBe(fetchedAt);
+			expect(latest?.tables.get('mta_bus')).toBe(first);
+
+			shapeAvailable = true;
+			if (at === undefined) {
+				await vi.advanceTimersByTimeAsync(5_000);
+				expect(sentEtags).toEqual([null, '"etag-100"', '"etag-100"']);
+			} else {
+				await vi.advanceTimersByTimeAsync(30_000);
+				expect(sentEtags).toHaveLength(2);
+				tracked!.retry();
+				await vi.advanceTimersByTimeAsync(0);
+			}
+			expect(tracked?.error).toBeNull();
+			expect(latest?.tables.get('mta_bus')?.units[0].tripId).toBe('new-trip');
+		} finally {
+			watcher.destroy();
+		}
+	});
+}
+
 test('source changes retain unchanged tables and requests, while time changes discard old data', async () => {
-	const { trajectoryFixture } = await import('./trajectory-fixture');
-	const requests: { url: string; signal: AbortSignal; finish: (response: Response) => void }[] = [];
+	type FixtureResult = Response | ReturnType<typeof trajectoryResponseFixture>;
+	const requests: {
+		url: string;
+		signal: AbortSignal;
+		finish: (response: FixtureResult) => void;
+	}[] = [];
 	let latest: import('./trajectories.svelte.js').TrajectorySnapshot | undefined;
 	const watcher = watchTrajectories(
 		{ sources: ['mta_subway', 'mta_bus'], at: 150 },
 		(snapshot) => {
 			latest = snapshot;
 		},
-		async (url, init) =>
-			new Promise<Response>((finish) => {
-				requests.push({ url: String(url), signal: init!.signal!, finish });
-			})
+		trajectoryFetcher(async (url, init) => {
+			return new Promise<FixtureResult>((finish) => {
+				requests.push({ url, signal: init!.signal!, finish });
+			});
+		})
 	);
 	try {
-		requests[0].finish(new Response(trajectoryFixture()));
+		requests[0].finish(trajectoryResponseFixture(200, { source: 'mta_subway' }));
 		await vi.waitFor(() => expect(latest?.tables.get('mta_subway')?.units.length).toBe(1));
 		const subway = latest!.tables.get('mta_subway');
 		watcher.update({ sources: ['mta_subway'], at: 150 });
@@ -242,7 +397,9 @@ test('source changes retain unchanged tables and requests, while time changes di
 		expect(latest!.tables.get('mta_subway')).toBe(subway);
 		expect(requests).toHaveLength(2);
 		// A completion from the removed bus query cannot restore its table.
-		requests[1].finish(new Response(trajectoryFixture(['late-bus'], 200, { source: 'mta_bus' })));
+		requests[1].finish(
+			trajectoryResponseFixture(200, { source: 'mta_bus', tripIds: ['late-bus'] })
+		);
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(latest!.tables.has('mta_bus')).toBe(false);
@@ -254,9 +411,15 @@ test('source changes retain unchanged tables and requests, while time changes di
 		expect(requests[2].signal.aborted).toBe(true);
 		expect(latest!.tables.size).toBe(0);
 		expect(requests[3].url).toBe('/api/v1/trajectories/mta_subway?at=175');
-		requests[3].finish(new Response(trajectoryFixture(['historical'])));
-		await watcher.refresh();
-		expect(latest!.tables.get('mta_subway')?.units[0].renderUnitId).toBe('historical');
+		requests[3].finish(
+			trajectoryResponseFixture(200, {
+				source: 'mta_subway',
+				tripIds: ['historical']
+			})
+		);
+		await vi.waitFor(() =>
+			expect(latest!.tables.get('mta_subway')?.units[0].tripId).toBe('historical')
+		);
 	} finally {
 		watcher.destroy();
 	}

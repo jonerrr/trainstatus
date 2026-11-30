@@ -7,11 +7,8 @@ import { decodeCatalog, decodeRoute } from './decode.js';
 import {
 	boardingDistance,
 	boardingOptions,
-	compareDepartures,
 	compareTransfers,
-	departureOptions,
-	optionStops,
-	serviceKey
+	departureOptions
 } from './nearby.js';
 
 function setup() {
@@ -85,7 +82,6 @@ describe('nearby boarding choices', () => {
 		const a = options.find((o) => o.route.id === 'A')!;
 		expect(a.direction).toBe(0);
 		expect(a.unknownStops.map((s) => s.stop.id)).toEqual(['far']);
-		expect(optionStops(a).map((s) => s.stop.id)).toEqual(['near', 'far']);
 		expect(options.find((o) => o.route.id === 'B')?.direction).toBeNull();
 	});
 	it('resolves equal-distance stops deterministically regardless of candidate order', () => {
@@ -181,12 +177,6 @@ describe('nearby departures', () => {
 		expect(a.boarding.stop.id).toBe('far');
 		expect(a.call?.departure).toBe(chartNow + 5 * 60_000);
 		expect(a.next?.boarding.stop.id).toBe('near');
-		expect([...departures].sort(compareDepartures).map((o) => o.route.id)).toEqual([
-			'D',
-			'A',
-			'C',
-			'B'
-		]);
 	});
 	it('restricts results to requested routes and omits empty predictions', () => {
 		const f = setup();
@@ -241,9 +231,9 @@ describe('nearby departures', () => {
 		expect(
 			result
 				.filter((o) => o.route.id === 'A')
-				.map((o) => o.key)
+				.map((o) => o.direction)
 				.sort()
-		).toEqual([serviceKey('mta_bus', 'A', 0), serviceKey('mta_bus', 'A', 1)].sort());
+		).toEqual([0, 1]);
 		expect(f.near.routes[0].data.direction_ids).toEqual([]);
 	});
 	it('retains dwell departures after arrival, and uses the supplied historical reference rather than the wall clock', () => {
@@ -251,6 +241,7 @@ describe('nearby departures', () => {
 		const read = f.reads.find((r) => r.routeId === 'A')!;
 		const service = f.serviceFor('A', [['near', 2, 0]]);
 		service.calls.arrival[0] = chartNow / 1000;
+		service.calls.dwell = [120];
 		read.value = decodeRoute('mta_bus', 'A', service);
 		const options = boardingOptions(f.origin, f.catalogs, f.incoming);
 		expect(

@@ -1,5 +1,25 @@
+FROM rust:1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS glyphs-builder
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libfreetype-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN cargo install --locked build_pbf_glyphs
+
+WORKDIR /build
+COPY fonts /build/fonts
+COPY font-stacks.json /build/font-stacks.json
+
+# An empty glyph stack still has a small protobuf envelope in each range.
+RUN set -eu; \
+    build_pbf_glyphs -c /build/font-stacks.json /build/fonts /build/all-glyphs; \
+    mkdir -p /build/glyphs; \
+    for stack in 'Transit Regular' 'Transit Medium' 'Transit Italic' 'Transit Medium Italic'; do \
+        test "$(wc -c < "/build/all-glyphs/${stack}/0-255.pbf")" -gt 128; \
+        cp -r "/build/all-glyphs/${stack}" /build/glyphs/; \
+    done
+
 FROM scratch
 
-COPY fonts /fonts
-COPY sprites /sprites
-COPY styles /styles
+COPY --from=glyphs-builder /build/glyphs /glyphs

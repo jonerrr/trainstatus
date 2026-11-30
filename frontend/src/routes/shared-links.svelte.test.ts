@@ -109,7 +109,6 @@ test.each([
 		for (const fixture of fixtures) {
 			const calls = fixture.service.routes['4'].calls;
 			calls.arrival = calls.arrival.map((time) => time + 300);
-			calls.departure = calls.departure.map((time) => time + 300);
 		}
 		vi.mocked(Date.now).mockReturnValue(chartNow + 31_000);
 		document.dispatchEvent(new Event('visibilitychange'));

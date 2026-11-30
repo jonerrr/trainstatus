@@ -76,6 +76,7 @@ export function chartFixture(
 	}));
 	const trips: ServiceTrip[] = patterns.map((_, i) => ({
 		id: `trip-${i}`,
+		partition_date: '2026-10-05',
 		vehicle_id: `vehicle-${i}`,
 		direction: source === 'mta_subway' ? (directionIndex === 0 ? 1 : 3) : directionIndex,
 		status: null,
@@ -87,9 +88,13 @@ export function chartFixture(
 					: { source }
 	}));
 	const stopIds = stops.map((stop) => stop.id);
-	// API column order must not define the polyline, so each trip's calls are reversed.
-	const visits = patterns.flatMap((pattern, trip) =>
-		pattern.map((stopId, sequence) => ({ trip, stop_id: stopId, sequence })).reverse()
+	// API column order does not define the polyline, so each trip's calls are reversed.
+	const callOffsets = [0];
+	for (const pattern of patterns) {
+		callOffsets.push(callOffsets[callOffsets.length - 1] + pattern.length);
+	}
+	const visits = patterns.flatMap((pattern) =>
+		pattern.map((stopId, sequence) => ({ stop_id: stopId, sequence })).reverse()
 	);
 	const at = (sequence: number) => chartNow / 1000 + (sequence + 1) * 60;
 	const service: Service = {
@@ -99,11 +104,11 @@ export function chartFixture(
 				trips,
 				stops: stopIds,
 				calls: {
-					trip: visits.map((v) => v.trip),
+					call_offsets: callOffsets,
+					base_time: 0,
 					stop: visits.map((v) => stopIds.indexOf(v.stop_id)),
 					sequence: visits.map((v) => v.sequence),
-					arrival: visits.map((v) => at(v.sequence)),
-					departure: visits.map((v) => at(v.sequence))
+					arrival: visits.map((v) => at(v.sequence))
 				}
 			}
 		}

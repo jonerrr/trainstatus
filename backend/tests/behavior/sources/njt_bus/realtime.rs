@@ -1,10 +1,12 @@
-use chrono::TimeZone;
-
 use crate::support::fixture_root;
 use backend::{
     fixtures::{self, FixtureKind},
+    integrations::provider::{CapturedResponse, Inputs, ResponseOutcome},
     network::{index::NetworkRevision, schedule::ScheduledTrip},
-    operations::source::CollectedSnapshot,
+    operations::{
+        source::CollectedSnapshot,
+        types::trip::{StopScheduleRelationship, StopTimeData},
+    },
     source::Source,
     sources::njt_bus::realtime::NjtBusRealtime,
 };
@@ -28,8 +30,6 @@ async fn realtime_infers_missing_service_date_from_schedule() {
             .filter_map(|entity| entity.trip_update.as_ref())
             .all(|update| update.trip.start_date.is_none())
     );
-    let vehicles = fixtures::read_gtfs_realtime_payload(&root, &manifest, "vehicle_positions")
-        .expect("NJT positions fixture should decode");
     // Keep the provider payload unchanged: NJT omits start_date. Pin real
     // scheduled times to the capture's explicit New York service day.
     let gtfs = gtfs_structures::GtfsReader::default()
@@ -41,11 +41,6 @@ async fn realtime_infers_missing_service_date_from_schedule() {
         .and_then(gtfs_structures::Gtfs::try_from)
         .unwrap();
     let service_date = chrono::NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();
-    let midnight = chrono_tz::America::New_York
-        .from_local_datetime(&service_date.and_hms_opt(0, 0, 0).unwrap())
-        .single()
-        .unwrap()
-        .with_timezone(&chrono::Utc);
     let scheduled_trips = fixture
         .entity
         .iter()
@@ -55,26 +50,26 @@ async fn realtime_infers_missing_service_date_from_schedule() {
             let trip = gtfs.trips.get(trip_id)?;
             let start_seconds = trip.stop_times.first()?.arrival_time?;
             Some(ScheduledTrip {
-                trip_id: trip_id.clone(),
-                route_id: trip.route_id.clone(),
-                direction_id: trip.direction_id.map(|d| d as i16).unwrap_or(0),
-                headsign: trip.trip_headsign.clone().unwrap_or_default(),
-                start_date: "20261013".into(),
-                start_time: midnight + chrono::Duration::seconds(i64::from(start_seconds)),
-                stop_times: trip
-                    .stop_times
-                    .iter()
-                    .filter_map(|stop| {
-                        Some(backend::network::schedule::ScheduledStopTime {
-                            stop_id: stop.stop.id.clone(),
-                            stop_sequence: stop.stop_sequence as u16,
-                            arrival: midnight
-                                + chrono::Duration::seconds(i64::from(stop.arrival_time?)),
-                            departure: midnight
-                                + chrono::Duration::seconds(i64::from(stop.departure_time?)),
+                template: std::sync::Arc::new(backend::network::schedule::TripTemplate {
+                    trip_id: trip_id.clone(),
+                    route_id: trip.route_id.clone(),
+                    direction_id: trip.direction_id.map(|d| d as i16).unwrap_or(0),
+                    headsign: trip.trip_headsign.clone().unwrap_or_default(),
+                    start_seconds,
+                    stop_times: trip
+                        .stop_times
+                        .iter()
+                        .filter_map(|stop| {
+                            Some(backend::network::schedule::ScheduledStopTime {
+                                stop_id: stop.stop.id.clone(),
+                                stop_sequence: stop.stop_sequence as u16,
+                                arrival: stop.arrival_time?,
+                                departure: stop.departure_time?,
+                            })
                         })
-                    })
-                    .collect(),
+                        .collect(),
+                }),
+                start_date: service_date,
             })
         })
         .collect::<Vec<_>>();
@@ -82,11 +77,22 @@ async fn realtime_infers_missing_service_date_from_schedule() {
     let mut dataset = backend::network::dataset::NetworkDataset::new(Source::NjtBus);
     dataset.scheduled_trips = scheduled_trips;
     drop(gtfs);
-    let snapshot: CollectedSnapshot = NjtBusRealtime::build_snapshot(
-        vec![fixture, vehicles],
-        std::sync::Arc::new(NetworkRevision::from_dataset(&dataset)),
-    )
-    .expect("NJT snapshot should normalize");
+    let responses = [
+        ("njt_bus_getTripUpdates", "trip_updates"),
+        ("njt_bus_getVehiclePositions", "vehicle_positions"),
+    ]
+    .map(|(name, payload)| CapturedResponse {
+        name: name.into(),
+        key: None,
+        outcome: ResponseOutcome::Body(fixtures::read_payload(&root, &manifest, payload).unwrap()),
+    });
+    let snapshot: CollectedSnapshot = NjtBusRealtime
+        .collect_inputs(
+            Inputs::Replay(&responses),
+            std::sync::Arc::new(NetworkRevision::from_dataset(&dataset)),
+        )
+        .await
+        .expect("NJT snapshot should normalize");
     assert_eq!(snapshot.source, Source::NjtBus);
     let (trip, times) = snapshot
         .trips
@@ -94,7 +100,8 @@ async fn realtime_infers_missing_service_date_from_schedule() {
         .find(|(trip, times)| {
             !times.is_empty()
                 && snapshot.positions.iter().any(|position| {
-                    position.trip_id == Some(trip.id) && position.vehicle_id == trip.vehicle_id
+                    position.trip_id == Some(backend::operations::identity::RunRef::from(trip))
+                        && position.vehicle_id == trip.vehicle_id
                 })
         })
         .expect("fixture should contain a trip with predictions and a position");
@@ -105,21 +112,32 @@ async fn realtime_infers_missing_service_date_from_schedule() {
     let scheduled = dataset
         .scheduled_trips
         .iter()
-        .find(|scheduled| scheduled.trip_id == trip.original_id)
+        .find(|scheduled| scheduled.template.trip_id == trip.original_id)
         .unwrap();
-    assert_eq!(trip.created_at, scheduled.start_time);
-    assert_eq!(trip.route_id, scheduled.route_id);
-    assert_eq!(trip.direction, scheduled.direction_id);
+    assert_eq!(Some(trip.created_at), scheduled.occurrence().start_time());
+    assert_eq!(trip.route_id, scheduled.template.route_id);
+    assert_eq!(trip.direction, scheduled.template.direction_id);
     let prediction = &times[0];
     assert_eq!(prediction.stop_id, "31717");
     assert_eq!(prediction.arrival.timestamp(), 1_791_896_115);
+    assert_eq!(prediction.updated_at, trip.updated_at);
+    assert!(matches!(
+        prediction.data,
+        StopTimeData::NjtBus(data)
+            if data.schedule_relationship == StopScheduleRelationship::Scheduled
+    ));
     assert!(prediction.arrival <= prediction.departure);
     let position = snapshot
         .positions
         .iter()
-        .find(|position| position.trip_id == Some(trip.id))
+        .find(|position| {
+            position.trip_id == Some(backend::operations::identity::RunRef::from(trip))
+        })
         .expect("captured bus position");
-    assert_eq!(position.trip_id, Some(trip.id));
+    assert_eq!(
+        position.trip_id,
+        Some(backend::operations::identity::RunRef::from(trip))
+    );
     let geo::Geometry::Point(point) = position.geom.as_ref().unwrap().0 else {
         panic!("bus point")
     };
@@ -135,18 +153,16 @@ async fn realtime_infers_missing_service_date_from_schedule() {
     );
     for position in &snapshot.positions {
         if let Some(trip_id) = position.trip_id {
-            assert!(
-                snapshot
-                    .trips
-                    .iter()
-                    .any(|(trip, _)| trip.id == trip_id && trip.vehicle_id == position.vehicle_id)
-            );
+            assert!(snapshot.trips.iter().any(|(trip, _)| trip.id == trip_id.id
+                && trip.partition_date == trip_id.partition_date
+                && trip.vehicle_id == position.vehicle_id));
         }
     }
     for (trip, stop_times) in &snapshot.trips {
         assert!(!trip.original_id.is_empty());
         for stop_time in stop_times {
             assert_eq!(stop_time.trip_id, trip.id);
+            assert_eq!(stop_time.updated_at, trip.updated_at);
         }
     }
 }

@@ -19,13 +19,13 @@ pub fn assert_static_dataset_contract(dataset: &NetworkDataset) {
 pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores: &TestOwners) {
     stores
         .network
-        .persist(dataset)
+        .persist(dataset.clone())
         .await
         .expect("first static import should persist");
 
     stores
         .network
-        .persist(dataset)
+        .persist(dataset.clone())
         .await
         .expect("second static import should be idempotent");
 
@@ -35,12 +35,8 @@ pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores
     let stops = catalog["stops"].as_array().unwrap();
     assert_eq!(routes.len(), dataset.routes.len());
     assert_eq!(stops.len(), dataset.stops.len());
-    let revision = stores
-        .network
-        .restore_revision(dataset.source)
-        .await
-        .unwrap()
-        .unwrap();
+    let cold = super::test_owners(stores.storage.clone());
+    let revision = cold.network.network_index().get(dataset.source).unwrap();
     assert_eq!(
         serde_json::to_value(revision.trip_patterns.as_ref()).unwrap(),
         serde_json::to_value(&dataset.trip_patterns).unwrap()
@@ -65,7 +61,7 @@ pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores
     assert_eq!(revision.shapes.len(), dataset.shapes.len());
     for expected in &dataset.shapes {
         assert_eq!(
-            serde_json::to_value(&revision.shapes[&expected.id]).unwrap(),
+            serde_json::to_value(revision.shape(&expected.id).unwrap().unwrap().as_ref()).unwrap(),
             serde_json::to_value(&expected.geom).unwrap()
         );
     }

@@ -1,5 +1,12 @@
-#[cfg(feature = "integration-tests")]
+mod accepted_poll;
+mod archive_regressions;
+mod checkpoint;
+mod dedup_run;
 mod engine;
-mod worker;
-
+mod hot_retirement;
 mod normalize;
+mod partition_date;
+mod samples;
+pub mod support;
+mod time_index;
+mod worker;

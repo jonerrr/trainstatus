@@ -1,6 +1,6 @@
 use super::*;
 
-fn empty_feed() -> FeedFuture {
+fn empty_feed() -> FeedFuture<'static> {
     Box::pin(async {
         let feed = FeedMessage {
             header: crate::feed::FeedHeader {
@@ -15,10 +15,10 @@ fn empty_feed() -> FeedFuture {
 
 #[tokio::test]
 async fn complete_empty_feeds_are_successful_snapshots() {
-    let feeds = fetch_feeds(vec![
-        ("trips".into(), empty_feed()),
-        ("positions".into(), empty_feed()),
-    ])
+    let feeds = fetch_feeds(
+        Inputs::Live,
+        vec![("trips", empty_feed()), ("positions", empty_feed())],
+    )
     .await
     .unwrap();
     assert_eq!(feeds.len(), 2);
@@ -29,9 +29,8 @@ async fn complete_empty_feeds_are_successful_snapshots() {
 async fn a_failed_required_feed_rejects_the_partial_collection() {
     for failed_label in ["trips", "positions"] {
         let failed: FeedFuture = Box::pin(async { anyhow::bail!("provider unavailable") });
-        let mut feeds = vec![(failed_label.to_owned(), failed)];
-        feeds.push(("other".into(), empty_feed()));
-        let error = fetch_feeds(feeds).await.unwrap_err();
+        let feeds = vec![(failed_label, failed), ("other", empty_feed())];
+        let error = fetch_feeds(Inputs::Live, feeds).await.unwrap_err();
         assert!(error.to_string().contains(failed_label));
         assert!(format!("{error:#}").contains("provider unavailable"));
     }
@@ -40,10 +39,10 @@ async fn a_failed_required_feed_rejects_the_partial_collection() {
 #[tokio::test]
 async fn an_undecodable_required_feed_rejects_the_collection() {
     let invalid: FeedFuture = Box::pin(async { Ok(vec![0xff].into()) });
-    let error = fetch_feeds(vec![
-        ("trips".into(), empty_feed()),
-        ("positions".into(), invalid),
-    ])
+    let error = fetch_feeds(
+        Inputs::Live,
+        vec![("trips", empty_feed()), ("positions", invalid)],
+    )
     .await
     .unwrap_err();
     assert!(error.to_string().contains("decode feed positions"));

@@ -5,6 +5,7 @@ use anyhow::{Context, ensure};
 use geo::{Coord, LineString, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::integrations::provider::{Input, Inputs};
 use crate::network::index::TripPattern;
 use crate::network::types::shape::Shape;
 use crate::source::Source;
@@ -64,28 +65,41 @@ fn append_page(all: &mut Vec<PatternFeature>, page: PatternPage) -> anyhow::Resu
     Ok(page.exceeded_transfer_limit)
 }
 
-pub async fn fetch_patterns() -> anyhow::Result<Vec<PatternFeature>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+pub async fn fetch_patterns(inputs: Inputs<'_>) -> anyhow::Result<Vec<PatternFeature>> {
+    let client = (!inputs.is_replay())
+        .then(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+        })
+        .transpose()?;
     let mut features = Vec::new();
     loop {
-        let page = crate::integrations::http::fetch(
-            client.get(PATTERN_URL).query(&[
-                ("where", "1=1".to_owned()),
-                (
-                    "outFields",
-                    "OBJECTID,BUS_PATTERN,ROUTE_DIR,LINE,ID".to_owned(),
-                ),
-                ("outSR", "4326".to_owned()),
-                ("f", "json".to_owned()),
-                ("orderByFields", "OBJECTID ASC".to_owned()),
-                ("resultRecordCount", PAGE_SIZE.to_string()),
-                ("resultOffset", features.len().to_string()),
-            ]),
-            |response| async move { response.error_for_status()?.json::<PatternPage>().await },
-        )
-        .await?;
+        let offset = features.len().to_string();
+        let page = inputs
+            .json(
+                Input::keyed("operating_patterns", &offset),
+                || {
+                    client
+                        .as_ref()
+                        .expect("live ArcGIS request requires a client")
+                        .get(PATTERN_URL)
+                        .query(&[
+                            ("where", "1=1".to_owned()),
+                            (
+                                "outFields",
+                                "OBJECTID,BUS_PATTERN,ROUTE_DIR,LINE,ID".to_owned(),
+                            ),
+                            ("outSR", "4326".to_owned()),
+                            ("f", "json".to_owned()),
+                            ("orderByFields", "OBJECTID ASC".to_owned()),
+                            ("resultRecordCount", PAGE_SIZE.to_string()),
+                            ("resultOffset", offset.clone()),
+                        ])
+                },
+                true,
+            )
+            .await?;
         if !append_page(&mut features, page)? {
             break;
         }
@@ -279,9 +293,6 @@ pub fn build_patterns(
                 id: id.clone(),
                 source: Source::NjtBus,
                 geom: geo::Geometry::LineString(line).into(),
-                // TODO: why are we this extra shape data? I don't think it is used anywhere else in the codebase.
-                data: serde_json::json!({"provenance": "njt_arcgis_operating_patterns", "bus_pattern": id,
-                    "line": f.attributes.line, "route_dir": f.attributes.route_dir, "upstream_id": f.attributes.id}),
             })
         })();
         match result {

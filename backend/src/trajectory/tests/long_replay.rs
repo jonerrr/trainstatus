@@ -10,7 +10,9 @@ use super::super::{
 };
 use crate::{
     network::types::stop::{MtaSubwayStopData, NjtBusStopData, StopData},
-    operations::types::trip::StopTimeData,
+    operations::types::trip::{
+        BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, SubwayStopStatus,
+    },
     source::Source,
 };
 
@@ -49,7 +51,7 @@ fn trip() -> (TripSnapshot, super::super::geometry::ShapeGeometry) {
     (
         TripSnapshot {
             started_at: at(0),
-            trip_id: uuid::Uuid::nil(),
+            trip_id: crate::operations::identity::RunId::ZERO,
             route_id: "replay".into(),
             route_color: "000000".into(),
             direction: 0,
@@ -89,13 +91,10 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
                 arrival_unix: at(*offset + refresh / 120 * 2).timestamp() as f64,
                 departure_unix: at(*offset + refresh / 120 * 2).timestamp() as f64,
                 stop_distance_m: *distance,
-                stop_time_data: StopTimeData::MtaSubway(
-                    crate::operations::types::trip::MtaSubwayStopTimeData {
-                        scheduled_track: None,
-                        actual_track: None,
-                        platform_edges: vec![],
-                    },
-                ),
+                stop_time_data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
+                    status: SubwayStopStatus::EnRoute,
+                    platform_edges: vec![],
+                }),
                 stop_data: StopData::MtaSubway(MtaSubwayStopData {
                     gtfs_stop_id: i.to_string(),
                     station_group_id: i.to_string(),
@@ -175,7 +174,7 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
                     + refresh / 30 * 5)
                 .timestamp() as f64,
                 stop_distance_m: fixture.njt_prediction.first_stop_distance_m + i as f64 * 2000.0,
-                stop_time_data: StopTimeData::NjtBus,
+                stop_time_data: StopTimeData::NjtBus(BusStopTimeData::default()),
                 stop_data: StopData::NjtBus(NjtBusStopData {
                     stop_code: i.to_string(),
                 }),

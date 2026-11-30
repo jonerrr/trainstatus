@@ -23,6 +23,7 @@ const route: CatalogRoute = {
 };
 const trip: ServiceTrip = {
 	id: 'internal-trip',
+	partition_date: '2026-10-05',
 	vehicle_id: '1234',
 	direction: 0,
 	status: null,

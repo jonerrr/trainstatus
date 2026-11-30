@@ -1,59 +1,60 @@
 use axum::{
-    body::Body,
     extract::{Query, State},
-    http::{StatusCode, header},
+    http::HeaderMap,
     response::Response,
 };
 
 use super::{
+    dto::trajectories::{Trajectories, encode_historical_trajectories, encode_live_trajectories},
     error::AppError,
-    extract::{SourcePath, TimeQuery},
+    extract::{
+        SourcePath, TimeQuery, etag_json_response, historical_json_response, source_unavailable,
+    },
 };
 use crate::AppState;
 use crate::source::Source;
-use crate::trajectory::arrow::encode_render_units;
-use crate::trajectory::types::RenderUnit;
 
 #[utoipa::path(
     get,
     path = "/trajectories/{source}",
     tag = "REALTIME",
-    summary = "Get rendered trajectories",
-    description = "Returns distance-space motion as an Apache Arrow IPC stream. Each unit references shape_key and trip_id. shape_positions (WGS84) and shape_distances (EPSG:6538 meters) occur once per distinct shape; motion occurs once per trip as float64 [t0,t1,a,b,c,d] cubics in normalized interval time. Subtract offset_m from head distance for each unit. Outside motion bounds hold the endpoint with zero speed; at joins use the following interval. All currently supported sources are accepted. Live responses include `x-source-updated-at`, the source commit time in Unix seconds, once a snapshot has been committed. Historical requests use `at` to derive trajectories from retained trips and recorded vehicle locations.",
+    summary = "Get trip trajectories",
+    description = "Returns trip-level distance-space motion plans as columnar JSON. Clients fetch immutable shape polylines from `/shapes/{source}` by `shape_key`, expand rail consists using `unit_count` and `length_m`, and evaluate `[t0, t1, a, b, c, d]` cubics relative to `motion.base_time`. Live responses include an `ETag` and return `304 Not Modified` on matching `If-None-Match`.",
     params(
         ("source" = Source, Path, description = "Data source"),
         TimeQuery
     ),
     responses(
-        (
-            status = 200,
-            description = "Arrow IPC stream of trajectories",
-            body = [RenderUnit],
-            content_type = "application/vnd.apache.arrow.stream",
-            headers(
-                ("x-source-updated-at" = Option<i64>, description = "Unix timestamp of the last committed live snapshot")
-            )
-        ),
+        (status = 200, description = "Columnar trip trajectories", body = Trajectories),
+        (status = 304, description = "The supplied `If-None-Match` value matches the current trajectory snapshot"),
         (status = 400, description = "Invalid source path or query parameter"),
-        (status = 503, description = "Historical database reads are saturated"),
-        (status = 500, description = "Trajectory calculation, database, or internal service error")
+        (status = 503, description = "The source is not ready or historical reads are saturated"),
+        (status = 500, description = "Trajectory calculation, storage, or internal service error")
     )
 )]
 pub async fn trajectories_handler(
     State(state): State<AppState>,
     SourcePath(source): SourcePath,
     Query(time): Query<TimeQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let snapshot = state.trajectories.snapshot(source, time.at).await?;
+    state
+        .history_work(time.at.is_some(), move |state| async move {
+            let Some(at) = time.at else {
+                let Some(snapshot) = state.trajectories.snapshot(source, None).await? else {
+                    return Ok(source_unavailable("source has no realtime data yet"));
+                };
+                let (bytes, etag) = encode_live_trajectories(source, &snapshot)?;
+                return Ok(etag_json_response(&headers, bytes, &etag, "no-cache"));
+            };
 
-    let units: Vec<RenderUnit> = snapshot.render_units.values().cloned().collect();
-
-    let bytes = encode_render_units(&units)?;
-    let mut response = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream");
-    if let Some(committed_at) = snapshot.committed_at {
-        response = response.header("x-source-updated-at", committed_at.timestamp().to_string());
-    }
-    Ok(response.body(Body::from(bytes))?)
+            let snapshot = state
+                .trajectories
+                .snapshot(source, Some(at))
+                .await?
+                .expect("historical trajectory snapshot");
+            let bytes = encode_historical_trajectories(source, at.timestamp(), &snapshot)?;
+            Ok(historical_json_response(at, bytes))
+        })
+        .await?
 }

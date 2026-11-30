@@ -1,16 +1,17 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use uuid::Uuid;
 
+use super::trip::SubwayStopStatus;
 use crate::geometry::Geom;
+use crate::operations::identity::RunId;
 
-/// Collection links use `RunKey`; committed observations use the resolved UUID.
+/// Collection and committed observations share the same [`RunId`] links.
 /// A report can contain status without coordinates, so it is an observation rather
 /// than necessarily a geographic position.
 /// Latest accepted report for a vehicle, optionally linked to a run.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct VehicleObservation<I = Uuid> {
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct VehicleObservation<I = RunId> {
     pub vehicle_id: String,
     pub trip_id: Option<I>,
     pub stop_id: Option<String>,
@@ -19,13 +20,13 @@ pub struct VehicleObservation<I = Uuid> {
     pub geom: Option<Geom>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MtaSubwayPositionData {
     pub assigned: bool,
     pub status: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MtaBusPositionData {
     pub bearing: f32,
     pub passengers: Option<i32>,
@@ -34,12 +35,12 @@ pub struct MtaBusPositionData {
     pub phase: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NjtBusPositionData {
     pub occupancy_status: OccupancyStatus,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum PositionData {
     MtaSubway(MtaSubwayPositionData),
@@ -47,7 +48,7 @@ pub enum PositionData {
     NjtBus(NjtBusPositionData),
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub enum OccupancyStatus {
     #[default]
     Empty,
@@ -72,6 +73,90 @@ impl OccupancyStatus {
             6 => Self::NotAcceptingPassengers,
             8 => Self::NotBoardable,
             _ => Self::NoDataAvailable,
+        }
+    }
+
+    /// Encodes the occupancy variant into a compact byte (`0..=8`).
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::ManySeatsAvailable => 1,
+            Self::FewSeatsAvailable => 2,
+            Self::StandingRoomOnly => 3,
+            Self::CrushedStandingRoomOnly => 4,
+            Self::Full => 5,
+            Self::NotAcceptingPassengers => 6,
+            Self::NoDataAvailable => 7,
+            Self::NotBoardable => 8,
+        }
+    }
+
+    /// Decodes a compact byte (`0..=8`) into `OccupancyStatus`.
+    pub fn from_u8(value: u8) -> anyhow::Result<Self> {
+        match value {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::ManySeatsAvailable),
+            2 => Ok(Self::FewSeatsAvailable),
+            3 => Ok(Self::StandingRoomOnly),
+            4 => Ok(Self::CrushedStandingRoomOnly),
+            5 => Ok(Self::Full),
+            6 => Ok(Self::NotAcceptingPassengers),
+            7 => Ok(Self::NoDataAvailable),
+            8 => Ok(Self::NotBoardable),
+            other => anyhow::bail!("invalid occupancy status code {other}"),
+        }
+    }
+}
+
+/// Historical MTA Bus telemetry retained per observation sample.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MtaBusSampleData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<i32>,
+    pub bearing: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passengers: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// Historical NJT Bus telemetry retained per observation sample.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NjtBusSampleData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<i32>,
+    pub occupancy_status: OccupancyStatus,
+}
+
+/// Historical MTA Subway telemetry retained per observation sample.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MtaSubwaySampleData {
+    pub assigned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub status: Option<SubwayStopStatus>,
+}
+
+/// Source-typed historical vehicle telemetry sample payload.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum SampleData {
+    MtaBus(MtaBusSampleData),
+    MtaSubway(MtaSubwaySampleData),
+    NjtBus(NjtBusSampleData),
+}
+
+impl SampleData {
+    /// Returns the transit source owning this sample payload.
+    pub fn source(&self) -> crate::source::Source {
+        match self {
+            Self::MtaBus(_) => crate::source::Source::MtaBus,
+            Self::MtaSubway(_) => crate::source::Source::MtaSubway,
+            Self::NjtBus(_) => crate::source::Source::NjtBus,
         }
     }
 }

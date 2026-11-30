@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, time::Duration};
 use utoipa::ToSchema;
 
-#[derive(sqlx::Type, Copy, Clone, Hash, Eq, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
-#[sqlx(type_name = "source_enum", rename_all = "snake_case")]
+#[derive(Copy, Clone, Hash, Eq, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     MtaSubway,
@@ -26,6 +25,16 @@ impl Source {
     }
 
     pub const ALL: [Self; 3] = [Self::MtaSubway, Self::MtaBus, Self::NjtBus];
+    pub const REALTIME_INTERVAL: Duration = Duration::from_secs(30);
+    pub const ALERTS_INTERVAL: Duration = Duration::from_secs(60);
+
+    pub const fn static_refresh_interval(self) -> Duration {
+        let days = match self {
+            Self::MtaSubway | Self::MtaBus => 3,
+            Self::NjtBus => 1,
+        };
+        Duration::from_secs(days * 24 * 60 * 60)
+    }
 
     pub fn as_str(&self) -> &'static str {
         match self {

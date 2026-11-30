@@ -1,24 +1,27 @@
+use crate::support::{self, TestContext};
 use axum_test::TestServer;
-use chrono::{Duration, Utc};
-use serde_json::Value;
-use uuid::Uuid;
-
-use crate::support;
 use backend::{
     geometry::Geom,
     network::{
         dataset::NetworkDataset,
+        index::TripPattern,
         types::{route::Route, stop::Stop},
     },
     operations::{
-        source::{CollectedSnapshot, RunKey},
+        identity::RunId,
+        source::CollectedSnapshot,
         types::{
             position::VehicleObservation,
-            trip::{StopVisit, TripRun},
+            trip::{
+                BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, StopVisit, SubwayStopStatus,
+                TripRun,
+            },
         },
     },
     source::Source,
 };
+use chrono::{Duration, Utc};
+use serde_json::Value;
 
 fn dataset(source: Source) -> NetworkDataset {
     let mut d = NetworkDataset::new(source);
@@ -34,6 +37,20 @@ fn dataset(source: Source) -> NetworkDataset {
                 "name_number": 1, "name_suffix": null, "directions": []}))
             .unwrap(),
         });
+        if source == Source::NjtBus {
+            for name in ["remaining", "omitted", "other-route"] {
+                if (id == "B") == (name == "other-route") {
+                    d.trip_patterns.insert(
+                        format!("{source}-{name}"),
+                        TripPattern {
+                            route_id: id.into(),
+                            direction: 0,
+                            shape_id: None,
+                        },
+                    );
+                }
+            }
+        }
     }
     for id in ["KEEP", "DROP"] {
         d.stops.push(Stop {
@@ -62,7 +79,7 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
         positions: vec![],
     };
     for (name, route) in [("remaining", "A"), ("omitted", "A"), ("other-route", "B")] {
-        let id: RunKey = Uuid::now_v7().into();
+        let id = RunId::arbitrary(&format!("{source}-{name}"));
         let tag = source.as_str();
         let trip = TripRun {
             id,
@@ -73,6 +90,7 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
             direction: 0,
             created_at: now,
             updated_at: now,
+            partition_date: crate::support::fixtures::eastern_service_date(now),
             data: serde_json::from_value(serde_json::json!({"source": tag, "deviation": null,
                 "headsign": "Terminal", "consist": null, "consist_cars": []}))
             .unwrap(),
@@ -86,16 +104,20 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
                 stop_id: stop_id.into(),
                 arrival: now + Duration::minutes(10),
                 departure: now + Duration::minutes(11),
-                data: serde_json::from_value(
-                    serde_json::json!({"source": tag, "scheduled_track": null,
-                "actual_track": null, "platform_edges": []}),
-                )
-                .unwrap(),
+                updated_at: now,
+                data: match source {
+                    Source::MtaSubway => StopTimeData::MtaSubway(MtaSubwayStopTimeData {
+                        status: SubwayStopStatus::EnRoute,
+                        platform_edges: vec![],
+                    }),
+                    Source::MtaBus => StopTimeData::MtaBus(BusStopTimeData::default()),
+                    Source::NjtBus => StopTimeData::NjtBus(BusStopTimeData::default()),
+                },
             })
             .collect();
         s.positions.push(VehicleObservation {
             vehicle_id: trip.vehicle_id.clone(),
-            trip_id: Some(id),
+            trip_id: Some((&trip).into()),
             stop_id: Some("KEEP".into()),
             updated_at: now,
             geom: None,
@@ -110,8 +132,8 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
     }
     s
 }
-fn server(pool: sqlx::PgPool, s: &support::TestOwners) -> TestServer {
-    let state = support::app_state_from_owners(pool, s.clone());
+fn server(s: &support::TestOwners) -> TestServer {
+    let state = support::app_state_from_owners(s.clone());
     TestServer::new(backend::api::router(state).split_for_parts().0)
 }
 
@@ -169,16 +191,14 @@ fn names(source: Source, names: &[&str]) -> Vec<String> {
 }
 
 async fn seed(stores: &support::TestOwners, source: Source) {
-    let static_data = dataset(source);
-    stores.network.persist(&static_data).await.unwrap();
-    stores.network.network_index().publish_bundle(vec![
-        backend::network::index::NetworkRevision::from_dataset(&static_data),
-    ]);
+    stores.network.persist(dataset(source)).await.unwrap();
 }
 
-async fn membership_case(pool: sqlx::PgPool) {
-    let stores = support::test_owners(pool.clone());
-    let server = server(pool, &stores);
+async fn membership_case() {
+    let ctx = TestContext::new();
+    let storage = ctx.storage();
+    let stores = support::test_owners(storage);
+    let server = server(&stores);
     for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
         seed(&stores, source).await;
         let now = crate::support::fixtures::fixed_time();
@@ -216,7 +236,10 @@ async fn membership_case(pool: sqlx::PgPool) {
             "history retains omitted trips {source}"
         );
         assert_eq!(calls.len(), 4, "history retains omitted calls {source}");
-        assert_eq!(statuses, 0);
+        assert_eq!(
+            statuses, 2,
+            "history resolves retained observation statuses in [at - 5 min, at]"
+        );
 
         stores
             .ingestor
@@ -239,40 +262,106 @@ async fn membership_case(pool: sqlx::PgPool) {
         }
     }
 }
-#[sqlx::test]
-async fn live_service_follows_committed_membership(pool: sqlx::PgPool) {
-    membership_case(pool).await;
+#[tokio::test]
+async fn live_service_follows_committed_membership() {
+    membership_case().await;
 }
 
-#[sqlx::test]
-async fn populated_live_service_works_without_database(pool: sqlx::PgPool) {
-    let stores = support::test_owners(pool.clone());
-    let now = support::fixtures::fixed_time();
-    for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
-        seed(&stores, source).await;
-        stores
-            .ingestor
-            .ingest(generation(source, now))
-            .await
-            .unwrap();
-    }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let unavailable_pg = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy(&format!("postgres://unused:unused@{address}/unused"))
+#[tokio::test]
+async fn historical_admission_bounds_waiters_and_cancellation_without_blocking_live_reads() {
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+    use tokio::sync::{Semaphore, oneshot};
+
+    let ctx = TestContext::new();
+    let stores = support::test_owners(ctx.storage());
+    seed(&stores, Source::MtaSubway).await;
+    stores
+        .ingestor
+        .ingest(generation(
+            Source::MtaSubway,
+            support::fixtures::fixed_time(),
+        ))
+        .await
         .unwrap();
-    let server = server(unavailable_pg.clone(), &stores);
-    for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
-        let body = service(&server, source, None).await;
-        assert_eq!(
-            membership(&body, "A").0,
-            names(source, &["omitted", "remaining"])
-        );
+    let mut state = support::app_state_from_owners(stores);
+    state.history_budget = Arc::new(Semaphore::new(1));
+    state.history_admission = Arc::new(Semaphore::new(3));
+    let server = TestServer::new(backend::api::router(state.clone()).split_for_parts().0);
+    let (started, observed) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let first = tokio::spawn(state.clone().history_work(true, move |_| async move {
+        started.send(()).unwrap();
+        let _ = released.await;
+    }));
+    observed.await.unwrap();
+
+    let mut waiting: Vec<_> = (0..2)
+        .map(|_| Box::pin(state.clone().history_work(true, |_| async {})))
+        .collect();
+    let mut context = Context::from_waker(Waker::noop());
+    for request in &mut waiting {
+        assert!(request.as_mut().poll(&mut context).is_pending());
     }
-    assert_eq!(
-        unavailable_pg.size(),
-        0,
-        "live reads cannot acquire SQL connections"
+    let error = state
+        .clone()
+        .history_work(true, |_| async {})
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<backend::operations::history::HistoryOverloaded>()
+            .is_some()
     );
+    let body = service(&server, Source::MtaSubway, None).await;
+    assert_eq!(
+        membership(&body, "A").0,
+        names(Source::MtaSubway, &["omitted", "remaining"])
+    );
+
+    drop(waiting.pop());
+    let mut replacement = Box::pin(state.history_work(true, |_| async {}));
+    assert!(replacement.as_mut().poll(&mut context).is_pending());
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    assert!(replacement.as_mut().poll(&mut context).is_pending());
+    waiting.remove(0).await.unwrap();
+    replacement.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_historical_request_retains_capacity_until_blocking_and_response_work_finish() {
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+    use tokio::sync::{Semaphore, oneshot};
+
+    let (mut state, _ctx) = support::empty_app_state();
+    state.history_budget = Arc::new(Semaphore::new(1));
+    state.history_admission = Arc::new(Semaphore::new(2));
+    let (started, observed) = oneshot::channel();
+    let (release_read, read_released) = oneshot::channel();
+    let (loaded, load_finished) = oneshot::channel();
+    let (release_response, response_released) = oneshot::channel();
+    let request = tokio::spawn(state.clone().history_work(true, move |_| async move {
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = read_released.blocking_recv();
+        })
+        .await
+        .unwrap();
+        loaded.send(()).unwrap();
+        let _ = response_released.await;
+    }));
+    observed.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    let mut next = Box::pin(state.history_work(true, |_| async {}));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(next.as_mut().poll(&mut context).is_pending());
+    release_read.send(()).unwrap();
+    load_finished.await.unwrap();
+    assert!(next.as_mut().poll(&mut context).is_pending());
+    release_response.send(()).unwrap();
+    next.await.unwrap();
 }

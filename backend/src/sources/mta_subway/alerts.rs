@@ -5,29 +5,19 @@ use crate::alerts::{
 };
 use crate::feed::{Alert, FeedMessage};
 use crate::integrations::gtfs_realtime;
+use crate::integrations::provider::Inputs;
 use crate::source::Source;
 use crate::sources::AlertsAdapter;
+use crate::utils::clock::Clock;
 use async_trait::async_trait;
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
 
 // TODO: get alerts from helium api since this doesn't have the right stop ids
 // OR switch back to use gtfs stop id for everything
 pub struct MtaSubwayAlerts;
 
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let bytes = crate::integrations::http::fetch(
-        crate::integrations::http::realtime()
-            .get("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts"),
-        |response| async move { response.error_for_status()?.bytes().await },
-    )
-    .await?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert("alerts.pb".to_string(), bytes.to_vec());
-    Ok(fixtures)
-}
+const ALERTS: &str = "mta_subway_alerts";
+const ALERTS_URL: &str =
+    "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts";
 
 #[async_trait]
 impl GtfsAlertSource for MtaSubwayAlerts {
@@ -39,13 +29,11 @@ impl GtfsAlertSource for MtaSubwayAlerts {
         AlertCollection::MtaSubway(alerts)
     }
 
-    async fn fetch_feeds(&self) -> anyhow::Result<Vec<FeedMessage>> {
-        gtfs_realtime::fetch_feeds(vec![(
-            "mta_subway_alerts".into(),
-            gtfs_realtime::get_bytes(
-                "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts",
-            ),
-        )])
+    async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
+        gtfs_realtime::fetch_feeds(
+            inputs,
+            vec![(ALERTS, gtfs_realtime::get_bytes(inputs, ALERTS, ALERTS_URL))],
+        )
         .await
     }
 
@@ -68,8 +56,13 @@ impl GtfsAlertSource for MtaSubwayAlerts {
         Some(stop_id)
     }
 
-    fn process_alert(&self, entity_id: String, alert: Alert) -> Option<Self::Alert> {
-        mta_alert(self, entity_id, alert)
+    fn process_alert(
+        &self,
+        entity_id: String,
+        alert: Alert,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Self::Alert> {
+        mta_alert(self, entity_id, alert, at)
     }
 }
 
@@ -79,11 +72,7 @@ impl AlertsAdapter for MtaSubwayAlerts {
         Source::MtaSubway
     }
 
-    fn refresh_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(60)
-    }
-
-    async fn run(&self, alerts: &Alerts) -> anyhow::Result<()> {
-        run_pipeline(self, alerts).await
+    async fn run(&self, alerts: &Alerts, clock: &Clock) -> anyhow::Result<()> {
+        run_pipeline(self, alerts, clock).await
     }
 }

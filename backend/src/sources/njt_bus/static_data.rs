@@ -1,9 +1,12 @@
+use crate::integrations::{
+    http,
+    provider::{Input, Inputs},
+};
 use crate::network::dataset::NetworkDataset;
 use crate::utils::normalization::{normalize_title, normalize_whitespace};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
-    time::Duration,
 };
 
 use crate::network::expansion::expand_gtfs;
@@ -17,6 +20,7 @@ use crate::network::types::stop::StopData;
 use crate::network::types::stop::{NjtBusStopData, NjtBusStopDirection};
 use crate::source::Source;
 use crate::sources::StaticAdapter;
+use crate::utils::clock::Clock;
 use anyhow::Context;
 use async_trait::async_trait;
 use geo::Point;
@@ -34,51 +38,33 @@ impl StaticAdapter for NjtBusStatic {
         Source::NjtBus
     }
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(60 * 60 * 24) // 24 hours
-    }
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
-        let token = super::get_token()
+    async fn collect(&self, inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<NetworkDataset> {
+        let token = super::token_for(inputs)
             .await
             .context("NJT authentication failed")?;
 
-        let gtfs_bytes = download_gtfs(&token)
+        let gtfs_bytes = inputs
+            .bytes(Input::new("gtfs"), || {
+                super::post(http::static_data(), NJT_GTFS_URL, token)
+            })
             .await
             .context("NJT GTFS download failed")?;
 
         // Parse GTFS in a blocking task
-        let gtfs = tokio::task::spawn_blocking(move || {
-            // GIS supplies geometry; retain trip shape IDs without parsing the
-            // large, unused GTFS shapes.txt coordinate table.
-            gtfs_structures::GtfsReader::default()
-                .read_shapes(false)
-                .raw()
-                .read_from_reader(Cursor::new(gtfs_bytes))
-                .and_then(gtfs_structures::Gtfs::try_from)
-        })
-        .await
-        .context("GTFS parse task panicked")?
-        .context("Failed to parse NJT GTFS")?;
-
-        let mut scheduled_trips = expand_gtfs(Source::NjtBus, &gtfs);
+        let gtfs = tokio::task::spawn_blocking(move || read_gtfs(&gtfs_bytes))
+            .await
+            .context("GTFS parse task panicked")?
+            .context("Failed to parse NJT GTFS")?;
 
         // Collapse parent/child gate stops that share a public `stop_code` into a
         // single canonical stop, and build the `child_stop_id -> canonical_id`
         // remap used to rewrite route_stops, cached trips, and realtime feeds.
         let (stops, stop_remap) = collapse_stops(&gtfs);
+        let scheduled_trips = expand_gtfs(&gtfs, clock.now(), |template| {
+            prepare_schedule_template(template, &stop_remap);
+        });
 
-        // Rewrite cached trip stop ids so any consumer joining to `static.stop`
-        // resolves to the canonical (collapsed) stop.
-        for trip in scheduled_trips.iter_mut() {
-            for st in trip.stop_times.iter_mut() {
-                if let Some(canonical) = stop_remap.get(&st.stop_id) {
-                    st.stop_id = canonical.clone();
-                }
-            }
-        }
-
-        let features = patterns::fetch_patterns()
+        let features = patterns::fetch_patterns(inputs)
             .await
             .context("Failed to fetch NJT operating patterns")?;
         let (gtfs, patterns) = tokio::task::spawn_blocking(move || {
@@ -97,34 +83,13 @@ impl StaticAdapter for NjtBusStatic {
     }
 }
 
-// ── GTFS download ─────────────────────────────────────────────────────────────
-
-async fn download_gtfs(token: &str) -> anyhow::Result<Vec<u8>> {
-    let form = reqwest::multipart::Form::new().text("token", token.to_owned());
-
-    let bytes = crate::integrations::http::fetch(
-        crate::integrations::http::static_data()
-            .post(NJT_GTFS_URL)
-            .multipart(form),
-        |response| async move { response.error_for_status()?.bytes().await },
-    )
-    .await?;
-
-    Ok(bytes.to_vec())
-}
-
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let token = super::get_token().await?;
-    let gtfs_zip = download_gtfs(&token).await?;
-    let patterns = patterns::fetch_patterns().await?;
-    Ok(std::collections::BTreeMap::from([
-        ("gtfs.zip".to_string(), gtfs_zip),
-        (
-            "operating_patterns.json".to_string(),
-            serde_json::to_vec(&patterns)?,
-        ),
-    ]))
+fn read_gtfs(bytes: &[u8]) -> anyhow::Result<gtfs_structures::Gtfs> {
+    // GIS supplies geometry, so retain GTFS shape IDs without parsing its coordinates.
+    Ok(gtfs_structures::GtfsReader::default()
+        .read_shapes(false)
+        .raw()
+        .read_from_reader(Cursor::new(bytes))
+        .and_then(gtfs_structures::Gtfs::try_from)?)
 }
 
 pub struct PatternStaticBuild {
@@ -182,17 +147,25 @@ fn build_routes(gtfs: &gtfs_structures::Gtfs) -> Vec<Route> {
         .collect()
 }
 
+pub fn prepare_schedule_template(
+    template: &mut crate::network::schedule::TripTemplate,
+    stop_remap: &HashMap<String, String>,
+) {
+    template.headsign = normalize_headsign(&template.route_id, &template.headsign);
+    for stop in &mut template.stop_times {
+        if let Some(canonical) = stop_remap.get(&stop.stop_id) {
+            stop.stop_id.clone_from(canonical);
+        }
+    }
+}
+
 fn build_static_dataset(
     gtfs: &gtfs_structures::Gtfs,
     patterns: PatternDataset,
-    mut scheduled_trips: Vec<crate::network::schedule::ScheduledTrip>,
+    scheduled_trips: Vec<crate::network::schedule::ScheduledTrip>,
     stops: Vec<Stop>,
     stop_remap: &HashMap<String, String>,
 ) -> NetworkDataset {
-    for trip in &mut scheduled_trips {
-        trip.headsign = normalize_headsign(&trip.route_id, &trip.headsign);
-    }
-
     let PatternDataset { shapes, trips } = patterns;
 
     NetworkDataset {

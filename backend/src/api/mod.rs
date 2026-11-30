@@ -8,24 +8,28 @@ pub mod dto;
 pub mod error;
 pub mod extract;
 pub mod health;
+pub mod map;
 pub mod service;
+pub mod shapes;
 pub mod trajectories;
+pub mod trips;
 
 fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        .route("/health", axum::routing::get(health::liveness_handler))
         .routes(routes!(health::liveness_handler))
         .routes(routes!(health::readiness_handler))
         .routes(routes!(catalog::catalog_handler))
         .routes(routes!(service::service_handler))
         .routes(routes!(alerts::alerts_handler))
+        .routes(routes!(shapes::shapes_handler))
         .routes(routes!(trajectories::trajectories_handler))
+        .routes(routes!(trips::trip_samples_handler))
 }
 
 #[derive(OpenApi)]
 #[openapi(info(title = "Train Status API", version = crate::VERSION, description = "Live service for MTA subway, MTA bus and NJ Transit bus. Use ?at=<unix_timestamp> to view retained trips with an arrival or departure in the following four hours, alerts active at that time, and trajectories based on retained schedules and recorded vehicle locations."),
     tags((name = "HEALTH"), (name = "STATIC"), (name = "REALTIME")),
-    components(schemas(crate::source::Source, crate::trajectory::types::RenderUnit, crate::trajectory::types::Trajectory, crate::trajectory::types::MotionInterval, crate::trajectory::types::TrajectoryShape)))]
+    components(schemas(crate::source::Source)))]
 pub struct ApiDoc;
 
 pub fn router(state: AppState) -> OpenApiRouter {

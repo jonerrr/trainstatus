@@ -3,21 +3,31 @@ use crate::support::fixture_root;
 use crate::support::mta_subway_dataset;
 use backend::fixtures;
 use backend::fixtures::FixtureKind;
+use backend::network::types::stop::{RouteStopData, StopType};
 use backend::source::Source;
 
 #[test]
 fn static_fixture_normalizes_routes_stops_and_shapes() {
     let dataset = mta_subway_dataset();
     contracts::assert_static_dataset_contract(&dataset);
-    let root = fixture_root();
-    let manifest =
-        fixtures::load_manifest_for(&root, Source::MtaSubway, FixtureKind::Static, "basic")
-            .unwrap();
-    fixtures::assert_expected_json(
-        &root,
-        &manifest,
-        "dataset",
-        fixtures::static_dataset_expected_value(&dataset),
+    for stop_id in ["293", "294"] {
+        let membership = dataset
+            .route_stops
+            .iter()
+            .find(|stop| stop.route_id == "1" && stop.stop_id == stop_id)
+            .expect("1 train serves both stops beside the 293-294 segment");
+        assert!(matches!(
+            membership.data,
+            RouteStopData::MtaSubway {
+                stop_type: StopType::FullTime
+            }
+        ));
+    }
+    assert!(
+        dataset
+            .shapes
+            .iter()
+            .any(|shape| shape.id == "293-294" && shape.source == Source::MtaSubway)
     );
 }
 

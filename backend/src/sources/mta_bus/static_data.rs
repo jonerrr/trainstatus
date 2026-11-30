@@ -2,7 +2,6 @@ use crate::network::dataset::NetworkDataset;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
-    time::Duration,
 };
 
 use anyhow::{Context, ensure};
@@ -13,6 +12,10 @@ use proj4rs::Proj;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::integrations::valhalla::ValhallaManager;
+use crate::integrations::{
+    http,
+    provider::{Input, Inputs},
+};
 use crate::mta_oba_api_key;
 use crate::network::types::route::MtaBusDirection;
 use crate::network::types::route::MtaBusRouteData;
@@ -34,6 +37,7 @@ use crate::trajectory::geometry::project_linestring_wgs84_to_epsg;
 use crate::trajectory::geometry::project_point_onto_line;
 use crate::trajectory::geometry::project_point_wgs84_to_epsg;
 use crate::trajectory::types::source_projected_epsg_code;
+use crate::utils::clock::Clock;
 
 const BUS_INFRASTRUCTURE_URL: &str = concat!(
     env!("MTA_API_URL"),
@@ -181,16 +185,14 @@ impl StaticAdapter for MtaBusStatic {
         Source::MtaBus
     }
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(60 * 60 * 24 * 3) // 3 days
+    async fn collect(&self, inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
+        collect(inputs).await
     }
+}
 
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
-        let client = crate::integrations::http::static_data();
-        let (infra, oba) =
-            tokio::try_join!(fetch_infrastructure(client), fetch_oba_static(client))?;
-        build_static_dataset(infra, oba)
-    }
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
+    let (infra, oba) = tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
+    build_static_dataset(infra, oba)
 }
 
 fn build_static_dataset(
@@ -383,9 +385,9 @@ fn build_static_dataset(
         }
     }
 
-    // A route's two directions each start their own sequence at 0, and the
-    // primary key collapses them into one row per (route, stop), so take the
-    // earliest position across every shape serving the stop.
+    // A route's directions each start their own sequence at 0. The route/stop
+    // aggregate combines directions, so take the earliest position across
+    // every shape serving the stop.
     for ((_, stop_id), route_stop) in route_stop_map.iter_mut() {
         let RouteStopData::MtaBus { shape_ids, .. } = &route_stop.data else {
             continue;
@@ -407,7 +409,6 @@ fn build_static_dataset(
             id: shape_id,
             source: Source::MtaBus,
             geom: geom.into(),
-            data: serde_json::Value::Null,
         })
         .collect();
     shapes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -537,8 +538,8 @@ pub fn build_static_dataset_from_fixtures(
 }
 
 async fn fetch_oba<T: DeserializeOwned>(
-    client: &reqwest::Client,
-    method: &str,
+    inputs: Inputs<'_>,
+    method: &'static str,
     id: &str,
 ) -> anyhow::Result<T> {
     let mut url = reqwest::Url::parse("https://bustime.mta.info/api/where/")?;
@@ -547,15 +548,19 @@ async fn fetch_oba<T: DeserializeOwned>(
         .pop_if_empty()
         .push(method)
         .push(&format!("{id}.json"));
-    let response: ObaResponse<T> = crate::integrations::http::fetch(
-        client.get(url).query(&[
-            ("key", mta_oba_api_key()),
-            ("version", "2"),
-            ("includePolylines", "false"),
-        ]),
-        |response| async move { response.error_for_status()?.json().await },
-    )
-    .await?;
+    let response: ObaResponse<T> = inputs
+        .json(
+            Input::keyed(method, id),
+            || {
+                http::static_data().get(url).query(&[
+                    ("key", mta_oba_api_key()),
+                    ("version", "2"),
+                    ("includePolylines", "false"),
+                ])
+            },
+            true,
+        )
+        .await?;
     ensure!(
         response.code == 200,
         "OBA {method} {id} returned code {}",
@@ -564,16 +569,16 @@ async fn fetch_oba<T: DeserializeOwned>(
     Ok(response.data)
 }
 
-async fn fetch_oba_static(client: &reqwest::Client) -> anyhow::Result<ObaStaticData> {
+async fn fetch_oba_static(inputs: Inputs<'_>) -> anyhow::Result<ObaStaticData> {
     let mut routes = Vec::new();
     for agency in AGENCIES {
-        let response: ObaRouteList = fetch_oba(client, "routes-for-agency", agency).await?;
+        let response: ObaRouteList = fetch_oba(inputs, "routes-for-agency", agency).await?;
         routes.extend(response.list);
     }
     let route_ids: Vec<_> = routes.iter().map(|route| route.id.clone()).collect();
     let stops_by_route = stream::iter(route_ids)
         .map(|id| async move {
-            let stops: ObaStopsEntry = fetch_oba(client, "stops-for-route", &id).await?;
+            let stops: ObaStopsEntry = fetch_oba(inputs, "stops-for-route", &id).await?;
             Ok::<_, anyhow::Error>((id, stops.entry))
         })
         .buffer_unordered(4)
@@ -585,28 +590,15 @@ async fn fetch_oba_static(client: &reqwest::Client) -> anyhow::Result<ObaStaticD
     })
 }
 
-async fn fetch_infrastructure(client: &reqwest::Client) -> anyhow::Result<HeliumBusInfrastructure> {
-    crate::integrations::http::fetch(client.get(BUS_INFRASTRUCTURE_URL), |response| async move {
-        response.error_for_status()?.json().await
-    })
-    .await
-    .context("Failed to fetch bus infrastructure")
-}
-
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let client = crate::integrations::http::static_data();
-    let (infrastructure, oba) =
-        tokio::try_join!(fetch_infrastructure(client), fetch_oba_static(client))?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert(
-        "infrastructure.json".to_string(),
-        serde_json::to_value(infrastructure)?,
-    );
-    fixtures.insert("oba.json".to_string(), serde_json::to_value(oba)?);
-
-    Ok(fixtures)
+async fn fetch_infrastructure(inputs: Inputs<'_>) -> anyhow::Result<HeliumBusInfrastructure> {
+    inputs
+        .json(
+            Input::new("infrastructure"),
+            || http::static_data().get(BUS_INFRASTRUCTURE_URL),
+            true,
+        )
+        .await
+        .context("Failed to fetch bus infrastructure")
 }
 
 #[cfg(test)]

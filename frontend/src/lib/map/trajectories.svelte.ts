@@ -2,19 +2,19 @@
    snapshots through native state; their private working maps are not reactive. */
 import { onDestroy, untrack } from 'svelte';
 
-import type { Source } from '#lib/client/index.js';
+import type { ShapesResponse, Source, Trajectories } from '#lib/client/index.js';
 import { toError } from '#lib/data/resource.svelte.js';
 import { getTransitData, type TrackedUpdate } from '#lib/data/store.svelte.js';
 import { sourceConfig } from '#lib/sources.js';
 
-import { renderUnitTableFromIPC, type RenderUnitTable } from './trajectory';
+import { decodeTrajectories, type RenderUnitTable, type TrajectoryShape } from './trajectory';
 
 const FIRST_RETRY_MS = 5_000;
+const SHAPE_BATCH_SIZE = 200;
 
 export interface TrajectoryQuery {
 	sources: readonly Source[];
 	at: number | undefined;
-	refreshInterval?: number;
 }
 export interface TrajectorySnapshot {
 	tables: ReadonlyMap<Source, RenderUnitTable>;
@@ -29,17 +29,20 @@ export function watchTrajectories(
 ) {
 	const tables = new Map<Source, RenderUnitTable>();
 	const pollers = new Map<Source, ReturnType<typeof watchSource>>();
+	const shapeCaches = new Map<Source, Map<string, TrajectoryShape>>();
 	let destroyed = false;
 	const publish = () => onchange({ tables: new Map(tables) });
+
+	function shapeCacheFor(source: Source) {
+		let cache = shapeCaches.get(source);
+		if (!cache) shapeCaches.set(source, (cache = new Map()));
+		return cache;
+	}
 
 	function update(next: TrajectoryQuery) {
 		if (destroyed) return;
 		for (const [source, poller] of pollers) {
-			if (
-				!next.sources.includes(source) ||
-				poller.at !== next.at ||
-				poller.refreshMs !== (next.refreshInterval ?? sourceConfig[source].refreshMs)
-			) {
+			if (!next.sources.includes(source) || poller.at !== next.at) {
 				poller.destroy();
 				pollers.delete(source);
 				tables.delete(source);
@@ -52,7 +55,8 @@ export function watchTrajectories(
 				watchSource(
 					source,
 					next.at,
-					next.refreshInterval ?? sourceConfig[source].refreshMs,
+					sourceConfig[source].refreshMs,
+					shapeCacheFor(source),
 					(table) => {
 						tables.set(source, table);
 						publish();
@@ -67,9 +71,6 @@ export function watchTrajectories(
 	update(query);
 	return {
 		update,
-		async refresh() {
-			await Promise.all([...pollers.values()].map((poller) => poller.load()));
-		},
 		destroy() {
 			destroyed = true;
 			for (const poller of pollers.values()) poller.destroy();
@@ -82,6 +83,7 @@ function watchSource(
 	source: Source,
 	at: number | undefined,
 	refreshMs: number,
+	shapeCache: Map<string, TrajectoryShape>,
 	onchange: (table: RenderUnitTable) => void,
 	fetcher: typeof fetch,
 	track?: (update: TrackedUpdate) => () => void
@@ -90,6 +92,7 @@ function watchSource(
 	const url = `/api/v1/trajectories/${source}${at === undefined ? '' : `?at=${at}`}`;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let failures = 0;
+	let etag: string | null = null;
 	let inFlight: Promise<void> | undefined;
 	// The shared status reads this on its next tick.
 	const update = {
@@ -107,28 +110,71 @@ function watchSource(
 			void load();
 		}
 	};
+
+	async function ensureShapes(keys: readonly string[], signal: AbortSignal) {
+		const missing = keys.filter((key) => !shapeCache.has(key));
+		for (let i = 0; i < missing.length; i += SHAPE_BATCH_SIZE) {
+			const chunk = missing.slice(i, i + SHAPE_BATCH_SIZE);
+			const params = new URLSearchParams({ keys: chunk.join(',') });
+			const res = await fetcher(`/api/v1/shapes/${source}?${params}`, { signal });
+			if (!res.ok) throw new Error(`Shape service returned ${res.status}`);
+			const body = (await res.json()) as ShapesResponse;
+			for (const [key, shape] of Object.entries(body.shapes)) {
+				shapeCache.set(key, {
+					key,
+					coords: shape.coords,
+					distancesM: shape.distances_m
+				});
+			}
+			const unresolved = chunk.filter((key) => !shapeCache.has(key));
+			if (unresolved.length) {
+				throw new Error(`Shape service omitted ${unresolved.length} requested shapes`);
+			}
+		}
+	}
+
 	async function request() {
 		let decoding = false;
 		try {
+			const signal = AbortSignal.any([
+				controller.signal,
+				AbortSignal.timeout(at === undefined ? 15_000 : 60_000)
+			]);
+			const headers = at === undefined && etag ? { 'if-none-match': etag } : undefined;
 			const response = await fetcher(url, {
-				signal: AbortSignal.any([
-					controller.signal,
-					AbortSignal.timeout(at === undefined ? 15_000 : 60_000)
-				]),
-				cache: 'no-store'
+				signal,
+				cache: at === undefined || failures > 0 ? 'no-cache' : undefined,
+				headers
 			});
+			if (response.status === 304) {
+				if (controller.signal.aborted) return;
+				failures = 0;
+				update.error = null;
+				update.fatal = false;
+				update.fetchedAt = Date.now();
+				if (at === undefined) schedule(refreshMs);
+				return;
+			}
 			if (!response.ok) throw new Error(`Trajectory service returned ${response.status}`);
-			const bytes = await response.arrayBuffer();
-			if (controller.signal.aborted) return;
+			const nextEtag = response.headers.get('etag');
 			decoding = true;
-			const table = renderUnitTableFromIPC(bytes);
+			const body = (await response.json()) as Trajectories;
+			if (controller.signal.aborted) return;
+			const missingBefore = body.shapes.some((key) => !shapeCache.has(key));
+			if (missingBefore) {
+				decoding = false;
+				await ensureShapes(body.shapes, signal);
+				if (controller.signal.aborted) return;
+				decoding = true;
+			}
+			const table = decodeTrajectories(body, shapeCache);
+			etag = nextEtag;
 			failures = 0;
 			update.error = null;
 			update.fatal = false;
 			update.fetchedAt = Date.now();
-			const committedAt = response.headers.get('x-source-updated-at');
 			update.sourceUpdatedAt =
-				at === undefined && committedAt !== null ? Number(committedAt) * 1000 : null;
+				at === undefined && body.updated_at != null ? body.updated_at * 1000 : null;
 			if (at === undefined) schedule(refreshMs);
 			onchange(table);
 		} catch (error) {
@@ -136,7 +182,7 @@ function watchSource(
 			failures++;
 			update.error = toError(error);
 			update.fatal = decoding;
-			// A failed historical read (often database overload) waits for the shared Retry control.
+			// A failed historical read waits for the shared Retry control.
 			if (at === undefined) schedule(Math.min(refreshMs, FIRST_RETRY_MS * 2 ** (failures - 1)));
 		}
 	}
@@ -158,8 +204,6 @@ function watchSource(
 	void load();
 	return {
 		at,
-		refreshMs,
-		load,
 		destroy() {
 			controller.abort();
 			clearTimeout(timer);

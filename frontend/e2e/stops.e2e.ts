@@ -53,8 +53,7 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 	const items = page.locator('main .list-item');
 	await expect.poll(() => items.count()).toBeGreaterThan(1);
 	const viewport = page.locator('main .overflow-y-auto');
-	const names = items.locator('.text-lg');
-	await expect(names.first()).toHaveText(stops[0].name);
+	await expect(items.first()).toContainText(stops[0].name);
 
 	await page.getByRole('searchbox').fill(query);
 	await expect(items).toHaveCount(1);
@@ -62,7 +61,7 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 
 	await page.getByRole('button', { name: 'Clear search' }).click();
 	await expect.poll(() => items.count()).toBeGreaterThan(1);
-	await expect(names.first()).toHaveText(stops[0].name);
+	await expect(items.first()).toContainText(stops[0].name);
 
 	const stop = stops.find(
 		(candidate) =>
@@ -73,27 +72,27 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 
 	await page.getByRole('searchbox').fill(stop.id);
 	await expect.poll(() => items.count()).toBeGreaterThan(0);
-	if ((await items.count()) > 1) await expect(names.first()).not.toHaveText(stop.name);
+	if ((await items.count()) > 1) await expect(items.first()).not.toContainText(stop.name);
 	await expect
 		.poll(async () => {
 			await viewport.evaluate((element) => {
 				element.scrollTo({ top: element.scrollHeight, behavior: 'instant' });
 			});
-			return (await names.last().textContent())?.trim();
+			return (await items.last().textContent())?.includes(stop.name) ?? false;
 		})
-		.toBe(stop.name);
+		.toBe(true);
 	await items.last().locator('button').first().click();
 	await expect.poll(() => new URL(page.url()).searchParams.get('s')).toBe(stop.id);
 	await page.getByRole('button', { name: 'Close modal' }).click();
 	await page.getByRole('button', { name: 'Clear search' }).click();
 	await viewport.evaluate((element) => element.scrollTo({ top: 0, behavior: 'instant' }));
-	await expect(names.first()).toHaveText(stops[0].name);
+	await expect(items.first()).toContainText(stops[0].name);
 
 	await page.getByRole('searchbox').fill(route[0]);
-	await expect(names.first()).toHaveText(routeStops[0].name);
-	const expectedNames = new Set(routeStops.map((stop) => stop.name));
-	for (const name of await names.allTextContents()) {
-		expect(expectedNames.has(name.trim())).toBe(true);
+	await expect(items.first()).toContainText(routeStops[0].name);
+	const expectedNames = routeStops.map((stop) => stop.name);
+	for (const row of await items.allTextContents()) {
+		expect(expectedNames.some((name) => row.includes(name))).toBe(true);
 	}
 
 	// Only viewport rows plus overscan are mounted. Reach the final stop by scrolling.
@@ -102,11 +101,11 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 			await viewport.evaluate((element) => {
 				element.scrollTo({ top: element.scrollHeight, behavior: 'instant' });
 			});
-			return (await names.last().textContent())?.trim();
+			return (await items.last().textContent())?.includes(routeStops.at(-1)!.name) ?? false;
 		})
-		.toBe(routeStops.at(-1)!.name);
-	for (const name of await names.allTextContents()) {
-		expect(expectedNames.has(name.trim())).toBe(true);
+		.toBe(true);
+	for (const row of await items.allTextContents()) {
+		expect(expectedNames.some((name) => row.includes(name))).toBe(true);
 	}
 	await items.last().locator('button').first().click();
 	await expect.poll(() => new URL(page.url()).searchParams.get('s')).toBe(routeStops.at(-1)!.id);

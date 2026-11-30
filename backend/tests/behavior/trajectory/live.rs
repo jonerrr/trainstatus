@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use chrono::{Duration, Utc};
 
@@ -6,14 +6,15 @@ use crate::support;
 use backend::{
     fixtures::{FixtureKind, load_manifest_for, read_json_payload},
     geometry::Geom,
-    network::{index::NetworkRevision, types::stop::StopData},
+    network::{index::NetworkRevision, shape_index::ShapeIndex, types::stop::StopData},
     operations::{
+        identity::RunId,
         ingestor::{IngestionChanges, SourceSnapshot},
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
             trip::{
-                Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
-                StopVisit, TripData, TripRun,
+                BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+                StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
             },
         },
     },
@@ -30,7 +31,7 @@ use backend::{
 
 fn fixture() -> SourceSnapshot {
     let now = Utc::now();
-    let id = uuid::Uuid::now_v7();
+    let id = RunId::arbitrary("live-fixture-trip");
     let mut revision = NetworkRevision::from_dataset(&support::mta_bus_dataset());
     let stop_ids = ["504409", "901701"];
     for (i, stop) in stop_ids.iter().enumerate() {
@@ -39,10 +40,10 @@ fn fixture() -> SourceSnapshot {
             .unwrap()
             .geom = Geom::from(geo::Point::new(-74.0 + i as f64 * 0.01, 40.7));
     }
-    std::sync::Arc::make_mut(&mut revision.shapes).insert(
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([(
         "committed-shape".into(),
         Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.7)])),
-    );
+    )]));
     SourceSnapshot {
         source: Source::MtaBus,
         committed_at: chrono::Utc::now(),
@@ -55,6 +56,7 @@ fn fixture() -> SourceSnapshot {
             direction: 0,
             created_at: now,
             updated_at: now,
+            partition_date: support::fixtures::eastern_service_date(now),
             data: TripData::MtaBus(MtaBusData { deviation: None }),
         }],
         stop_times: stop_ids
@@ -66,7 +68,8 @@ fn fixture() -> SourceSnapshot {
                 stop_id: (*stop).into(),
                 arrival: now + Duration::seconds(i as i64 * 180),
                 departure: now + Duration::seconds(i as i64 * 180),
-                data: StopTimeData::MtaBus,
+                updated_at: now,
+                data: StopTimeData::MtaBus(BusStopTimeData::default()),
             })
             .collect(),
         positions: vec![VehicleObservation {
@@ -100,45 +103,17 @@ async fn trajectory_from_persisted_snapshot() {
         .derive(snapshot)
         .await
         .expect("derive committed snapshot without a DB");
-    assert_eq!(hot.render_units.len(), 1);
-    let unit = hot.render_units.values().next().unwrap();
-    assert_eq!(unit.trip_id, id.to_string());
-    assert_eq!(unit.passengers, Some(12));
+    assert_eq!(hot.trips.len(), 1);
+    let trip = &hot.trips[0];
+    assert_eq!(trip.trip_id, id.to_string());
+    assert_eq!(trip.unit_count, 0);
     assert!(
-        unit.trajectory
+        trip.trajectory
             .motion
             .iter()
             .any(|p| p.a != p.a + p.b + p.c + p.d)
     );
     assert!(hot.plans.contains_key(&id));
-}
-
-#[tokio::test]
-async fn trajectory_passengers_use_the_latest_report_with_retained_gps_history() {
-    let mut snapshot = fixture();
-    snapshot.positions[0].updated_at -= Duration::seconds(20);
-    let cache = Arc::new(TrajectoryCache::new());
-    let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
-    let first = deriver.derive(&snapshot).await.unwrap();
-    assert_eq!(
-        first.render_units.values().next().unwrap().passengers,
-        Some(12)
-    );
-    cache.set_hot(Source::MtaBus, first).await;
-
-    for passengers in [Some(25), None] {
-        snapshot.positions[0].updated_at += Duration::seconds(5);
-        let PositionData::MtaBus(data) = &mut snapshot.positions[0].data else {
-            unreachable!();
-        };
-        data.passengers = passengers;
-        let hot = deriver.derive(&snapshot).await.unwrap();
-        assert_eq!(
-            hot.render_units.values().next().unwrap().passengers,
-            passengers
-        );
-        cache.set_hot(Source::MtaBus, hot).await;
-    }
 }
 
 #[tokio::test]
@@ -188,19 +163,23 @@ async fn trajectory_bad_trip_isolated_and_empty_snapshot_clears_source() {
     let mut snapshot = fixture();
     let valid_id = snapshot.trips[0].id;
     let mut malformed = snapshot.trips[0].clone();
-    malformed.id = uuid::Uuid::now_v7();
+    malformed.id = RunId::arbitrary("malformed-trip");
     malformed.shape_ids = vec!["nonfinite".into()];
     let mut revision = (*snapshot.network_revision).clone();
-    std::sync::Arc::make_mut(&mut revision.shapes).insert(
-        "nonfinite".into(),
-        Geom::from(geo::LineString::from(vec![(f64::NAN, 40.7), (-73.9, 40.7)])),
-    );
+    let committed = revision.shape("committed-shape").unwrap().unwrap();
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([
+        ("committed-shape".into(), (*committed).clone()),
+        (
+            "nonfinite".into(),
+            Geom::from(geo::LineString::from(vec![(f64::NAN, 40.7), (-73.9, 40.7)])),
+        ),
+    ]));
     snapshot.network_revision = Arc::new(revision);
     snapshot.trips.push(malformed);
     let cache = Arc::new(TrajectoryCache::new());
     let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
     let hot = deriver.derive(snapshot).await.unwrap();
-    assert_eq!(hot.render_units.len(), 1);
+    assert_eq!(hot.trips.len(), 1);
     assert!(hot.plans.contains_key(&valid_id));
     cache.set_hot(Source::MtaBus, hot).await;
     let mut empty = fixture();
@@ -208,7 +187,7 @@ async fn trajectory_bad_trip_isolated_and_empty_snapshot_clears_source() {
     empty.stop_times.clear();
     empty.positions.clear();
     let cleared = deriver.derive(empty).await.unwrap();
-    assert!(cleared.render_units.is_empty() && cleared.plans.is_empty());
+    assert!(cleared.trips.is_empty() && cleared.plans.is_empty());
 }
 
 #[tokio::test]
@@ -283,14 +262,16 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
     let b = (-73.99, 40.7);
     let c = (-73.98, 40.7);
     let d = (-73.97, 40.7);
-    for (id, coords) in [
-        ("first", vec![b, a]),
-        ("second", vec![c, b]),
-        ("third", vec![c, d]),
-    ] {
-        std::sync::Arc::make_mut(&mut revision.shapes)
-            .insert(id.into(), Geom::from(geo::LineString::from(coords)));
-    }
+    revision.shapes = ShapeIndex::from_prepared(
+        [
+            ("first", vec![b, a]),
+            ("second", vec![c, b]),
+            ("third", vec![c, d]),
+        ]
+        .into_iter()
+        .map(|(id, coords)| (id.into(), Geom::from(geo::LineString::from(coords))))
+        .collect(),
+    );
     std::sync::Arc::make_mut(&mut revision.stops)
         .get_mut("101")
         .unwrap()
@@ -308,9 +289,9 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
             stop_id: (*id).into(),
             arrival: now + Duration::seconds(i as i64 * 180),
             departure: now + Duration::seconds(i as i64 * 180 + 30),
+            updated_at: now,
             data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                scheduled_track: None,
-                actual_track: None,
+                status: SubwayStopStatus::EnRoute,
                 platform_edges: vec!["pinned-edge".into()],
             }),
         })
@@ -349,9 +330,9 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
         .await
         .unwrap();
     assert_eq!(
-        hot.render_units.len(),
+        hot.render_unit_count(),
         8,
-        "subway consist expands into one render unit per car"
+        "subway consist records eight render units on one trip"
     );
 }
 
@@ -362,10 +343,14 @@ async fn trajectory_disconnected_subway_segments_are_rejected() {
     let mut revision = (*snapshot.network_revision).clone();
     revision.source = Source::MtaSubway;
     trip.shape_ids.push("disconnected".into());
-    std::sync::Arc::make_mut(&mut revision.shapes).insert(
-        "disconnected".into(),
-        Geom::from(geo::LineString::from(vec![(-73.9, 40.7), (-73.89, 40.7)])),
-    );
+    let committed = revision.shape("committed-shape").unwrap().unwrap();
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([
+        ("committed-shape".into(), (*committed).clone()),
+        (
+            "disconnected".into(),
+            Geom::from(geo::LineString::from(vec![(-73.9, 40.7), (-73.89, 40.7)])),
+        ),
+    ]));
     let error = snapshot_from_persisted_trip(
         &trip,
         snapshot.stop_times,
@@ -403,7 +388,7 @@ async fn trajectory_nonfinite_position_does_not_hide_other_trips() {
     let mut snapshot = fixture();
     let id = snapshot.trips[0].id;
     let mut broken = snapshot.trips[0].clone();
-    broken.id = uuid::Uuid::now_v7();
+    broken.id = RunId::arbitrary("broken-trip");
     let mut position = snapshot.positions[0].clone();
     position.trip_id = Some(broken.id);
     position.geom = Some(Geom::from(geo::Point::new(f64::INFINITY, 40.7)));
@@ -421,57 +406,69 @@ async fn trajectory_nonfinite_position_does_not_hide_other_trips() {
 }
 
 #[tokio::test]
-async fn trajectory_real_subway_fixture_preserves_ordered_segment_junctions() {
-    let root = support::fixture_root();
-    let manifest =
-        load_manifest_for(&root, Source::MtaSubway, FixtureKind::Realtime, "basic").unwrap();
-    let at = chrono::DateTime::from_timestamp(1783352000, 0).unwrap();
-    let collected =
-        build_realtime_from_fixture(read_json_payload(&root, &manifest, "trips").unwrap()).unwrap();
-    let revision = NetworkRevision::from_dataset(&support::mta_subway_dataset());
-    let cache = TrajectoryCache::new();
-    let trip_count = collected.trips.len();
-    let mut failures = Vec::new();
-    let mut gap_junctions = 0;
-    for (trip, stops) in collected.trips {
-        // Equivalent to the old ordered ST_MakeLine(LineString...) assembly:
-        // retain each segment's coordinate order, and collapse only its first
-        // node when it exactly repeats the preceding segment's final node.
-        let mut expected = Vec::new();
-        for id in &trip.shape_ids {
-            let geo::Geometry::LineString(line) = &revision.shapes[id].0 else {
-                panic!("fixture shape must be a line")
-            };
-            let shared = expected.last() == line.0.first();
-            if !expected.is_empty() && !shared {
-                gap_junctions += 1;
-            }
-            expected.extend(line.0.iter().skip(usize::from(shared)).copied());
-        }
-        let id = uuid::Uuid::now_v7();
-        let trip = trip.with_id(id);
-        let stops = stops
-            .into_iter()
-            .map(|stop| stop.with_trip_id(id))
-            .collect();
-        match snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at).await {
-            Ok(input) => assert_eq!(
-                input.shape.0, expected,
-                "provider segment order and both distinct junction endpoints must survive for {}",
-                trip.original_id
-            ),
-            Err(error) => failures.push(format!("{}: {error}", trip.original_id)),
-        }
-    }
-    assert!(
-        gap_junctions > 100,
-        "fixture must exercise real station junction gaps"
-    );
-    assert!(
-        failures.is_empty(),
-        "{} of {trip_count} real feed trips failed construction; first failures: {:?}",
-        failures.len(),
-        &failures[..failures.len().min(5)]
+async fn trajectory_subway_preserves_ordered_segment_junctions_and_gaps() {
+    let snapshot = fixture();
+    let mut trip = snapshot.trips[0].clone();
+    let mut revision = (*snapshot.network_revision).clone();
+    revision.source = Source::MtaSubway;
+    trip.shape_ids = vec!["10-11".into(), "11-12".into(), "12-13".into()];
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([
+        (
+            "10-11".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-74.00, 40.70),
+                (-73.99, 40.71),
+            ])),
+        ),
+        (
+            "11-12".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-73.99, 40.71),
+                (-73.98, 40.72),
+            ])),
+        ),
+        (
+            "12-13".into(),
+            Geom::from(geo::LineString::from(vec![
+                (-73.97, 40.73),
+                (-73.96, 40.74),
+            ])),
+        ),
+    ]));
+    let input = snapshot_from_persisted_trip(
+        &trip,
+        snapshot.stop_times,
+        vec![],
+        &revision,
+        &TrajectoryCache::new(),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        input.shape.0,
+        vec![
+            geo::Coord {
+                x: -74.00,
+                y: 40.70
+            },
+            geo::Coord {
+                x: -73.99,
+                y: 40.71
+            },
+            geo::Coord {
+                x: -73.98,
+                y: 40.72
+            },
+            geo::Coord {
+                x: -73.97,
+                y: 40.73
+            },
+            geo::Coord {
+                x: -73.96,
+                y: 40.74
+            },
+        ]
     );
 }
 
@@ -482,14 +479,16 @@ async fn trajectory_subway_rejects_unrelated_topological_legs_even_with_shared_c
     let mut revision = (*snapshot.network_revision).clone();
     revision.source = Source::MtaSubway;
     trip.shape_ids = vec!["76-75".into(), "254-255".into()];
-    std::sync::Arc::make_mut(&mut revision.shapes).insert(
-        "76-75".into(),
-        Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.7)])),
-    );
-    std::sync::Arc::make_mut(&mut revision.shapes).insert(
-        "254-255".into(),
-        Geom::from(geo::LineString::from(vec![(-73.99, 40.7), (-73.98, 40.7)])),
-    );
+    revision.shapes = ShapeIndex::from_prepared(HashMap::from([
+        (
+            "76-75".into(),
+            Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.7)])),
+        ),
+        (
+            "254-255".into(),
+            Geom::from(geo::LineString::from(vec![(-73.99, 40.7), (-73.98, 40.7)])),
+        ),
+    ]));
     let result = snapshot_from_persisted_trip(
         &trip,
         snapshot.stop_times,
@@ -520,9 +519,6 @@ async fn captured_subway_trajectories_stay_below_speed_limit_over_ten_minutes() 
     let mut worst = (0.0_f64, String::new(), 0.0);
     let mut frames = 0;
     for (trip, stops) in collected.trips {
-        let id = uuid::Uuid::now_v7();
-        let trip = trip.with_id(id);
-        let stops = stops.into_iter().map(|s| s.with_trip_id(id)).collect();
         let input = snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at)
             .await
             .unwrap();

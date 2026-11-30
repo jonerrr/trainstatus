@@ -87,7 +87,7 @@ test.each(['mta_subway', 'mta_bus', 'njt_bus'] as const)(
 			fixture.service.routes['4'] = {
 				trips: [],
 				stops: [],
-				calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+				calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 			};
 			fail = false;
 			vi.mocked(Date.now).mockReturnValue(chartNow + 43_000);
@@ -179,6 +179,8 @@ test.each(['mta_subway', 'mta_bus', 'njt_bus'] as const)(
 				...fixture.service.routes['4'].trips[0],
 				id: 'new-trip'
 			});
+			const offsets = fixture.service.routes['4'].calls.call_offsets;
+			offsets.push(offsets[offsets.length - 1]);
 			fail = false;
 			await retry.click();
 			await expect.poll(() => serviceRequests).toBe(3);
@@ -186,6 +188,7 @@ test.each(['mta_subway', 'mta_bus', 'njt_bus'] as const)(
 			expect(tripPins.current).toEqual(saved);
 
 			fixture.service.routes['4'].trips.pop();
+			offsets.pop();
 			vi.mocked(Date.now).mockReturnValue(chartNow + 31_000);
 			document.dispatchEvent(new Event('visibilitychange'));
 			const expected = { ...saved, [source]: saved[source].filter((pin) => pin !== key) };

@@ -32,11 +32,11 @@ export interface DepartureOption extends BoardingOption {
 	next?: DepartureOption;
 }
 
-export const stopKey = (stop: CatalogStop) => JSON.stringify([stop.data.source, stop.id]);
-export const serviceKey = (source: Source, route: string, direction: number | null) =>
+const stopKey = (stop: CatalogStop) => JSON.stringify([stop.data.source, stop.id]);
+const serviceKey = (source: Source, route: string, direction: number | null) =>
 	JSON.stringify([source, route, direction]);
 
-export function boardable(stop: CatalogStop) {
+function boardable(stop: CatalogStop) {
 	return stop.routes.length > 0 && (stop.data.source !== 'mta_bus' || stop.data.is_boardable);
 }
 
@@ -76,7 +76,7 @@ function memberships(stop: CatalogStop, catalog: CatalogData) {
 const compareStop = (a: BoardingStop, b: BoardingStop) =>
 	a.distanceM - b.distanceM || stopKey(a.stop).localeCompare(stopKey(b.stop));
 
-export function compareOptions(a: BoardingOption, b: BoardingOption) {
+function compareOptions(a: BoardingOption, b: BoardingOption) {
 	return (
 		compareStop(a.stops[0], b.stops[0]) ||
 		a.route.id.localeCompare(b.route.id, undefined, { numeric: true }) ||
@@ -149,7 +149,7 @@ export function boardingOptions(
 	return [...grouped.values()].sort(compareOptions);
 }
 
-export function optionStops(option: BoardingOption): BoardingStop[] {
+function optionStops(option: BoardingOption): BoardingStop[] {
 	return [
 		...new Map(
 			[...option.stops, ...option.unknownStops].sort(compareStop).map((s) => [stopKey(s.stop), s])
@@ -210,7 +210,7 @@ export function departureOptions(
 	});
 }
 
-export function compareDepartures(a: DepartureOption, b: DepartureOption) {
+function compareDepartures(a: DepartureOption, b: DepartureOption) {
 	const time = a.call.departure - b.call.departure;
 	return (
 		time ||

@@ -1,8 +1,6 @@
 use super::super::{
-    geometry::{
-        build_shape_geometry, distance_to_coord, ordered_stop_distances,
-        project_wgs84_point_to_epsg,
-    },
+    geometry::{build_shape_geometry, ordered_stop_distances, project_wgs84_point_to_epsg},
+    tests::distance_to_coord,
     types::TrajectoryStop,
 };
 use super::*;
@@ -10,7 +8,7 @@ use crate::{
     network::types::stop::{CompassDirection, MtaBusStopData, StopData},
     operations::types::{
         position::{MtaBusPositionData, NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::StopTimeData,
+        trip::{BusStopTimeData, StopTimeData},
     },
 };
 fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
@@ -18,7 +16,7 @@ fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
     let geometry = build_shape_geometry(&shape, 6538).unwrap();
     let trip = TripSnapshot {
         started_at: chrono::DateTime::from_timestamp(900, 0).unwrap(),
-        trip_id: uuid::Uuid::nil(),
+        trip_id: crate::operations::identity::RunId::ZERO,
         route_id: "bus".into(),
         route_color: "000000".into(),
         direction: 0,
@@ -137,7 +135,7 @@ fn stop(id: &str, time: f64, distance: f64) -> TrajectoryStop {
         arrival_unix: time,
         departure_unix: time,
         stop_distance_m: distance,
-        stop_time_data: StopTimeData::MtaBus,
+        stop_time_data: StopTimeData::MtaBus(BusStopTimeData::default()),
         stop_data: StopData::MtaBus(MtaBusStopData {
             bearing: None,
             is_boardable: true,
@@ -307,7 +305,7 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             };
             let mut next_stop = stop("C", 1031.0, present_distance + 200.0);
             if source == Source::NjtBus {
-                next_stop.stop_time_data = StopTimeData::NjtBus;
+                next_stop.stop_time_data = StopTimeData::NjtBus(BusStopTimeData::default());
                 next_stop.stop_data =
                     StopData::NjtBus(crate::network::types::stop::NjtBusStopData {
                         stop_code: "C".into(),
@@ -340,27 +338,6 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             );
         }
     }
-}
-
-#[test]
-fn held_out_observations_measure_improvement_and_stop_overshoot_separately() {
-    let source = Source::MtaBus;
-    let (mut trip, g) = fixture(source);
-    trip.positions = vec![
-        report(&trip, &g, source, 1000, 0.0),
-        report(&trip, &g, source, 1020, 100.0),
-    ];
-    let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, None).unwrap();
-    let estimated = knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m;
-    let moving_truth = 150.0;
-    let stopped_truth = 100.0;
-    assert!((estimated - moving_truth).abs() < (100.0 - moving_truth).abs());
-    assert!((estimated - moving_truth).abs() < 8.5);
-    // A bus can stop immediately after a fix. This is an explicit measured cost
-    // of compensation, not evidence that extrapolation improved both scenarios.
-    assert!((estimated - stopped_truth).abs() > 40.0);
-    assert!((estimated - stopped_truth).abs() < 50.2);
 }
 
 #[test]

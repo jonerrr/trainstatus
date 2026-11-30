@@ -31,7 +31,7 @@ export function fixtureFetcher(fixture: TransitFixture): typeof fetch {
 			const empty: RouteService = {
 				trips: [],
 				stops: [],
-				calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+				calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 			};
 			const routes = ids
 				? Object.fromEntries(ids.map((id) => [id, service.routes[id] ?? empty]))
