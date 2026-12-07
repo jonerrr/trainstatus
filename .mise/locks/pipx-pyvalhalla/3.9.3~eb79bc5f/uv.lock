@@ -1,0 +1,29 @@
+version = 1
+revision = 5
+requires-python = ">=3.9.0"
+
+[options]
+exclude-newer = "2026-12-06T05:48:17.562893542Z"
+
+[[package]]
+name = "mise-pypi-tool-environment"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "pyvalhalla" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pyvalhalla", specifier = "==3.9.3" }]
+
+[[package]]
+name = "pyvalhalla"
+version = "3.9.3"
+source = { registry = "https://pypi.org/simple/" }
+sdist = { url = "https://files.pythonhosted.org/packages/17/5d/c0eaeb904c78f639f2d33252287d9664647807683a5953d0a2518bd5c421/pyvalhalla-3.9.3.tar.gz", hash = "sha256:24a593d1b427e33c60e9a41d80ab8d480302086a93b6626f9bf5997f99f8b4ab", size = 36636816, upload-time = "2026-11-17T10:26:38.1Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/04/d1/b18896c01ac34ad8094a44a039ab2269d92aeab50703e959875dcb73ebfb/pyvalhalla-3.9.3-cp312-abi3-macosx_15_0_arm64.whl", hash = "sha256:6dd2f5178fceef31a0b0cdfb905243a1603dfbd9f6e77f598507f97fd0eb134f", size = 26170574, upload-time = "2026-11-17T10:26:18.584Z" },
+    { url = "https://files.pythonhosted.org/packages/22/24/1d84917eb27c89e077998fddfff2d56c45c558735abfc81fe2f120007913/pyvalhalla-3.9.3-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:ae53672819129a7dbe18c097d5413cb35b289503d9d289816431955c652b1cd8", size = 34904374, upload-time = "2026-11-17T10:26:23.575Z" },
+    { url = "https://files.pythonhosted.org/packages/33/04/1ac26dad7a2933684b03a7569ad519777eeb1742c1942eba76144504d5a8/pyvalhalla-3.9.3-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:3b9aea5b8035ca5a5cb3073f8ca36a85402ec6cc6b629e47f3f1e7bc5a4d7873", size = 37703043, upload-time = "2026-11-17T10:26:28.391Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/cb/7d0e2cceabbe81b4f5184a773e922205b84006ca3727952646610dfc4702/pyvalhalla-3.9.3-cp312-abi3-win_amd64.whl", hash = "sha256:2cf0d92f878783add8d2354e5e525d80dbb85052203f6a8752951ac19c8382c7", size = 22320250, upload-time = "2026-11-17T10:26:32.762Z" },
+]
