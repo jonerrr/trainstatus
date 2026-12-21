@@ -277,9 +277,10 @@ impl RealtimeSource for MtaBusRealtime {
 
     async fn collect(
         &self,
+        inputs: Inputs<'_>,
         revision: std::sync::Arc<crate::network::index::NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
-        let mut snapshot = self.collect_inputs(Inputs::Live).await?;
+        let mut snapshot = self.collect_inputs(inputs).await?;
         snapshot.network_revision = Some(revision);
         Ok(snapshot)
     }

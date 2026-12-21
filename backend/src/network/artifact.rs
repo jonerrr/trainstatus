@@ -23,6 +23,7 @@ pub struct ScheduledTripRecord {
 #[derive(Debug, Clone)]
 pub struct NetworkBundle {
     pub source: Source,
+    pub revision_id: uuid::Uuid,
     pub updated_at: DateTime<Utc>,
     pub routes: Vec<Route>,
     pub stops: Vec<Stop>,
@@ -38,6 +39,7 @@ pub struct NetworkBundle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkManifest {
     pub source: Source,
+    pub revision_id: uuid::Uuid,
     pub updated_at: DateTime<Utc>,
     pub trip_patterns: Vec<String>,
     pub stop_remap: Vec<String>,
@@ -383,6 +385,8 @@ pub fn revision_from_manifest(
             expires_at: record.expires_at,
         }
     }));
+    revision.revision_id = manifest.revision_id;
+    revision.imported_at = manifest.updated_at;
     revision.catalog = Some(std::sync::Arc::new(super::catalog::CatalogResponse {
         body: bytes::Bytes::from(read_catalog(root, manifest)?),
         etag: manifest.catalog_etag.clone(),
@@ -459,6 +463,7 @@ pub fn write_source_tree(
     let catalog = write_catalog(storage_root, &bundle.catalog_body)?;
     let manifest = NetworkManifest {
         source: bundle.source,
+        revision_id: bundle.revision_id,
         updated_at: bundle.updated_at,
         trip_patterns,
         stop_remap,

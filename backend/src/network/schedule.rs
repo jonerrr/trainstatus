@@ -67,12 +67,14 @@ pub struct ScheduledTripEntry {
     pub expires_at: DateTime<Utc>,
 }
 
+pub const SCHEDULE_RETENTION: chrono::Duration = chrono::Duration::hours(48);
+
 pub fn merge_schedules_on_import(
     existing: &[ScheduledTripRecord],
     imported: &[ScheduledTrip],
     imported_at: DateTime<Utc>,
 ) -> Vec<ScheduledTripRecord> {
-    let expires_at = imported_at + chrono::Duration::hours(48);
+    let expires_at = imported_at + SCHEDULE_RETENTION;
     let service_dates: HashSet<_> = imported.iter().map(|trip| trip.start_date).collect();
     let mut schedules: Vec<_> = existing
         .iter()

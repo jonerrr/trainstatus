@@ -45,11 +45,15 @@ pub struct Metrics {
     pub anchor_gap: Histogram<f64>,
     pub server_duration: Histogram<f64>,
     pub client_duration: Histogram<f64>,
+    capture_failures: Counter<u64>,
+    capture_dropped: Counter<u64>,
+    capture_dropped_bytes: Counter<u64>,
     source_attrs: [[KeyValue; 1]; 3],
     alerts: Arc<SourceSnapshot<AlertSummary>>,
     trajectories: Arc<SourceSnapshot<TrajectorySummary>>,
     // The SDK owns observable callbacks; only their registration needs a guard.
     state: OnceLock<()>,
+    capture: OnceLock<()>,
 }
 fn histogram(
     meter: &Meter,
@@ -175,12 +179,53 @@ impl Metrics {
             anchor_gap: histogram(&meter, "trainstatus.trajectory.live_anchor.gap", "m", GAP),
             server_duration: histogram(&meter, "http.server.request.duration", "s", HTTP),
             client_duration: histogram(&meter, "http.client.request.duration", "s", HTTP),
+            capture_failures: meter
+                .u64_counter("trainstatus.capture.failures")
+                .with_unit("{attempt}")
+                .build(),
+            capture_dropped: meter
+                .u64_counter("trainstatus.capture.dropped")
+                .with_unit("{event}")
+                .build(),
+            capture_dropped_bytes: meter
+                .u64_counter("trainstatus.capture.dropped_bytes")
+                .with_unit("By")
+                .build(),
             meter,
             source_attrs: source_attrs(),
             alerts,
             trajectories,
             state: OnceLock::new(),
+            capture: OnceLock::new(),
         }
+    }
+    pub fn record_capture_failure(
+        &self,
+        source: Source,
+        stream: crate::recording::format::StreamKind,
+        stage: crate::recording::format::FailureStage,
+    ) {
+        self.capture_failures.add(
+            1,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.capture.stream", stream.as_str()),
+                KeyValue::new("trainstatus.capture.stage", stage.as_str()),
+            ],
+        );
+    }
+    pub fn record_capture_drop(
+        &self,
+        source: Source,
+        reason: crate::recording::format::GapReason,
+        bytes: u64,
+    ) {
+        let attrs = [
+            self.source_attrs[source.index()][0].clone(),
+            KeyValue::new("trainstatus.reason", reason.as_str()),
+        ];
+        self.capture_dropped.add(1, &attrs);
+        self.capture_dropped_bytes.add(bytes, &attrs);
     }
     pub fn attrs(&self, source: Source) -> &[KeyValue; 1] {
         &self.source_attrs[source.index()]
@@ -341,6 +386,63 @@ impl Metrics {
                 .build();
         });
     }
+    fn register_capture(&self, handle: Arc<crate::recording::runtime::CaptureTelemetry>) {
+        self.capture.get_or_init(|| {
+            let status_handle = handle.clone();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.status")
+                .with_unit("1")
+                .with_callback(move |observer| {
+                    observer.observe(
+                        u64::from(status_handle.is_active()),
+                        &[
+                            KeyValue::new(
+                                "trainstatus.capture.mode",
+                                status_handle.mode().as_str(),
+                            ),
+                            KeyValue::new(
+                                "trainstatus.capture.reason",
+                                status_handle.reason().as_str(),
+                            ),
+                        ],
+                    );
+                })
+                .build();
+            let age_handle = handle.clone();
+            self.meter
+                .f64_observable_gauge("trainstatus.capture.last_event.age")
+                .with_unit("s")
+                .with_callback(move |observer| {
+                    if let Some(last) = age_handle.last_event_at() {
+                        observer.observe(age(Utc::now(), last), &[]);
+                    }
+                })
+                .build();
+            let queue_handle = handle.clone();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.queue_bytes")
+                .with_unit("By")
+                .with_callback(move |observer| {
+                    observer.observe(queue_handle.queue_bytes(), &[]);
+                })
+                .build();
+            let disk_handle = handle.clone();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.disk_remaining_bytes")
+                .with_unit("By")
+                .with_callback(move |observer| {
+                    observer.observe(disk_handle.disk_remaining_bytes(), &[]);
+                })
+                .build();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.seal_backlog")
+                .with_unit("{segment}")
+                .with_callback(move |observer| {
+                    observer.observe(handle.seal_backlog(), &[]);
+                })
+                .build();
+        });
+    }
 }
 pub fn register_state(
     live: crate::operations::live::LiveSnapshots,
@@ -348,5 +450,10 @@ pub fn register_state(
 ) {
     if let Some(metrics) = metrics() {
         metrics.register_state(live, network);
+    }
+}
+pub fn register_capture(handle: Arc<crate::recording::runtime::CaptureTelemetry>) {
+    if let Some(metrics) = metrics() {
+        metrics.register_capture(handle);
     }
 }

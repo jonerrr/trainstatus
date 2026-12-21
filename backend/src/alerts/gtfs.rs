@@ -7,6 +7,7 @@ use crate::feed::{Alert, FeedMessage};
 use crate::integrations::provider::Inputs;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
+use crate::sources::AlertsAdapter;
 use crate::utils::clock::Clock;
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -170,14 +171,15 @@ pub async fn collect<T: GtfsAlertSource>(
     Ok(Some(adapter.collection(processed)))
 }
 
-#[instrument(level = "debug", skip(adapter, alerts, clock), fields(trainstatus.source = adapter.source().as_str()))]
-pub async fn run_pipeline<T: GtfsAlertSource>(
-    adapter: &T,
+#[instrument(level = "debug", skip(adapter, inputs, alerts, clock), fields(trainstatus.source = adapter.source().as_str()))]
+pub async fn collect_and_save(
+    adapter: &dyn AlertsAdapter,
+    inputs: Inputs<'_>,
     alerts: &Alerts,
     clock: &Clock,
-) -> anyhow::Result<()> {
-    if let Some(collection) = collect(adapter, Inputs::Live, clock).await? {
-        alerts.save_all(collection).await?;
+) -> anyhow::Result<Option<usize>> {
+    match adapter.collect(inputs, clock).await? {
+        Some(collection) => Ok(Some(alerts.save_all(collection).await?)),
+        None => Ok(None),
     }
-    Ok(())
 }

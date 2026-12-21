@@ -255,7 +255,7 @@ where
         let next_generation = self.generation.saturating_add(1);
         let header = journal_header_bytes(next_generation);
 
-        if let Err(err) = replace_file(&self.path, &header)
+        if let Err(err) = replace_file(&self.path, |file| file.write_all(&header))
             .with_context(|| format!("reset journal {}", self.path.display()))
         {
             self.poisoned = true;
@@ -342,7 +342,7 @@ where
             );
         }
         let header = journal_header_bytes(initial_generation);
-        replace_file(path, &header).context("initialize empty journal")?;
+        replace_file(path, |file| file.write_all(&header)).context("initialize empty journal")?;
         return Ok(JournalReplaySummary {
             generation: initial_generation,
             next_sequence: 0,

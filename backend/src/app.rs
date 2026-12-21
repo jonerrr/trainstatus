@@ -1,14 +1,10 @@
 use crate::operations::engine::RealtimeEngine;
 use crate::operations::ingestor::OperationsIngestor;
 use crate::operations::live::LiveSnapshots;
-use crate::operations::source::RealtimeSource;
-use crate::sources::StaticAdapter;
-use crate::sources::mta_bus::realtime::MtaBusRealtime;
-use crate::sources::mta_subway::realtime::MtaSubwayRealtime;
-use crate::sources::njt_bus::realtime::NjtBusRealtime;
+use crate::recording::{policy::CaptureConfig, runtime::CaptureRuntime};
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
-use crate::{AppState, alerts, integrations, network, sources, valhalla_tile_extract};
+use crate::{AppState, alerts, network, sources};
 use anyhow::Context;
 use axum::{
     Json,
@@ -97,19 +93,38 @@ impl Readiness {
 pub struct Application {
     pub state: AppState,
     network: network::controller::NetworkController,
-    workers: Vec<tokio::task::AbortHandle>,
+    capture: CaptureRuntime,
+    stop: tokio::sync::watch::Sender<bool>,
+    workers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Application {
-    pub fn shutdown(&self) {
-        for worker in &self.workers {
-            worker.abort();
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        let join = async {
+            for worker in &mut self.workers {
+                let _ = worker.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), join)
+            .await
+            .is_err()
+        {
+            for worker in &self.workers {
+                worker.abort();
+            }
         }
+        self.workers.clear();
         self.network.shutdown();
+        self.capture.shutdown(Duration::from_secs(5)).await;
     }
 }
 impl Drop for Application {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.stop.send(true);
+        for worker in &self.workers {
+            worker.abort();
+        }
+        self.network.shutdown();
     }
 }
 
@@ -157,44 +172,69 @@ impl LocalApplication {
 
 pub async fn build() -> anyhow::Result<Application> {
     let directory = var("TRAINSTATUS_DATA_DIR").unwrap_or_else(|_| "data".into());
+    let capture = CaptureRuntime::start(CaptureConfig::from_env(std::path::Path::new(&directory)));
+    crate::telemetry::metrics::register_capture(capture.telemetry());
     let clock = Clock::System;
     let local = LocalApplication::open(
         Storage::open(&directory).context("Failed to open local transit storage")?,
         clock.clone(),
     )?;
-    let valhalla_manager = integrations::valhalla::ValhallaManager::new(
-        integrations::valhalla::ValhallaConfig::from_tile_extract(
-            valhalla_tile_extract().to_owned(),
-        ),
-    );
-    let static_adapters: Vec<Arc<dyn StaticAdapter>> = vec![
-        Arc::new(sources::mta_subway::static_data::MtaSubwayStatic),
-        Arc::new(sources::mta_bus::static_data::MtaBusStatic::new(
-            valhalla_manager,
-        )),
-        Arc::new(sources::njt_bus::static_data::NjtBusStatic),
-    ];
-    let static_controller = network::controller::run(&local.network, static_adapters, &clock).await;
-    let realtime_sources: Vec<Arc<dyn RealtimeSource>> = vec![
-        Arc::new(MtaSubwayRealtime),
-        Arc::new(MtaBusRealtime),
-        Arc::new(NjtBusRealtime),
-    ];
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let network_index = local.network.network_index();
+    let static_controller = network::controller::run(
+        &local.network,
+        sources::all_static(),
+        &clock,
+        &capture,
+        stop_rx.clone(),
+    )
+    .await;
+    if capture.is_active() {
+        for source in crate::source::Source::ALL {
+            if let Some(revision) = network_index.get(source)
+                && !capture
+                    .reconnect_restored(source, revision.revision_id)
+                    .await
+            {
+                let controller = static_controller.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = controller.request_capture_refresh(source).await {
+                        tracing::warn!(
+                            name: "trainstatus.capture.baseline_refresh_failed",
+                            {
+                                trainstatus.source = source.as_str(),
+                                error = %format_args!("{error:#}"),
+                            },
+                            "failed to refresh missing capture baseline for restored revision"
+                        );
+                    }
+                });
+            }
+        }
+    }
     let mut workers = RealtimeEngine::new(
         local.ingestor,
         static_controller.clone(),
         local.state.trajectories.clone(),
+        capture.clone(),
     )
-    .run(realtime_sources)
+    .run(sources::all_realtime(), stop_rx.clone())
     .await;
-    let alert_adapters: Vec<Arc<dyn sources::AlertsAdapter>> = vec![
-        Arc::new(sources::mta_bus::alerts::MtaBusAlerts),
-        Arc::new(sources::mta_subway::alerts::MtaSubwayAlerts),
-        Arc::new(sources::njt_bus::alerts::NjtBusAlerts),
-    ];
-    workers.extend(alerts::worker::run(&local.state.alerts, alert_adapters, &clock).await);
+    workers.extend(
+        alerts::worker::run(
+            &local.state.alerts,
+            sources::all_alerts(),
+            &clock,
+            &network_index,
+            &capture,
+            stop_rx,
+        )
+        .await,
+    );
     Ok(Application {
         network: static_controller,
+        capture,
+        stop,
         workers,
         state: local.state,
     })

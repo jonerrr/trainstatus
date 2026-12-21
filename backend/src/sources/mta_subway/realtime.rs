@@ -86,16 +86,13 @@ pub struct MtaSubwayRealtime;
 
 pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<CollectedSnapshot> {
     let response = inputs
-        .json(
-            Input::new("trips"),
-            || http::realtime().get(SUBWAY_TRIPS_URL),
-            true,
-        )
+        .json(Input::new("trips"), || {
+            http::realtime().get(SUBWAY_TRIPS_URL)
+        })
         .await?;
     Ok(build_realtime_from_response(response))
 }
 
-#[cfg(feature = "fixture-capture")]
 pub fn build_realtime_from_fixture(
     payload: serde_json::Value,
 ) -> anyhow::Result<CollectedSnapshot> {
@@ -257,9 +254,10 @@ impl RealtimeSource for MtaSubwayRealtime {
 
     async fn collect(
         &self,
+        inputs: Inputs<'_>,
         revision: std::sync::Arc<crate::network::index::NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
-        let mut snapshot = collect(Inputs::Live).await?;
+        let mut snapshot = collect(inputs).await?;
         snapshot.network_revision = Some(revision);
         Ok(snapshot)
     }

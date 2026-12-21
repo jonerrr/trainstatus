@@ -76,19 +76,49 @@ pub fn njt_post_future<'a>(
     url: &'static str,
     token: Option<String>,
 ) -> FeedFuture<'a> {
-    Box::pin(async move {
-        inputs
-            .bytes(Input::new(name), || post(http::realtime(), url, token))
-            .await
-    })
+    Box::pin(download(inputs, name, http::realtime(), url, token))
 }
 
-fn post(
+pub async fn download(
+    inputs: Inputs<'_>,
+    name: &'static str,
     client: &reqwest::Client,
-    url: &'static str,
+    url: &str,
     token: Option<String>,
-) -> reqwest::RequestBuilder {
+) -> anyhow::Result<bytes::Bytes> {
+    let input = Input::new(name);
+    let result = inputs
+        .bytes(input, || post(client, url, token.clone()))
+        .await;
+    if !inputs.is_replay()
+        && let Err(error) = &result
+        && let Some(status) = error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+        && matches!(status.as_u16(), 401 | 403)
+    {
+        // Another feed may have refreshed the shared token while this request was in flight.
+        let mut cached = NJT_GTFS_TOKEN
+            .get()
+            .expect("authenticated request")
+            .lock()
+            .await;
+        if cached.as_ref().map(|(value, _)| value) == token.as_ref() {
+            *cached = None;
+        }
+        drop(cached);
+        let fresh = token_for(inputs).await?;
+        return inputs.bytes(input, || post(client, url, fresh)).await;
+    }
+    result
+}
+
+fn post(client: &reqwest::Client, url: &str, token: Option<String>) -> reqwest::RequestBuilder {
     let form = reqwest::multipart::Form::new()
         .text("token", token.expect("live NJT request requires a token"));
     client.post(url).multipart(form)
 }
+
+#[cfg(test)]
+#[path = "tests/auth.rs"]
+mod auth_tests;

@@ -67,6 +67,8 @@ fn position(trip_id: Option<RunId>, vehicle_id: &str, stop_id: &str) -> VehicleO
 fn revision(route_ids: &[&str]) -> Arc<NetworkRevision> {
     Arc::new(NetworkRevision {
         source: Source::MtaBus,
+        revision_id: uuid::Uuid::nil(),
+        imported_at: chrono::DateTime::UNIX_EPOCH,
         catalog: None,
         routes: route_ids
             .iter()

@@ -10,5 +10,4 @@ pub use fixtures::*;
 pub use owners::*;
 pub use storage::TestContext;
 pub mod alerts;
-#[cfg(feature = "integration-tests")]
 pub mod geometry;

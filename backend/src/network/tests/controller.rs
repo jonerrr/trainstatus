@@ -29,10 +29,13 @@ async fn import_panic_completes_waiters_and_allows_retry() {
     let storage = crate::storage::store::Storage::open(&dir).unwrap();
     let network = Network::new(storage, NetworkIndex::new(), Clock::System).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
+    let (_stop, stop_rx) = watch::channel(false);
     let controller = run(
         &network,
         vec![Arc::new(FailingAdapter(calls.clone()))],
         &Clock::System,
+        &CaptureRuntime::disabled(),
+        stop_rx,
     )
     .await;
     let first = tokio::time::timeout(

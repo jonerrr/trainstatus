@@ -20,22 +20,23 @@ async fn capture_retains_raw_and_malformed_input_and_excludes_http_error_body() 
     let inputs = Inputs::Record(&capture);
     let request = |path| http::realtime().get(format!("http://{addr}/{path}"));
     let parsed: serde_json::Value = inputs
-        .json(Input::new("trips"), || request("raw"), true)
+        .json(Input::new("trips"), || request("raw"))
         .await
         .unwrap();
     assert_eq!(parsed["trips"], serde_json::json!([]));
     assert_eq!(
         Inputs::Live
-            .json::<serde_json::Value>(Input::new("trips"), || request("raw"), true)
+            .json::<serde_json::Value>(Input::new("trips"), || request("raw"))
             .await
             .unwrap(),
         parsed
     );
     assert!(
         inputs
-            .json::<serde_json::Value>(Input::keyed("bad", "agency"), || request("bad"), true)
+            .json::<serde_json::Value>(Input::keyed("bad", "agency"), || request("bad"))
             .await
-            .is_err()
+            .unwrap_err()
+            .is::<serde_json::Error>()
     );
     assert!(
         inputs
@@ -43,41 +44,84 @@ async fn capture_retains_raw_and_malformed_input_and_excludes_http_error_body() 
             .await
             .is_err()
     );
-    server.abort();
-    let responses = capture.into_responses();
-
-    assert_eq!(responses.len(), 3);
+    // JSON path enforces error_for_status unconditionally and never buffers HTTP error pages.
     assert!(
-        matches!(&responses[0].outcome, ResponseOutcome::Body(bytes) if bytes == raw.as_bytes())
+        inputs
+            .json::<serde_json::Value>(Input::new("infra_err"), || request("unavailable"))
+            .await
+            .is_err()
+    );
+    server.abort();
+    let captured = capture.finish().unwrap();
+    let responses = &captured.responses;
+
+    assert_eq!(responses.len(), 4);
+    assert!(
+        matches!(&responses[0].outcome, ResponseOutcome::Body(bytes) if bytes.as_ref() == raw.as_bytes())
     );
     assert_eq!(responses[1].key.as_deref(), Some("agency"));
     assert!(
-        matches!(&responses[1].outcome, ResponseOutcome::Malformed(bytes) if bytes == b"{ malformed")
+        matches!(&responses[1].outcome, ResponseOutcome::Malformed(bytes) if bytes.as_ref() == b"{ malformed")
     );
     assert!(matches!(&responses[2].outcome, ResponseOutcome::Http(503)));
+    assert!(matches!(&responses[3].outcome, ResponseOutcome::Http(503)));
 
-    let replay = Inputs::Replay(&responses);
+    let replay = Inputs::Replay(responses);
     let no_request = || panic!("replay resolved a live request");
     assert_eq!(
         replay
-            .json::<serde_json::Value>(Input::new("trips"), no_request, true)
+            .json::<serde_json::Value>(Input::new("trips"), no_request)
             .await
             .unwrap(),
         parsed
     );
     assert!(
         replay
-            .json::<serde_json::Value>(Input::keyed("bad", "agency"), no_request, true)
+            .json::<serde_json::Value>(Input::keyed("bad", "agency"), no_request)
             .await
             .unwrap_err()
             .is::<serde_json::Error>()
     );
+    let err = replay
+        .bytes(Input::new("alerts"), no_request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<RecordedHttpStatus>(),
+        Some(&RecordedHttpStatus {
+            name: "alerts".into(),
+            status: 503
+        })
+    );
+    assert!(err.to_string().contains("503"));
     assert!(
         replay
-            .bytes(Input::new("alerts"), no_request)
+            .bytes(Input::new("missing"), no_request)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("503")
+            .is_err()
     );
+}
+
+#[test]
+fn capture_overflow_releases_inflight_bytes_and_shared_payload_keeps_its_charge() {
+    let budget = Arc::new(CaptureBudget::new(150));
+    let capture = Capture::bounded(budget.clone());
+    let first = capture.start(Input::new("page")).unwrap();
+    let body = Bytes::from_static(b"provider body");
+    capture.finish_body(first, &body);
+    let second = capture.start(Input::new("page")).unwrap();
+    capture.finish_body(second, &body);
+    assert_eq!(budget.used(), 0);
+    assert!(capture.start(Input::new("page")).is_none());
+    assert!(matches!(capture.finish(), Err(162)));
+
+    let capture = Capture::bounded(budget.clone());
+    let input = capture.start(Input::new("page")).unwrap();
+    capture.finish_body(input, &body);
+    let payload = Arc::new(capture.finish().unwrap());
+    let queued = payload.clone();
+    drop(payload);
+    assert_eq!(budget.used(), 81);
+    drop(queued);
+    assert_eq!(budget.used(), 0);
 }

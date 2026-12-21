@@ -1,8 +1,5 @@
 use crate::network::dataset::NetworkDataset;
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
@@ -11,7 +8,6 @@ use geo::{LineString, Point};
 use proj4rs::Proj;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::integrations::valhalla::ValhallaManager;
 use crate::integrations::{
     http,
     provider::{Input, Inputs},
@@ -167,17 +163,7 @@ struct HeliumBusStopRoute {
     shape_ids: Vec<String>,
 }
 
-pub struct MtaBusStatic {
-    _valhalla: Arc<ValhallaManager>,
-}
-
-impl MtaBusStatic {
-    pub fn new(valhalla: Arc<ValhallaManager>) -> Self {
-        Self {
-            _valhalla: valhalla,
-        }
-    }
-}
+pub struct MtaBusStatic;
 
 #[async_trait]
 impl StaticAdapter for MtaBusStatic {
@@ -186,13 +172,10 @@ impl StaticAdapter for MtaBusStatic {
     }
 
     async fn collect(&self, inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        collect(inputs).await
+        let (infra, oba) =
+            tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
+        build_static_dataset(infra, oba)
     }
-}
-
-pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
-    let (infra, oba) = tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
-    build_static_dataset(infra, oba)
 }
 
 fn build_static_dataset(
@@ -419,6 +402,7 @@ fn build_static_dataset(
         stops,
         route_stops,
         shapes,
+        schedule_expanded_at: None,
         scheduled_trips: vec![],
         trip_patterns: HashMap::new(),
         stop_remap: HashMap::new(),
@@ -526,7 +510,6 @@ fn shape_stop_orders<'a>(
     orders
 }
 
-#[cfg(feature = "fixture-capture")]
 pub fn build_static_dataset_from_fixtures(
     infrastructure: serde_json::Value,
     oba: serde_json::Value,
@@ -549,23 +532,18 @@ async fn fetch_oba<T: DeserializeOwned>(
         .push(method)
         .push(&format!("{id}.json"));
     let response: ObaResponse<T> = inputs
-        .json(
-            Input::keyed(method, id),
-            || {
-                http::static_data().get(url).query(&[
-                    ("key", mta_oba_api_key()),
-                    ("version", "2"),
-                    ("includePolylines", "false"),
-                ])
-            },
-            true,
-        )
+        .json(Input::keyed(method, id), || {
+            http::static_data().get(url).query(&[
+                ("key", mta_oba_api_key()),
+                ("version", "2"),
+                ("includePolylines", "false"),
+            ])
+        })
         .await?;
-    ensure!(
-        response.code == 200,
-        "OBA {method} {id} returned code {}",
-        response.code
-    );
+    if response.code != 200 {
+        inputs.mark_malformed(Input::keyed(method, id));
+        anyhow::bail!("OBA {method} {id} returned code {}", response.code);
+    }
     Ok(response.data)
 }
 
@@ -592,11 +570,9 @@ async fn fetch_oba_static(inputs: Inputs<'_>) -> anyhow::Result<ObaStaticData> {
 
 async fn fetch_infrastructure(inputs: Inputs<'_>) -> anyhow::Result<HeliumBusInfrastructure> {
     inputs
-        .json(
-            Input::new("infrastructure"),
-            || http::static_data().get(BUS_INFRASTRUCTURE_URL),
-            true,
-        )
+        .json(Input::new("infrastructure"), || {
+            http::static_data().get(BUS_INFRASTRUCTURE_URL)
+        })
         .await
         .context("Failed to fetch bus infrastructure")
 }

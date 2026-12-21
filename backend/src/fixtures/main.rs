@@ -1,12 +1,13 @@
-use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr, time::Duration};
+use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr};
 
 use anyhow::{Context, Result};
-use backend::fixtures::{
-    self, daily,
-    recording::{self, spool},
-    replay,
-};
+use backend::fixtures::{self, daily, failures, replay};
+use backend::recording::{coverage::Coverage, format::SPOOL_VERSION_DIR, spool};
 use backend::source::Source;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const DEFAULT_ROOT: &str = "tests/fixtures";
 
@@ -28,8 +29,9 @@ async fn main() -> Result<()> {
     }
 
     match command.as_str() {
-        "record" => record(args).await,
         "inspect-recording" => inspect_recording(args),
+        "failures" => list_failures(args),
+        "extract" => extract_event(args),
         "replay" => replay_recording(args).await,
         "export-day" => export_day(args),
         "restore-days" => restore_days(args),
@@ -39,6 +41,60 @@ async fn main() -> Result<()> {
             anyhow::bail!("unknown command: {command}");
         }
     }
+}
+
+fn list_failures(args: Vec<String>) -> Result<()> {
+    let mut root = None;
+    let mut sources = Source::ALL.to_vec();
+    let mut from = None;
+    let mut to = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("{arg} requires a value"))?;
+        match arg.as_str() {
+            "--root" => root = Some(PathBuf::from(value)),
+            "--source" => sources = expand_sources(&value)?,
+            "--from" => from = Some(value.parse().context("invalid --from timestamp")?),
+            "--to" => to = Some(value.parse().context("invalid --to timestamp")?),
+            _ => anyhow::bail!("unrecognized failures argument: {arg}"),
+        }
+    }
+    let root = root.context("--root is required for failures")?;
+    let entries = failures::list_failures(&root, &sources, from, to)?;
+    println!("{}", serde_json::to_string_pretty(&entries)?);
+    Ok(())
+}
+
+fn extract_event(args: Vec<String>) -> Result<()> {
+    let mut root = None;
+    let mut event = None;
+    let mut output = None;
+    let mut warmup_from = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("{arg} requires a value"))?;
+        match arg.as_str() {
+            "--root" => root = Some(PathBuf::from(value)),
+            "--event" => event = Some(value.parse().context("invalid --event UUID")?),
+            "--output" => output = Some(PathBuf::from(value)),
+            "--warmup-from" => {
+                warmup_from = Some(value.parse().context("invalid --warmup-from timestamp")?)
+            }
+            _ => anyhow::bail!("unrecognized extract argument: {arg}"),
+        }
+    }
+    let case = failures::extract_event(
+        &root.context("--root is required for extract")?,
+        event.context("--event is required for extract")?,
+        &output.context("--output is required for extract")?,
+        warmup_from,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&case)?);
+    Ok(())
 }
 
 fn export_day(args: Vec<String>) -> Result<()> {
@@ -93,12 +149,24 @@ async fn replay_recording(args: Vec<String>) -> Result<()> {
         to: None,
         warmup_from: None,
         paced: false,
+        record_timings: false,
+        retry_failures: false,
+        speed: 1.0,
+        serve_addr: None,
+        derive_trajectories: false,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "--paced" {
-            options.paced = true;
-            continue;
+        match arg.as_str() {
+            "--paced" => {
+                options.paced = true;
+                continue;
+            }
+            "--retry-failures" => {
+                options.retry_failures = true;
+                continue;
+            }
+            _ => {}
         }
         let value = args
             .next()
@@ -112,6 +180,13 @@ async fn replay_recording(args: Vec<String>) -> Result<()> {
             "--warmup-from" => {
                 options.warmup_from =
                     Some(value.parse().context("invalid --warmup-from timestamp")?)
+            }
+            "--speed" => {
+                options.speed = value.parse().context("invalid --speed value")?;
+            }
+            "--serve" => {
+                options.serve_addr = Some(value);
+                options.derive_trajectories = true;
             }
             _ => anyhow::bail!("unrecognized replay argument: {arg}"),
         }
@@ -131,114 +206,37 @@ async fn replay_recording(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-async fn record(args: Vec<String>) -> Result<()> {
-    let mut source = None;
-    let mut root = None;
-    let mut duration = None;
-    let mut max_gib: u64 = 64;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        let value = args
-            .next()
-            .with_context(|| format!("{arg} requires a value"))?;
-        match arg.as_str() {
-            "--source" => source = Some(value),
-            "--root" => root = Some(PathBuf::from(value)),
-            "--duration-seconds" => {
-                let seconds = value.parse().context("invalid --duration-seconds")?;
-                anyhow::ensure!(seconds > 0, "--duration-seconds must be positive");
-                duration = Some(Duration::from_secs(seconds));
-            }
-            "--max-spool-gib" => max_gib = value.parse().context("invalid --max-spool-gib")?,
-            _ => anyhow::bail!("unrecognized record argument: {arg}"),
-        }
-    }
-    let sources = expand_sources(source.as_deref().unwrap_or("all"))?;
-    let root = root.context("--root is required for record")?;
-    let max_bytes = max_gib
-        .checked_mul(1024 * 1024 * 1024)
-        .filter(|&bytes| bytes > 0)
-        .context("--max-spool-gib must be a positive GiB count")?;
-    if sources.contains(&Source::MtaBus) {
-        require_env("MTA_OBA_API_KEY")?;
-    }
-    if sources.contains(&Source::NjtBus) {
-        require_env("NJT_USERNAME")?;
-        require_env("NJT_PASSWORD")?;
-    }
-    std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-    let root = root.canonicalize()?;
-    let data_root =
-        PathBuf::from(env::var_os("TRAINSTATUS_DATA_DIR").unwrap_or_else(|| "data".into()));
-    let data_root = match data_root.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::path::absolute(data_root)?
-        }
-        Err(error) => return Err(error).context("resolve TRAINSTATUS_DATA_DIR"),
-    };
-    anyhow::ensure!(
-        !root.starts_with(data_root),
-        "recording spool must be outside TRAINSTATUS_DATA_DIR"
-    );
-    let shutdown = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let stop = async move {
-        #[cfg(unix)]
-        tokio::select! {
-            result = shutdown => { result.expect("install Ctrl+C handler"); },
-            _ = terminate.recv() => {},
-        }
-        #[cfg(not(unix))]
-        shutdown.await.expect("install Ctrl+C handler");
-    };
-    eprintln!(
-        "Recording {} into {}",
-        sources
-            .iter()
-            .map(Source::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        root.display()
-    );
-    recording::record(
-        recording::Options {
-            root,
-            sources,
-            max_bytes,
-            duration,
-        },
-        stop,
-    )
-    .await
-}
-
-fn require_env(name: &str) -> Result<()> {
-    anyhow::ensure!(
-        env::var(name).is_ok_and(|value| !value.is_empty()),
-        "{name} must be set"
-    );
-    Ok(())
-}
-
 fn inspect_recording(args: Vec<String>) -> Result<()> {
     anyhow::ensure!(
         args.iter().any(|arg| arg == "--root"),
         "--root is required for inspect-recording"
     );
+    let mut args = args;
+    let reindex = args.iter().any(|arg| arg == "--reindex");
+    args.retain(|arg| arg != "--reindex");
     let root = parse_root(args)?;
     anyhow::ensure!(
-        root.join("v1").is_dir(),
-        "{} is not a recording spool",
+        root.join(SPOOL_VERSION_DIR).is_dir(),
+        "{} is not a {SPOOL_VERSION_DIR} recording spool",
         root.display()
     );
     let mut summaries = BTreeMap::new();
+    let mut shared: Option<Coverage> = None;
     for source in Source::ALL {
-        let summary = spool::inspect(&root, source)?;
+        let summary = spool::inspect(&root, source, reindex)?;
         if summary.segments > 0 {
-            summaries.insert(source.as_str(), summary);
+            let mut value = serde_json::to_value(&summary)?;
+            value["coverage"] = summary.coverage.report();
+            summaries.insert(source.as_str(), value);
+            if let Some(common) = &mut shared {
+                common.intersect(&summary.coverage);
+            } else {
+                shared = Some(summary.coverage);
+            }
         }
+    }
+    if let Some(shared) = shared {
+        summaries.insert("shared_coverage", shared.report());
     }
     println!("{}", serde_json::to_string_pretty(&summaries)?);
     Ok(())
@@ -282,30 +280,35 @@ fn expand_sources(value: &str) -> Result<Vec<Source>> {
 
 fn print_usage() {
     println!(
-        "Backend fixtures: capture provider data and inspect committed test bundles.
+        "Backend fixtures: inspect, extract, retry and replay v3 capture spools.
 
 Usage (from backend/):
-  mise run fixtures record --root <dir> [--source <source>] [--duration-seconds <seconds>]
-  mise run fixtures:inspect-recording --root <dir>
+  mise run fixtures:inspect-recording --root <dir> [--reindex]
+  mise run fixtures failures --root <dir> [--source <all|source>] [--from <RFC3339>] [--to <RFC3339>]
+  mise run fixtures extract --root <dir> --event <uuid> --output <new-dir> [--warmup-from <RFC3339>]
   mise run fixtures:publish --root <dir> --repository <host/path> --date <YYYY-MM-DD>
   mise run fixtures:fetch --root <new-dir> --reference <tag-or-digest> [--reference <tag-or-digest> ...]
-  mise run fixtures:replay --root <dir> --data-dir <dir>
+  mise run fixtures:replay --root <dir> --data-dir <new-dir> [--retry-failures] [--paced [--speed <f64>]] [--serve <addr>]
   mise run fixtures list [--root <dir>]
   mise run fixtures --help
 
 Commands:
-  record   Continuously capture raw provider polls into a local spool.
-           --root is required. Defaults to --source all and --max-spool-gib 64.
-           Use --duration-seconds for a bounded run. Ctrl+C or SIGTERM seals the spool.
   inspect-recording
-           Verify sealed segments and referenced static inputs, then print coverage as JSON.
+           Verify sealed v3 segments and referenced blobs, then print coverage as JSON.
            --root is required.
+  failures List failed, degraded, and cancelled attempts with durable event IDs, stage,
+           repeat count, available inputs, and missing dependencies.
+  extract  Export a single failure event by durable UUID into a new directory with
+           case.json (no secrets/URLs/headers), responses.cbor, static blob if present,
+           and optional warmup.cbor (--warmup-from <RFC3339>).
   replay   Apply sealed polls to a new storage root using recorded UTC times.
            --root and --data-dir are required. Select --source all or one source.
-           --from, --to, and --warmup-from take RFC3339 timestamps. Use --paced
-           to reproduce the recorded delays between polls.
+           --from, --to, and --warmup-from take RFC3339 timestamps. Use --retry-failures
+           to retry captured failures against current decoders (failed static candidates
+           run in an isolated scratch store). Use --paced [--speed <f64>] to scale delays
+           between polls, and --serve <addr> to serve the local HTTP API with trajectories.
   export-day
-           Stage a UTC day's sealed segments and referenced static inputs locally.
+           Stage a UTC day's sealed segments and referenced blobs locally.
            Use --root <spool> --date <YYYY-MM-DD> --output <new-dir>.
   restore-days
            Merge and validate daily spools locally.
@@ -315,8 +318,9 @@ List arguments:
   --root      Fixture root, default: tests/fixtures. --output is an alias.
 
 Examples:
-  mise run fixtures record --source all --root /var/tmp/trainstatus-capture --duration-seconds 900
   mise run fixtures:inspect-recording --root /var/tmp/trainstatus-capture
+  mise run fixtures failures --root /var/tmp/trainstatus-capture --source mta_subway
+  mise run fixtures:replay --root /var/tmp/trainstatus-capture --data-dir /var/tmp/replay-1 --retry-failures
   mise run fixtures list"
     );
 }

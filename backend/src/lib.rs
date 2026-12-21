@@ -1,12 +1,12 @@
 pub mod alerts;
 pub mod api;
 pub mod app;
-#[cfg(feature = "fixture-capture")]
 pub mod fixtures;
 pub mod geometry;
 pub mod integrations;
 pub mod network;
 pub mod operations;
+pub mod recording;
 pub mod source;
 pub mod sources;
 pub mod storage;

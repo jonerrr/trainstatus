@@ -5,15 +5,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::Staging;
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, NaiveTime};
-use uuid::Uuid;
 
-use super::recording::spool;
-use crate::source::Source;
+use crate::{
+    recording::{
+        coverage::{Coverage, MAX_GAP},
+        format::SPOOL_VERSION_DIR,
+        spool,
+    },
+    source::Source,
+};
 
 pub fn export_day(root: &Path, date: NaiveDate, output: &Path) -> Result<()> {
-    ensure!(root.join("v1").is_dir(), "recording spool is missing");
+    ensure!(
+        root.join(SPOOL_VERSION_DIR).is_dir(),
+        "recording spool ({SPOOL_VERSION_DIR}) is missing"
+    );
     let from = date.and_time(NaiveTime::MIN).and_utc();
     let to = date
         .succ_opt()
@@ -23,37 +32,61 @@ pub fn export_day(root: &Path, date: NaiveDate, output: &Path) -> Result<()> {
     let stage = Staging::new(output)?;
     let mut found = false;
     for source in Source::ALL {
-        let relative = Path::new("v1").join(source.as_str());
+        let relative = Path::new(SPOOL_VERSION_DIR).join(source.as_str());
+        let mut coverage = Coverage::default();
         let mut static_ids = BTreeSet::new();
+        let mut payload_ids = BTreeSet::new();
         for segment in spool::scan_segments(root, source)? {
             if segment.first_at < to && segment.last_at >= from {
                 let file = segment
                     .path
                     .file_name()
                     .context("missing segment filename")?;
-                stage.add(&segment.path, &relative.join("segments").join(file))?;
-                static_ids.extend(segment.static_ids);
+                stage_file(
+                    &stage.path,
+                    &segment.path,
+                    &relative.join("segments").join(file),
+                )?;
+                let verified = segment.verify()?;
+                coverage.extend(verified.coverage);
+                static_ids.extend(verified.static_ids);
+                payload_ids.extend(verified.payload_ids);
                 found = true;
             }
         }
+        if !coverage
+            .spans
+            .iter()
+            .any(|(a, b)| *a <= from + MAX_GAP && *b >= to - MAX_GAP)
+        {
+            eprintln!(
+                "warning: {source} incomplete realtime coverage for {date}: {}",
+                coverage.report()
+            );
+        }
         for id in static_ids {
-            spool::load_static(root, source, &id)?;
+            spool::load_static_blob(root, source, &id)?;
             let file = relative.join("static").join(format!("{id}.cbor.zst"));
-            stage.add(&root.join(&file), &file)?;
+            stage_file(&stage.path, &root.join(&file), &file)?;
+        }
+        for id in payload_ids {
+            spool::load_payload_blob(root, source, &id)?;
+            let file = relative.join("payloads").join(format!("{id}.cbor.zst"));
+            stage_file(&stage.path, &root.join(&file), &file)?;
         }
     }
     ensure!(found, "no sealed segments overlap {date}");
-    stage.install(output)
+    stage.install()
 }
 
 pub fn restore_days(inputs: &[PathBuf], output: &Path) -> Result<()> {
     ensure!(!inputs.is_empty(), "provide at least one daily spool");
     let stage = Staging::new(output)?;
     for input in inputs {
-        let version = input.join("v1");
+        let version = input.join(SPOOL_VERSION_DIR);
         ensure!(
             fs::symlink_metadata(&version).is_ok_and(|metadata| metadata.is_dir()),
-            "{} has no v1 spool directory",
+            "{} has no {SPOOL_VERSION_DIR} spool directory",
             input.display()
         );
         for source in fs::read_dir(&version)? {
@@ -72,92 +105,62 @@ pub fn restore_days(inputs: &[PathBuf], output: &Path) -> Result<()> {
                 let kind = group.file_name();
                 ensure!(
                     group.file_type()?.is_dir()
-                        && matches!(kind.to_str(), Some("segments" | "static")),
+                        && matches!(kind.to_str(), Some("segments" | "static" | "payloads")),
                     "invalid spool directory {}",
                     group.path().display()
                 );
                 for file in fs::read_dir(group.path())? {
                     let file = file?;
                     let name = file.file_name();
+                    if kind == "segments" && name.to_string_lossy().ends_with(".cbor.index") {
+                        continue;
+                    }
                     let stem = name
                         .to_str()
                         .and_then(|name| name.strip_suffix(".cbor.zst"));
                     ensure!(
                         file.file_type()?.is_file()
-                            && stem.is_some_and(|stem| kind == "segments" || spool::valid_digest(stem)),
+                            && stem.is_some_and(|stem| kind == "segments"
+                                || spool::valid_digest(stem)),
                         "invalid spool file {}",
                         file.path().display()
                     );
                     let path = file.path();
-                    stage.add(&path, path.strip_prefix(input)?)?;
+                    stage_file(&stage.path, &path, path.strip_prefix(input)?)?;
                 }
             }
         }
     }
     let mut segments = 0;
     for source in Source::ALL {
-        segments += spool::inspect(&stage.0, source)?.segments;
+        segments += spool::inspect(&stage.path, source, true)?.segments;
     }
     ensure!(segments > 0, "no sealed segments in the daily spools");
-    stage.install(output)
+    stage.install()
 }
 
-struct Staging(PathBuf);
-
-impl Staging {
-    fn new(output: &Path) -> Result<Self> {
-        ensure!(
-            !output.try_exists()?,
-            "{} must be a new path",
-            output.display()
-        );
-        let parent = output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let path = parent.join(format!(".trainstatus-spool-{}", Uuid::new_v4()));
-        fs::create_dir(&path).with_context(|| format!("create {}", path.display()))?;
-        Ok(Self(path))
-    }
-
-    fn add(&self, input: &Path, relative: &Path) -> Result<()> {
-        let target = self.0.join(relative);
-        fs::create_dir_all(target.parent().expect("spool file has a parent"))?;
-        match fs::hard_link(input, &target) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                fs::copy(input, &target)?;
-                Ok(())
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let hash = |path: &Path| -> io::Result<_> {
-                    Ok(blake3::Hasher::new()
-                        .update_reader(File::open(path)?)?
-                        .finalize())
-                };
-                ensure!(
-                    hash(input)? == hash(&target)?,
-                    "conflicting spool file {}",
-                    relative.display()
-                );
-                Ok(())
-            }
-            Err(error) => Err(error).with_context(|| format!("stage {}", input.display())),
+fn stage_file(stage: &Path, input: &Path, relative: &Path) -> Result<()> {
+    let target = stage.join(relative);
+    fs::create_dir_all(target.parent().expect("spool file has a parent"))?;
+    match fs::hard_link(input, &target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            fs::copy(input, &target)?;
+            Ok(())
         }
-    }
-
-    fn install(self, output: &Path) -> Result<()> {
-        ensure!(
-            !output.try_exists()?,
-            "{} must be a new path",
-            output.display()
-        );
-        fs::rename(&self.0, output).with_context(|| format!("install spool {}", output.display()))
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let hash = |path: &Path| -> io::Result<_> {
+                Ok(blake3::Hasher::new()
+                    .update_reader(File::open(path)?)?
+                    .finalize())
+            };
+            ensure!(
+                hash(input)? == hash(&target)?,
+                "conflicting spool file {}",
+                relative.display()
+            );
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("stage {}", input.display())),
     }
 }

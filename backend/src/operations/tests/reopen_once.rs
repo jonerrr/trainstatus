@@ -96,7 +96,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
     )
     .unwrap();
     owner
-        .commit_blocking(CollectedSnapshot {
+        .commit(CollectedSnapshot {
             trips: vec![],
             ..input.clone()
         })
@@ -130,8 +130,8 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
             .unwrap();
     }
     input.trips[0].1.pop();
-    let first = owner.commit_blocking(input.clone()).unwrap().0;
-    let second = owner.commit_blocking(input).unwrap().0;
+    let first = owner.commit(input.clone()).unwrap();
+    let second = owner.commit(input).unwrap();
     assert_eq!(
         first
             .stop_times
@@ -228,7 +228,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
     )
     .unwrap();
     owner
-        .commit_blocking(CollectedSnapshot {
+        .commit(CollectedSnapshot {
             trips: vec![],
             ..input.clone()
         })
@@ -263,7 +263,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
     }
     let point = geo::Point::new(-73.999, 40.7);
     let snapshot = owner
-        .commit_blocking(CollectedSnapshot {
+        .commit(CollectedSnapshot {
             trips: vec![],
             positions: vec![VehicleObservation {
                 vehicle_id: "bus".into(),
@@ -280,8 +280,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
             }],
             ..input
         })
-        .unwrap()
-        .0;
+        .unwrap();
     assert!(snapshot.trips.is_empty());
     assert_eq!(snapshot.positions[0].trip_id, Some(id));
     assert_eq!(
@@ -341,7 +340,7 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
     )
     .unwrap();
     owner
-        .commit_blocking(CollectedSnapshot {
+        .commit(CollectedSnapshot {
             trips: vec![],
             ..input.clone()
         })
@@ -367,7 +366,7 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
                 40.7,
             ))),
         }];
-        owner.commit_blocking(input.clone()).unwrap();
+        owner.commit(input.clone()).unwrap();
     }
     // Every old provider run retires after its poll; the journal still contains all three acceptances.
     assert!(
@@ -423,7 +422,7 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
     .unwrap();
     let input = poll(Utc::now().trunc_subsecs(6));
     owner
-        .commit_blocking(CollectedSnapshot {
+        .commit(CollectedSnapshot {
             trips: vec![],
             ..input
         })
@@ -459,7 +458,7 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
     )
     .unwrap();
     owner
-        .commit_blocking(poll(DateTime::from_timestamp(1_700_000_000, 0).unwrap()))
+        .commit(poll(DateTime::from_timestamp(1_700_000_000, 0).unwrap()))
         .unwrap();
     drop(owner);
     let operations = context.root.join("operations");

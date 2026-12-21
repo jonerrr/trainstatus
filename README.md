@@ -111,5 +111,5 @@ The `dev.pod.yml.example` file includes a commented Datadog Agent configuration 
 From the repository root:
 
 - `mise run check` — formatting, lint, and lock checks via hk
-- `mise run test:unit` — backend and frontend unit/behavior tests
-- `mise run smoke:storage` — backend filesystem storage smoke (capture replay, HTTP, restart)
+- `mise run test` — backend tests and frontend unit tests
+- `mise run smoke` — backend filesystem storage smoke (capture replay, HTTP, restart)

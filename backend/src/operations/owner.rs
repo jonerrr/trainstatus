@@ -10,7 +10,7 @@ use super::archive::{
 use super::checkpoint;
 use super::history::{ObservationSample, RetainedGeometry, RetainedService, RetainedTrajectories};
 use super::identity::{RunId, partition_key};
-use super::ingestor::{IngestionChanges, SourceSnapshot};
+use super::ingestor::SourceSnapshot;
 use super::samples::SampleStore;
 use super::source::CollectedSnapshot;
 use super::types::trip::{StopVisit, TripRun};
@@ -129,19 +129,15 @@ impl OperationsOwner {
         &self.network_index
     }
 
-    pub async fn commit(
-        &self,
-        snapshot: CollectedSnapshot,
-    ) -> anyhow::Result<(Arc<SourceSnapshot>, IngestionChanges)> {
-        let owner = self.clone();
-        tokio::task::spawn_blocking(move || owner.commit_blocking(snapshot)).await?
-    }
-
-    fn commit_blocking(
-        &self,
-        snapshot: CollectedSnapshot,
-    ) -> anyhow::Result<(Arc<SourceSnapshot>, IngestionChanges)> {
+    pub fn commit(&self, snapshot: CollectedSnapshot) -> anyhow::Result<Arc<SourceSnapshot>> {
         let source = snapshot.source;
+        anyhow::ensure!(
+            snapshot
+                .positions
+                .iter()
+                .all(|position| position.data.source() == source),
+            "Observation has another source"
+        );
         let revision = snapshot
             .network_revision
             .clone()
@@ -216,7 +212,7 @@ impl OperationsOwner {
             record_maintenance_failure(&mut writer, &error);
         }
 
-        let persisted = Arc::new(SourceSnapshot {
+        Ok(Arc::new(SourceSnapshot {
             source,
             committed_at,
             trips,
@@ -224,8 +220,7 @@ impl OperationsOwner {
             positions,
             changes: public_changes,
             network_revision,
-        });
-        Ok((persisted, public_changes))
+        }))
     }
 
     pub async fn load_service(

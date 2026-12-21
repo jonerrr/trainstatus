@@ -1,6 +1,7 @@
 monorepo_root = true
 
 [monorepo]
+lockfile = true
 config_roots = ["backend", "frontend", "geo", "science"]
 
 [tools]
@@ -188,13 +189,13 @@ run = "hk check"
 description = "Apply hk fixes to changed files without staging"
 run = "hk fix"
 
-[tasks."test:unit"]
-description = "Run backend and frontend service-free unit/behavior suites"
-run = { tasks = ["//backend:test:unit", "//frontend:test:unit"] }
+[tasks.test]
+description = "Run backend tests and frontend service-free unit tests"
+run = { tasks = ["//backend:test", "//frontend:test:unit"] }
 
-[tasks."smoke:storage"]
+[tasks.smoke]
 description = "Run the ignored all-source storage recovery and TCP integration smoke test"
-run = { tasks = ["//backend:smoke:storage"] }
+run = { tasks = ["//backend:smoke"] }
 
 [tasks."test:hooks"]
 description = "Validate hk configuration and run its builtin utility tests"

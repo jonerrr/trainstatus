@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,8 +53,11 @@ pub fn create_dir_durable(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `contents` to `path` by creating a sibling `*.part` file, syncing, then renaming.
-pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Write a sibling temporary file, then sync and rename it into place.
+pub fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -81,7 +84,7 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         }
     };
     let result = (|| {
-        file.write_all(contents)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)?;

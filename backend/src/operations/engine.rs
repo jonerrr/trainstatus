@@ -4,11 +4,16 @@ use tokio::{sync::watch, time::sleep};
 use tracing::{Span, error, info, warn};
 
 use super::{
-    ingestor::{OperationsIngestor, SourceSnapshot},
+    ingestor::{OperationsIngestor, ProviderPollRejected, SourceSnapshot},
     owner::StaticReferenceMissing,
     source::{CollectedSnapshot, RealtimeSource},
 };
-use crate::network::controller::NetworkController;
+use crate::integrations::provider::Inputs;
+use crate::network::{controller::NetworkController, index::NetworkRevision};
+use crate::recording::{
+    format::{FailureStage, StreamKind},
+    runtime::CaptureRuntime,
+};
 use crate::source::Source;
 use crate::telemetry::{Operation, metrics::metrics, operation, operation_error_type};
 use crate::trajectory::{service::TrajectoryService, types::HotSnapshot};
@@ -21,6 +26,7 @@ pub struct RealtimeEngine {
     ingestor: OperationsIngestor,
     static_controller: NetworkController,
     trajectories: TrajectoryService,
+    capture: CaptureRuntime,
 }
 
 impl RealtimeEngine {
@@ -28,46 +34,58 @@ impl RealtimeEngine {
         ingestor: OperationsIngestor,
         static_controller: NetworkController,
         trajectories: TrajectoryService,
+        capture: CaptureRuntime,
     ) -> Self {
         Self {
             ingestor,
             static_controller,
             trajectories,
+            capture,
         }
     }
 
     pub async fn run(
         &self,
         sources: Vec<Arc<dyn RealtimeSource>>,
-    ) -> Vec<tokio::task::AbortHandle> {
+        stop: watch::Receiver<bool>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let mut workers = Vec::new();
         for adapter in sources {
             let source = adapter.source();
             let rx = self.ingestor.live_snapshots.subscribe(source);
             let deriver = self.trajectories.clone();
-            workers.push(
-                tokio::spawn(trajectory_worker(
-                    source,
-                    rx,
-                    self.trajectories.clone(),
-                    move |snapshot| {
-                        let deriver = deriver.clone();
-                        async move { deriver.derive(snapshot).await }
-                    },
-                ))
-                .abort_handle(),
-            );
-            workers.push(tokio::spawn(self.clone().collect_source(adapter)).abort_handle());
+            workers.push(tokio::spawn(trajectory_worker(
+                source,
+                rx,
+                self.trajectories.clone(),
+                move |snapshot| {
+                    let deriver = deriver.clone();
+                    async move { deriver.derive(snapshot).await }
+                },
+            )));
+            workers.push(tokio::spawn(
+                self.clone().collect_source(adapter, stop.clone()),
+            ));
         }
         workers
     }
 
-    pub async fn collect_source(self, source: Arc<dyn RealtimeSource>) {
+    pub async fn collect_source(
+        self,
+        source: Arc<dyn RealtimeSource>,
+        mut stop: watch::Receiver<bool>,
+    ) {
         loop {
-            // `collect_once` logs and records its own failures.
-            let _ = self.collect_once(source.as_ref()).await;
-            // Match the existing delay after every attempt, including errors.
-            sleep(Source::REALTIME_INTERVAL).await;
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return,
+                _ = self.collect_once(source.as_ref()) => {}
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return,
+                _ = sleep(Source::REALTIME_INTERVAL) => {}
+            }
         }
     }
 
@@ -102,19 +120,20 @@ impl RealtimeEngine {
             .network_index()
             .get(source_id)
             .ok_or_else(|| anyhow::anyhow!("Network unavailable"))?;
-        let mut snapshot = operation(
-            source_id,
-            Operation::RealtimeCollect,
-            source.collect(revision.clone()),
-        )
-        .await?;
-        snapshot.network_revision = Some(revision);
-        match self.ingestor.ingest(snapshot.clone()).await {
-            Ok(committed) => Ok(committed),
+        let handle =
+            self.capture
+                .begin_attempt(source_id, StreamKind::Realtime, Some(revision.revision_id));
+        let mut snapshot = match collect_snapshot(source, handle.inputs(), revision.clone()).await {
+            Ok(snapshot) => snapshot,
             Err(error) => {
-                if !error.downcast_ref::<StaticReferenceMissing>().is_some() {
-                    return Err(error);
-                }
+                handle.finish_err(None);
+                return Err(error);
+            }
+        };
+        snapshot.network_revision = Some(revision);
+        let (result, handle) = match self.ingestor.ingest(snapshot.clone()).await {
+            Err(error) if error.is::<StaticReferenceMissing>() => {
+                let recovery = handle.finish_static_recovery_initial();
                 warn!(
                     name = "trainstatus.realtime.static_recovery",
                     "missing static data; forcing static import before retry"
@@ -128,17 +147,55 @@ impl RealtimeEngine {
                     .network_index()
                     .get(source_id)
                     .ok_or_else(|| anyhow::anyhow!("Network unavailable after refresh"))?;
+                let retry_handle =
+                    self.capture
+                        .begin_retry_attempt(source_id, revision.revision_id, recovery);
                 let snapshot = match snapshot.renormalize.as_ref() {
-                    Some(normalize) => normalize(revision)?,
+                    Some(normalize) => match normalize(revision) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            retry_handle.finish_err(Some(FailureStage::Normalize));
+                            return Err(error);
+                        }
+                    },
                     None => CollectedSnapshot {
                         network_revision: Some(revision),
                         ..snapshot
                     },
                 };
-                self.ingestor.ingest(snapshot).await
+                (self.ingestor.ingest(snapshot).await, retry_handle)
+            }
+            result => (result, handle),
+        };
+        match &result {
+            Ok(committed) => {
+                handle.finish_success(committed.trips.is_empty() && committed.positions.is_empty())
+            }
+            Err(error) => {
+                let stage =
+                    if error.is::<StaticReferenceMissing>() || error.is::<ProviderPollRejected>() {
+                        FailureStage::Validate
+                    } else {
+                        FailureStage::Persist
+                    };
+                handle.finish_err(Some(stage));
             }
         }
+        result
     }
+}
+
+pub async fn collect_snapshot(
+    source: &dyn RealtimeSource,
+    inputs: Inputs<'_>,
+    revision: Arc<NetworkRevision>,
+) -> anyhow::Result<CollectedSnapshot> {
+    operation(
+        source.source(),
+        Operation::RealtimeCollect,
+        source.collect(inputs, revision),
+    )
+    .await
 }
 
 /// The closure is the derivation operation, not an adapter abstraction. Keeping

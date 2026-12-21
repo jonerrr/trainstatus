@@ -4,11 +4,12 @@ version = "2.3.2"
 edition = "2024"
 
 default-run = "backend"
+autotests = false
+autobenches = false
 
 [[bin]]
 name = "fixtures"
 path = "src/fixtures/main.rs"
-required-features = ["fixture-capture"]
 
 [dependencies]
 anyhow = "1.0.100"
@@ -63,33 +64,22 @@ prost-build = "0.14.1"
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 
-[features]
-fixture-capture = []
-integration-tests = []
-
 [profile.profiling]
 inherits = "release"
 debug = true
 
 [[test]]
-name = "behavior"
-path = "tests/behavior.rs"
-required-features = ["fixture-capture"]
+name = "suite"
+path = "tests/suite.rs"
 
 [[test]]
-name = "integration"
-path = "tests/integration.rs"
-required-features = ["fixture-capture", "integration-tests"]
+name = "smoke"
+path = "tests/smoke.rs"
 
-[[test]]
-name = "performance"
-path = "tests/performance.rs"
-required-features = ["fixture-capture", "integration-tests"]
-
-[[test]]
-name = "storage_smoke"
-path = "tests/storage_smoke.rs"
-required-features = ["fixture-capture", "integration-tests"]
+[[bench]]
+name = "bench"
+path = "benches/bench.rs"
+harness = false
 
 [lints.clippy]
 pub_use = "deny"

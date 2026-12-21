@@ -33,7 +33,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
             data: PositionData::NjtBus(NjtBusPositionData { occupancy_status }),
         }],
     };
-    owner.commit_blocking(poll(OccupancyStatus::Empty)).unwrap();
+    owner.commit(poll(OccupancyStatus::Empty)).unwrap();
     let (obstruction, before) = {
         let mut writer = owner.sources[source.index()].lock().unwrap();
         let meta: checkpoint::SourceCheckpointMeta =
@@ -47,7 +47,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         (obstruction, writer.journal.next_record_id())
     };
     let failure = owner
-        .commit_blocking(poll(OccupancyStatus::Full))
+        .commit(poll(OccupancyStatus::Full))
         .err()
         .expect("blocked admission must fail while checkpoint storage is unavailable");
     assert!(
@@ -72,10 +72,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         );
     }
     std::fs::remove_file(obstruction).unwrap();
-    let accepted = owner
-        .commit_blocking(poll(OccupancyStatus::Full))
-        .unwrap()
-        .0;
+    let accepted = owner.commit(poll(OccupancyStatus::Full)).unwrap();
     assert_eq!(
         accepted.positions[0].data,
         PositionData::NjtBus(NjtBusPositionData {

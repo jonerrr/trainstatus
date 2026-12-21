@@ -91,62 +91,23 @@ fn multipart_requires_connected_unbranched_endpoints() {
 #[test]
 fn pagination_rejects_errors_duplicates_and_nonprogress() {
     let (_, features) = fixture();
-    let mut all = Vec::new();
+    let mut previous = None;
+    let page = |features, exceeded_transfer_limit, error| PatternPage {
+        features,
+        exceeded_transfer_limit,
+        error,
+    };
+    validate_page(&mut previous, &page(features[..1].to_vec(), true, None)).unwrap();
+    validate_page(&mut previous, &page(features[1..].to_vec(), false, None)).unwrap();
+    assert!(validate_page(&mut previous, &page(vec![], true, None)).is_err());
     assert!(
-        append_page(
-            &mut all,
-            PatternPage {
-                features: features[..1].to_vec(),
-                exceeded_transfer_limit: true,
-                error: None
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !append_page(
-            &mut all,
-            PatternPage {
-                features: features[1..].to_vec(),
-                exceeded_transfer_limit: false,
-                error: None
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        append_page(
-            &mut all,
-            PatternPage {
-                features: vec![],
-                exceeded_transfer_limit: true,
-                error: None
-            }
+        validate_page(
+            &mut previous,
+            &page(vec![], false, Some(serde_json::json!({"code":500})))
         )
         .is_err()
     );
-    assert!(
-        append_page(
-            &mut all,
-            PatternPage {
-                features: vec![],
-                exceeded_transfer_limit: false,
-                error: Some(serde_json::json!({"code":500}))
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        append_page(
-            &mut all,
-            PatternPage {
-                features,
-                exceeded_transfer_limit: false,
-                error: None
-            }
-        )
-        .is_err()
-    );
+    assert!(validate_page(&mut previous, &page(features, false, None)).is_err());
 }
 
 #[tokio::test]
@@ -161,7 +122,8 @@ async fn recorded_patterns_follow_provider_pagination() {
                 "features": [{"attributes": {"OBJECTID": object_id}}],
                 "exceededTransferLimit": more,
             }))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ),
     };
     let responses = [page("1", 11, false), page("0", 10, true)];

@@ -9,8 +9,8 @@ Run from the directory shown. `mise.toml` in each directory is authoritative.
 | Where       | Command                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
 | root        | `mise run check` / `mise run fix` (hk on changed files)                                                       |
-| root        | `mise run test:unit` (service-free backend + frontend suites)                                                 |
-| `backend/`  | `mise run test` (needs dev Postgres), `mise run sqlx:prepare`                                                 |
+| root        | `mise run test` (backend tests + frontend unit tests), `mise run smoke` (all-source storage/HTTP smoke)       |
+| `backend/`  | `mise run test [filter]`, `mise run smoke`, `mise run bench [workload]`, `mise run bench --root <spool>`      |
 | `frontend/` | `mise run test`, `pnpm check`, `pnpm lint`                                                                    |
 | `backend/`  | `cargo run --bin openapi`, then `pnpm openapi-ts --input <json>` in `frontend/` after any API contract change |
 

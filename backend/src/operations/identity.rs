@@ -63,7 +63,6 @@ impl RunId {
         Some(Self(*hash.finalize().as_bytes()))
     }
 
-    #[cfg(any(test, feature = "fixture-capture"))]
     pub fn arbitrary(label: &str) -> Self {
         Self(*blake3::hash(label.as_bytes()).as_bytes())
     }

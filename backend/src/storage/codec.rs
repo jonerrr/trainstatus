@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -40,7 +40,8 @@ pub fn write_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Re
 
 /// Publish already encoded bytes without repeating serialization and compression.
 pub fn write_encoded_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    replace_file(path, bytes).with_context(|| format!("replace encoded file {}", path.display()))
+    replace_file(path, |file| file.write_all(bytes))
+        .with_context(|| format!("replace encoded file {}", path.display()))
 }
 
 fn encode_codec_file<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<Vec<u8>> {

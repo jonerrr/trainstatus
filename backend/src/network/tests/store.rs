@@ -180,12 +180,8 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         std::env::temp_dir().join(format!("network-schedule-template-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    #[cfg(feature = "fixture-capture")]
     let imported_at: chrono::DateTime<chrono::Utc> = "2026-03-08T12:00:00Z".parse().unwrap();
-    #[cfg(feature = "fixture-capture")]
     let clock = Clock::Recorded(Arc::new(std::sync::Mutex::new(imported_at)));
-    #[cfg(not(feature = "fixture-capture"))]
-    let clock = Clock::System;
     let network = Network::new(storage.clone(), NetworkIndex::new(), clock).unwrap();
     let template = Arc::new(TripTemplate {
         trip_id: "t".into(),
@@ -220,7 +216,6 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         &records[1].trip.template
     ));
     assert_eq!(records[0].expires_at, records[1].expires_at);
-    #[cfg(feature = "fixture-capture")]
     {
         let expires_at = imported_at + chrono::Duration::hours(48);
         assert_eq!(records[0].expires_at, expires_at);

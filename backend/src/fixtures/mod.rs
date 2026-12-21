@@ -1,9 +1,5 @@
 use crate::feed::FeedMessage;
-use crate::integrations::provider::Inputs;
-use crate::network::dataset::NetworkDataset;
 use crate::source::Source;
-use crate::sources::{StaticAdapter, mta_bus, mta_subway, njt_bus};
-use crate::utils::clock::Clock;
 use anyhow::Context;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -13,28 +9,10 @@ use std::{
 };
 
 pub mod daily;
-pub mod recording;
+pub mod failures;
 pub mod replay;
-
-async fn collect_static(
-    source: Source,
-    inputs: Inputs<'_>,
-    clock: &Clock,
-) -> anyhow::Result<NetworkDataset> {
-    match source {
-        Source::MtaSubway => {
-            mta_subway::static_data::MtaSubwayStatic
-                .collect(inputs, clock)
-                .await
-        }
-        Source::MtaBus => mta_bus::static_data::collect(inputs).await,
-        Source::NjtBus => {
-            njt_bus::static_data::NjtBusStatic
-                .collect(inputs, clock)
-                .await
-        }
-    }
-}
+pub mod window;
+pub mod workload;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,4 +186,46 @@ pub fn verify_manifest_payloads(root: &Path, manifest: &FixtureManifest) -> anyh
     }
 
     Ok(())
+}
+
+/// Prepare an offline artifact next to its destination so publication is a rename.
+pub struct Staging {
+    pub path: PathBuf,
+    output: PathBuf,
+}
+
+impl Staging {
+    pub fn new(output: &Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !output.try_exists()?,
+            "{} must be a new path",
+            output.display()
+        );
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let path = parent.join(format!(".trainstatus-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self {
+            path,
+            output: output.to_owned(),
+        })
+    }
+
+    pub fn install(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.output.try_exists()?,
+            "{} must be a new path",
+            self.output.display()
+        );
+        std::fs::rename(&self.path, &self.output)
+            .with_context(|| format!("install {}", self.output.display()))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }

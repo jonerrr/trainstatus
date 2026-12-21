@@ -78,12 +78,22 @@ impl OperationsIngestor {
     }
 
     pub async fn ingest(&self, snapshot: CollectedSnapshot) -> anyhow::Result<Arc<SourceSnapshot>> {
-        crate::telemetry::operation(
-            snapshot.source,
-            crate::telemetry::Operation::RealtimeIngest,
-            self.ingest_committed(snapshot),
+        use tracing::Instrument;
+        let ingestor = self.clone();
+        // Once dispatched, commit and live publication run to completion even if the caller drops.
+        tokio::spawn(
+            async move {
+                let source = snapshot.source;
+                crate::telemetry::operation(
+                    source,
+                    crate::telemetry::Operation::RealtimeIngest,
+                    ingestor.ingest_committed(snapshot),
+                )
+                .await
+            }
+            .in_current_span(),
         )
-        .await
+        .await?
     }
 
     async fn ingest_committed(
@@ -92,14 +102,8 @@ impl OperationsIngestor {
     ) -> anyhow::Result<Arc<SourceSnapshot>> {
         let source = snapshot.source;
         let _guard = self.commit_locks[&source].lock().await;
-        anyhow::ensure!(
-            snapshot
-                .positions
-                .iter()
-                .all(|position| position.data.source() == source),
-            "Observation has another source"
-        );
-        let (persisted, _changes) = self.owner.commit(snapshot).await?;
+        let owner = self.owner.clone();
+        let persisted = tokio::task::spawn_blocking(move || owner.commit(snapshot)).await??;
         self.live_snapshots.publish(persisted.clone());
         if let Some(metrics) = crate::telemetry::metrics::metrics() {
             metrics.committed(persisted.as_ref());

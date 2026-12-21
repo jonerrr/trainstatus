@@ -19,28 +19,28 @@ secrets = ["MTA_API_URL"]
 run = "podman build -f Dockerfile --build-arg MTA_API_URL=${MTA_API_URL} -t ghcr.io/jonerrr/trainstatus-backend ."
 
 [tasks."fixtures"]
-description = "Record, replay, or inspect fixtures; pass --help for command details"
-secrets = ["MTA_API_URL", "MTA_OBA_API_KEY", "NJT_USERNAME", "NJT_PASSWORD"]
+description = "Inspect, extract, retry, or replay v3 capture spools; pass --help for command details"
+env = { MTA_API_URL = "https://mta.invalid" }
 raw_args = true
-run = "cargo run --features fixture-capture --bin fixtures -- $@"
+run = "cargo run --bin fixtures -- $@"
 
 [tasks."fixtures:inspect-recording"]
 description = "Verify sealed raw fixture segments and report coverage without provider credentials"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo run --locked --features fixture-capture --bin fixtures -- inspect-recording"
+run = "cargo run --locked --bin fixtures -- inspect-recording"
 
 [tasks."fixtures:replay"]
 description = "Replay a sealed recording through the backend without provider credentials"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo run --locked --features fixture-capture --bin fixtures -- replay"
+run = "cargo run --locked --bin fixtures -- replay"
 
 [tasks."fixtures:publish"]
 description = "Publish the sealed fixture files for one UTC day with ORAS"
 env = { MTA_API_URL = "https://mta.invalid" }
 usage = '''
-flag "--root <dir>" required=#true help="Recording spool"
+flag "--root <dir>" required=#true env="TRAINSTATUS_FIXTURE_SPOOL" help="Recording spool"
 flag "--date <date>" required=#true help="UTC date (YYYY-MM-DD)"
-flag "--repository <host/path>" required=#true help="OCI registry repository"
+flag "--repository <host/path>" required=#true env="TRAINSTATUS_FIXTURE_REPOSITORY" help="OCI registry repository"
 flag "--revision <n>" default="1" help="Day tag revision"
 flag "--plain-http" help="Connect to a local HTTP registry"
 '''
@@ -51,17 +51,17 @@ set -euo pipefail
 [[ $usage_revision =~ ^[1-9][0-9]*$ ]] || { echo 'Expected a positive --revision' >&2; exit 1; }
 stage=$(mktemp -d -- "$(realpath -- "$usage_root")/.fixture-publish.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-cargo run --locked --features fixture-capture --bin fixtures -- export-day \
+cargo run --locked --bin fixtures -- export-day \
   --root "$usage_root" --date "$usage_date" --output "$stage/spool"
 cd "$stage/spool"
 shopt -s nullglob
 layers=()
-for file in v1/*/{segments,static}/*.cbor.zst; do
+for file in v3/*/{segments,static,payloads}/*.cbor.zst; do
   layers+=("$file:application/zstd")
 done
 http=()
 if [[ ${usage_plain_http:-false} == true ]]; then http+=(--plain-http); fi
-oras push "${http[@]}" -- "$usage_repository:v1-day-${usage_date//-/}-r$usage_revision" "${layers[@]}"
+oras push "${http[@]}" -- "$usage_repository:v3-day-${usage_date//-/}-r$usage_revision" "${layers[@]}"
 '''
 
 [tasks."fixtures:fetch"]
@@ -86,63 +86,43 @@ for reference in "${references[@]}"; do
   oras pull "${http[@]}" --output "$input" -- "$reference"
   inputs+=(--input "$input")
 done
-cargo run --locked --features fixture-capture --bin fixtures -- restore-days \
+cargo run --locked --bin fixtures -- restore-days \
   --root "$usage_root" "${inputs[@]}"
 '''
 
 [tasks."fixtures:oci-smoke"]
 description = "Publish, fetch, and replay against TRAINSTATUS_FIXTURE_REGISTRY on localhost"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo test --locked --features fixture-capture,integration-tests --test integration fixture_registry_round_trip -- --ignored --nocapture"
+run = "cargo test --locked --test suite fixture_registry_round_trip -- --ignored --nocapture"
 
 [tasks.test]
-description = "Run the full backend test suites (behavior, integration, and doctests)"
-run = "mise run test:services full"
-
-[tasks."test:unit"]
-description = "Run private unit and public behavior tests without services"
-env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo test --locked --features fixture-capture --lib --test behavior"
-
-[tasks."test:integration"]
-description = "Run filesystem-backed integration and engine tests"
-run = "mise run test:services integration"
-
-[tasks."test:performance"]
-description = "Run opt-in ingestion benchmarks"
-run = "mise run test:services performance"
-
-[tasks."test:services"]
-description = "Run a suite using isolated local storage directories"
+description = "Run backend private unit tests, public correctness suite, and doctests"
 env = { MTA_API_URL = "https://mta.invalid", RUST_TEST_THREADS = "4" }
-usage = """
-arg "<suite>" {
-  choices "full" "integration" "performance"
-}
+usage = '''
 arg "[filter]" default="" help="Optional Rust test name filter"
-"""
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-case "$usage_suite" in
-  full)
-    cargo test --features fixture-capture,integration-tests --lib --test behavior --test integration "$usage_filter"
-    cargo test --features fixture-capture --doc "$usage_filter"
-    ;;
-  integration)
-    cargo test --features fixture-capture,integration-tests --lib "operations::tests::engine::$usage_filter"
-    cargo test --features fixture-capture,integration-tests --test integration "$usage_filter"
-    ;;
-  performance)
-    cargo test --features fixture-capture,integration-tests --test performance "$usage_filter" -- --ignored --test-threads=1 --nocapture
-    ;;
-esac
+if [[ -n "$usage_filter" ]]; then
+  cargo test --locked --lib --test suite "$usage_filter"
+  cargo test --locked --doc "$usage_filter"
+else
+  cargo test --locked --lib --test suite
+  cargo test --locked --doc
+fi
 '''
 
-[tasks."smoke:storage"]
-description = "Exercise local SSD storage, HTTP handlers, and restart recovery"
+[tasks.smoke]
+description = "Exercise local SSD storage, HTTP handlers, process kill, and restart recovery"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo test --locked --features fixture-capture,integration-tests --test storage_smoke storage_cutover -- --exact --ignored --nocapture --test-threads=1"
+run = "cargo test --locked --test smoke storage_cutover -- --exact --ignored --nocapture --test-threads=1"
+
+[tasks.bench]
+description = "Run release-mode backend benchmarks (standard committed inputs or --root <spool>)"
+env = { MTA_API_URL = "https://mta.invalid" }
+raw_args = true
+run = "cargo bench --locked --bench bench -- $@"
 
 [tasks.openapi]
 description = "Export the current OpenAPI contract without starting workers"

@@ -4,6 +4,7 @@ mod checkpoint;
 mod dedup_run;
 mod engine;
 mod hot_retirement;
+mod ingestor;
 mod normalize;
 mod partition_date;
 mod samples;

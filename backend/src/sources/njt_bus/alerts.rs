@@ -1,7 +1,6 @@
 use super::{NJT_ALERTS_URL, njt_post_future, token_for};
 use crate::alerts::{
-    gtfs::{GtfsAlertSource, active_periods, run_pipeline},
-    store::Alerts,
+    gtfs::{GtfsAlertSource, active_periods, collect},
     types::{
         AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection, AlertTranslation,
     },
@@ -135,7 +134,11 @@ impl AlertsAdapter for NjtBusAlerts {
         Source::NjtBus
     }
 
-    async fn run(&self, alerts: &Alerts, clock: &Clock) -> anyhow::Result<()> {
-        run_pipeline(self, alerts, clock).await
+    async fn collect(
+        &self,
+        inputs: Inputs<'_>,
+        clock: &Clock,
+    ) -> anyhow::Result<Option<AlertCollection>> {
+        collect(self, inputs, clock).await
     }
 }

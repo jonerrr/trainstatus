@@ -39,13 +39,20 @@ async fn run() -> anyhow::Result<()> {
             .await?;
     tracing::info!(name: "trainstatus.listening", address = %listener.local_addr()?, "Listening");
 
+    let shutdown_app = std::sync::Arc::new(tokio::sync::Mutex::new(Some(application)));
+    let app_for_shutdown = shutdown_app.clone();
     axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!(name: "trainstatus.stopping", "Stopping Train Status API");
-            application.shutdown();
+            if let Some(app) = app_for_shutdown.lock().await.take() {
+                app.shutdown().await;
+            }
         })
         .await?;
+    if let Some(app) = shutdown_app.lock().await.take() {
+        app.shutdown().await;
+    }
     Ok(())
 }
 

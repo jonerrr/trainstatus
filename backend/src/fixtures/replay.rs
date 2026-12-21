@@ -1,27 +1,29 @@
 use std::{
-    path::{Path, PathBuf},
+    fs,
+    path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use tokio::{net::TcpListener, sync::watch};
+use uuid::Uuid;
 
-use super::{
-    FixtureKind,
-    recording::{
-        Poll, PollOutcome,
-        spool::{self, PollReader},
-    },
-};
+use super::workload::{self, Decoded, Workload};
 use crate::{
-    alerts::gtfs,
-    app::LocalApplication,
-    integrations::provider::Inputs,
-    operations::{ingestor::ProviderPollRejected, owner::StaticReferenceMissing},
+    app::{self, LocalApplication},
+    network::{
+        index::{NetworkIndex, NetworkRevision},
+        schedule::{SCHEDULE_RETENTION, ScheduledTripEntry},
+        store::Network,
+    },
+    operations::{
+        engine::trajectory_worker, ingestor::ProviderPollRejected, owner::StaticReferenceMissing,
+    },
+    recording::format::{AttemptOutcome, StaticBinding, StreamKind},
     source::Source,
-    sources::{mta_bus, mta_subway, njt_bus},
     storage::store::Storage,
     utils::clock::Clock,
 };
@@ -34,12 +36,43 @@ pub struct Options {
     pub to: Option<DateTime<Utc>>,
     pub warmup_from: Option<DateTime<Utc>>,
     pub paced: bool,
+    pub record_timings: bool,
+    pub retry_failures: bool,
+    pub speed: f64,
+    pub serve_addr: Option<String>,
+    pub derive_trajectories: bool,
+}
+
+pub struct CommitTiming {
+    pub at: DateTime<Utc>,
+    pub elapsed: Duration,
+}
+
+#[derive(Default, Serialize)]
+pub struct RetrySummary {
+    pub recovered: u64,
+    pub still_failing: u64,
+    pub changed_outcome: u64,
+    pub insufficient_context: u64,
+}
+
+impl RetrySummary {
+    fn record_success(&mut self, empty: bool) {
+        if empty {
+            self.changed_outcome += 1;
+        } else {
+            self.recovered += 1;
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
 pub struct Report {
+    #[serde(skip)]
+    pub timings: [Vec<CommitTiming>; Source::ALL.len()],
     pub static_imports: u64,
     pub realtime_applied: u64,
+    pub degraded_polls: u64,
     pub alerts_applied: u64,
     pub failed_polls: u64,
     pub cancelled_polls: u64,
@@ -49,21 +82,20 @@ pub struct Report {
     pub changed_trips: u64,
     pub changed_visits: u64,
     pub changed_positions: u64,
+    pub retry_outcomes: RetrySummary,
     pub last_realtime_commit_at: Option<DateTime<Utc>>,
     pub elapsed_seconds: f64,
-}
-
-struct Input {
-    source: Source,
-    reader: PollReader,
-    next: Option<Poll>,
-    static_id: Option<String>,
+    pub measured_seconds: f64,
 }
 
 pub async fn replay(options: Options) -> Result<Report> {
+    Ok(replay_with_app(options).await?.0)
+}
+
+pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplication)> {
     ensure!(
-        options.root.join("v1").is_dir(),
-        "recording spool is missing"
+        options.speed.is_finite() && options.speed > 0.0,
+        "--speed must be a finite positive number"
     );
     if options.warmup_from.is_some() {
         ensure!(
@@ -78,25 +110,16 @@ pub async fn replay(options: Options) -> Result<Report> {
         ensure!(from < to, "--from must precede --to");
     }
     let start = options.warmup_from.or(options.from);
-    let mut inputs = Vec::new();
-    for &source in &options.sources {
-        let mut reader = PollReader::open(&options.root, source, start, options.to)?;
-        let next = reader.next_poll()?;
-        inputs.push(Input {
-            source,
-            reader,
-            next,
-            static_id: None,
-        });
-    }
-    let first_at = inputs
-        .iter()
-        .filter_map(|input| input.next.as_ref().map(Poll::event_at))
-        .min()
-        .context("no sealed polls fall inside the requested range")?;
+    let mut workload = Workload::open(&options.root, &options.sources, start, options.to)?;
+    let mut next = workload.next_poll()?;
+    let first_at = next
+        .as_ref()
+        .context("no sealed polls fall inside the requested range")?
+        .attempt
+        .event_at();
 
     // Replaying into a directory with existing state would change the workload.
-    std::fs::create_dir(&options.data_dir).with_context(|| {
+    fs::create_dir(&options.data_dir).with_context(|| {
         format!(
             "create new replay data directory {}",
             options.data_dir.display()
@@ -105,150 +128,309 @@ pub async fn replay(options: Options) -> Result<Report> {
     let time = Arc::new(Mutex::new(start.unwrap_or(first_at)));
     let clock = Clock::Recorded(time.clone());
     let local = LocalApplication::open(Storage::open(&options.data_dir)?, clock.clone())?;
+
+    let mut traj_workers = Vec::new();
+    let (http_stop, http_stop_rx) = watch::channel(false);
+    let http_task = if let Some(addr) = &options.serve_addr {
+        for &source in &options.sources {
+            let rx = local.ingestor.live_snapshots.subscribe(source);
+            let deriver = local.state.trajectories.clone();
+            traj_workers.push(tokio::spawn(trajectory_worker(
+                source,
+                rx,
+                local.state.trajectories.clone(),
+                move |snapshot| {
+                    let deriver = deriver.clone();
+                    async move { deriver.derive(snapshot).await }
+                },
+            )));
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind replay API listener on {addr}"))?;
+        let service = app::http_service(local.state.clone());
+        let mut stop_rx = http_stop_rx;
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                axum::ServiceExt::<axum::extract::Request>::into_make_service(service),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.wait_for(|v| *v).await;
+            })
+            .await;
+        }))
+    } else {
+        None
+    };
+    let derive_inline = options.derive_trajectories && options.serve_addr.is_none();
+
     let started = Instant::now();
+    let mut measured_start = None;
     let mut report = Report::default();
     let mut last_at: Option<DateTime<Utc>> = None;
-    while let Some(input) = inputs
-        .iter_mut()
-        .filter(|input| input.next.is_some())
-        .min_by_key(|input| {
-            (
-                input.next.as_ref().unwrap().event_at(),
-                input.source.index(),
-            )
-        })
-    {
-        let poll = input.next.take().unwrap();
-        let at = poll.event_at();
+    let index = local.network.network_index();
+    let mut previous_revisions: [Option<Arc<NetworkRevision>>; Source::ALL.len()] =
+        Default::default();
+    let mut warmup = Report::default();
+    while let Some(recorded) = next {
+        let source = recorded.source;
+        let at = recorded.attempt.event_at();
         let measured = options.from.is_none_or(|from| at >= from);
-        let mut warmup = Report::default();
-        let counts = if measured { &mut report } else { &mut warmup };
         if options.paced
             && let Some(last) = last_at
             && let Ok(delay) = (at - last).to_std()
         {
-            tokio::time::sleep(delay).await;
+            let scaled = Duration::from_secs_f64(delay.as_secs_f64() / options.speed);
+            if http_task.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = tokio::time::sleep(scaled) => {}
+                }
+            } else {
+                tokio::time::sleep(scaled).await;
+            }
         }
         last_at = Some(at);
-        *time.lock().unwrap() = at;
-        input
-            .apply(poll, &local, &options.root, &clock, counts)
-            .await?;
-        input.next = input.reader.next_poll()?;
-    }
-    report.elapsed_seconds = started.elapsed().as_secs_f64();
-    Ok(report)
-}
-
-impl Input {
-    async fn apply(
-        &mut self,
-        poll: Poll,
-        local: &LocalApplication,
-        root: &Path,
-        clock: &Clock,
-        counts: &mut Report,
-    ) -> Result<()> {
-        let at = poll.event_at();
-        match poll.outcome {
-            PollOutcome::Failed => {
-                counts.failed_polls += 1;
-                return Ok(());
-            }
-            PollOutcome::Cancelled => {
-                counts.cancelled_polls += 1;
-                return Ok(());
-            }
-            PollOutcome::Success | PollOutcome::Empty => {}
-        }
-        let refreshing = poll.kind == FixtureKind::Static;
-        ensure!(
-            !refreshing || poll.static_id.is_some(),
-            "successful static poll lacks a capture ID"
-        );
-        if let Some(id) = poll.static_id
-            && (refreshing || self.static_id.as_ref() != Some(&id))
+        let counts = if measured {
+            measured_start.get_or_insert_with(Instant::now);
+            &mut report
+        } else {
+            &mut warmup
+        };
+        if let Some(binding) = &recorded.static_update
+            && index
+                .get(source)
+                .is_none_or(|revision| revision.revision_id != binding.revision_id)
         {
-            import_static(local, root, self.source, &id, clock).await?;
-            self.static_id = Some(id);
+            previous_revisions[source.index()] = index.get(source);
+            hydrate_static(&local, &options.root, source, binding).await?;
             counts.static_imports += 1;
         }
-        if refreshing {
-            return Ok(());
-        }
-        let provider = Inputs::Replay(&poll.responses);
-        if poll.kind == FixtureKind::Alerts {
-            let alerts = match self.source {
-                Source::MtaSubway => {
-                    gtfs::collect(&mta_subway::alerts::MtaSubwayAlerts, provider, clock).await
-                }
-                Source::MtaBus => {
-                    gtfs::collect(&mta_bus::alerts::MtaBusAlerts, provider, clock).await
-                }
-                Source::NjtBus => {
-                    gtfs::collect(&njt_bus::alerts::NjtBusAlerts, provider, clock).await
-                }
-            };
-            match alerts {
-                Ok(Some(alerts)) => {
-                    let saved = local.state.alerts.save_all(alerts).await?;
-                    counts.alerts_applied += 1;
-                    counts.empty_polls_applied += u64::from(saved == 0);
-                }
-                Ok(None) => {}
-                Err(error) => counts.reject(self.source, poll.kind, at, &error),
-            }
-            return Ok(());
-        }
-
-        if self.static_id.is_none() {
-            counts.missing_static += 1;
-            return Ok(());
-        }
-        let revision = local
-            .network
-            .network_index()
-            .get(self.source)
-            .context("static import did not publish a revision")?;
-        let snapshot = match self.source {
-            Source::MtaSubway => mta_subway::realtime::collect(provider).await,
-            Source::MtaBus => {
-                mta_bus::realtime::MtaBusRealtime
-                    .collect_inputs(provider)
-                    .await
-            }
-            Source::NjtBus => {
-                njt_bus::realtime::NjtBusRealtime
-                    .collect_inputs(provider, revision.clone())
-                    .await
-            }
+        let is_retry = options.retry_failures && recorded.attempt.outcome == AttemptOutcome::Failed;
+        // A source has one realtime poll in flight, so only its next poll can
+        // still need the revision that was active before the refresh.
+        let previous = if recorded.attempt.kind == StreamKind::Realtime {
+            previous_revisions[source.index()].take()
+        } else {
+            None
         };
-        let mut snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                counts.reject(self.source, poll.kind, at, &error);
-                return Ok(());
-            }
-        };
-        snapshot.network_revision = Some(revision);
-        let committed = match local.ingestor.ingest(snapshot).await {
-            Ok(committed) => committed,
-            Err(error)
-                if error.is::<StaticReferenceMissing>() || error.is::<ProviderPollRejected>() =>
+        let mut isolated_app = None;
+        let revision = if recorded.attempt.kind == StreamKind::Realtime
+            && (is_retry
+                || matches!(
+                    recorded.attempt.outcome,
+                    AttemptOutcome::Success | AttemptOutcome::Empty | AttemptOutcome::Degraded
+                ))
+            && let Some(binding) = &recorded.attempt.static_binding
+            && !recorded.attempt.baseline_missing
+        {
+            let current = index.get(source);
+            if current
+                .as_ref()
+                .is_some_and(|revision| revision.revision_id == binding.revision_id)
             {
-                counts.reject(self.source, poll.kind, at, &error);
-                return Ok(());
+                current
+            } else if current.is_none() && is_retry {
+                hydrate_static(&local, &options.root, source, binding).await?;
+                counts.static_imports += 1;
+                index.get(source)
+            } else if is_retry {
+                let scratch = ScratchDir::new("retry-rt")?;
+                let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
+                let scratch_app =
+                    LocalApplication::open(Storage::open(&scratch.0)?, scratch_clock)?;
+                hydrate_static(&scratch_app, &options.root, source, binding).await?;
+                let revision = scratch_app.network.network_index().get(source);
+                isolated_app = Some((scratch, scratch_app));
+                revision
+            } else {
+                Some(match previous {
+                    Some(previous) if previous.revision_id == binding.revision_id => previous,
+                    _ => load_pinned_revision(&options.root, source, binding).await?,
+                })
             }
-            Err(error) => return Err(error),
+        } else {
+            None
         };
-        counts.realtime_applied += 1;
-        counts.empty_polls_applied +=
-            u64::from(committed.trips.is_empty() && committed.positions.is_empty());
-        counts.last_realtime_commit_at = Some(committed.committed_at);
-        counts.changed_trips += committed.changes.trips as u64;
-        counts.changed_visits += committed.changes.stop_times as u64;
-        counts.changed_positions += committed.changes.positions as u64;
-        Ok(())
+        *time.lock().unwrap() = at;
+        match recorded
+            .decode(&options.root, revision, &clock, is_retry)
+            .await?
+        {
+            Decoded::Failed => counts.failed_polls += 1,
+            Decoded::Cancelled => counts.cancelled_polls += 1,
+            Decoded::MissingStatic => counts.missing_static += 1,
+            Decoded::NoChange => {
+                if is_retry {
+                    counts.retry_outcomes.changed_outcome += 1;
+                }
+            }
+            Decoded::InsufficientContext => {
+                counts.failed_polls += 1;
+                counts.retry_outcomes.insufficient_context += 1;
+            }
+            Decoded::Rejected(error) if is_retry => {
+                counts.failed_polls += 1;
+                counts.retry_outcomes.still_failing += 1;
+                eprintln!(
+                    "{source} {} retry at {at} still failing: {error:#}",
+                    recorded.attempt.kind
+                );
+            }
+            Decoded::StaticCandidate(dataset) => {
+                let scratch = ScratchDir::new("retry-static")?;
+                let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
+                let result = match Network::new(
+                    Storage::open(&scratch.0)?,
+                    NetworkIndex::default(),
+                    scratch_clock,
+                ) {
+                    Ok(network) => network.persist(dataset).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(_) => counts.retry_outcomes.recovered += 1,
+                    Err(error) => {
+                        counts.failed_polls += 1;
+                        counts.retry_outcomes.still_failing += 1;
+                        eprintln!("{source} static retry at {at} still failing: {error:#}");
+                    }
+                }
+            }
+            Decoded::Rejected(error) => counts.reject(source, recorded.attempt.kind, at, &error),
+            Decoded::Alerts(alerts) => {
+                let saved = local.state.alerts.save_all(alerts).await?;
+                counts.alerts_applied += 1;
+                counts.empty_polls_applied += u64::from(saved == 0);
+                if recorded.attempt.outcome == AttemptOutcome::Degraded {
+                    counts.degraded_polls += 1;
+                }
+                if is_retry {
+                    counts.retry_outcomes.record_success(saved == 0);
+                }
+            }
+            Decoded::Realtime(snapshot) => {
+                let isolated = isolated_app.is_some();
+                let target = isolated_app.as_ref().map_or(&local, |(_, app)| app);
+                let started = (!isolated && measured && options.record_timings).then(Instant::now);
+                if recorded.attempt.outcome == AttemptOutcome::Degraded {
+                    counts.degraded_polls += 1;
+                }
+                match target.ingestor.ingest(snapshot).await {
+                    Ok(committed) => {
+                        let empty = committed.trips.is_empty() && committed.positions.is_empty();
+                        if is_retry {
+                            counts.retry_outcomes.record_success(empty);
+                        }
+                        if !isolated {
+                            if let Some(started) = started {
+                                counts.timings[source.index()].push(CommitTiming {
+                                    at,
+                                    elapsed: started.elapsed(),
+                                });
+                            }
+                            counts.realtime_applied += 1;
+                            counts.empty_polls_applied += u64::from(empty);
+                            counts.last_realtime_commit_at = Some(committed.committed_at);
+                            counts.changed_trips += committed.changes.trips as u64;
+                            counts.changed_visits += committed.changes.stop_times as u64;
+                            counts.changed_positions += committed.changes.positions as u64;
+                            if derive_inline {
+                                let hot = local.state.trajectories.derive(committed).await?;
+                                local.state.trajectories.publish_live(source, hot).await;
+                            }
+                        }
+                    }
+                    Err(error)
+                        if error.is::<StaticReferenceMissing>()
+                            || error.is::<ProviderPollRejected>() =>
+                    {
+                        if isolated {
+                            counts.failed_polls += 1;
+                            eprintln!("{source} realtime retry at {at} rejected: {error:#}");
+                        } else {
+                            counts.reject(source, StreamKind::Realtime, at, &error);
+                        }
+                        if is_retry {
+                            counts.retry_outcomes.still_failing += 1;
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        drop(isolated_app);
+        next = workload.next_poll()?;
+    }
+    let finished = Instant::now();
+    report.elapsed_seconds = finished.duration_since(started).as_secs_f64();
+    if let Some(start) = measured_start {
+        report.measured_seconds = finished.duration_since(start).as_secs_f64();
+    }
+    let _ = http_stop.send(true);
+    if let Some(task) = http_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+    for worker in traj_workers {
+        worker.abort();
+    }
+    Ok((report, local))
+}
+
+async fn hydrate_static(
+    local: &LocalApplication,
+    root: &std::path::Path,
+    source: Source,
+    binding: &StaticBinding,
+) -> Result<()> {
+    let dataset = workload::decode_static(root, source, binding).await?;
+    local
+        .network
+        .persist_revision(
+            dataset,
+            binding.revision_id,
+            Some(binding.imported_at),
+            |_| {},
+        )
+        .await
+}
+
+/// A binding outside the selected window can supply its own schedules. Retained
+/// schedules from earlier imports still require those imports in the warm-up.
+async fn load_pinned_revision(
+    root: &std::path::Path,
+    source: Source,
+    binding: &StaticBinding,
+) -> Result<Arc<NetworkRevision>> {
+    let dataset = workload::decode_static(root, source, binding).await?;
+    dataset.validate()?;
+    let expires_at = binding.imported_at + SCHEDULE_RETENTION;
+    let schedules = dataset
+        .scheduled_trips
+        .iter()
+        .cloned()
+        .map(|trip| ScheduledTripEntry { trip, expires_at });
+    let mut revision = NetworkRevision::from_dataset_with_schedules(&dataset, schedules);
+    revision.revision_id = binding.revision_id;
+    revision.imported_at = binding.imported_at;
+    Ok(Arc::new(revision))
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("trainstatus-{label}-{}", Uuid::now_v7()));
+        fs::create_dir(&path).with_context(|| format!("create scratch dir {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -256,28 +438,11 @@ impl Report {
     fn reject(
         &mut self,
         source: Source,
-        kind: FixtureKind,
+        kind: StreamKind,
         at: DateTime<Utc>,
         error: &anyhow::Error,
     ) {
         eprintln!("{source} {kind} replay at {at} rejected: {error:#}");
         self.rejected_polls += 1;
     }
-}
-
-async fn import_static(
-    local: &LocalApplication,
-    root: &Path,
-    source: Source,
-    id: &str,
-    clock: &Clock,
-) -> Result<()> {
-    let root = root.to_owned();
-    let id_owned = id.to_owned();
-    let responses =
-        tokio::task::spawn_blocking(move || spool::load_static(&root, source, &id_owned)).await??;
-    let dataset = super::collect_static(source, Inputs::Replay(&responses), clock)
-        .await
-        .with_context(|| format!("decode {source} static revision {id}"))?;
-    local.network.persist(dataset).await
 }

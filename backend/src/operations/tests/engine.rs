@@ -30,6 +30,7 @@ impl RealtimeSource for LiteralSource {
     }
     async fn collect(
         &self,
+        _inputs: Inputs<'_>,
         revision: Arc<crate::network::index::NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
         if self.fail {
@@ -120,7 +121,16 @@ async fn successful_collection_publishes_snapshot() {
     let index = NetworkIndex::new();
     let network =
         crate::network::store::Network::new(storage.clone(), index.clone(), Clock::System).unwrap();
-    let controller = controller::run(&network, vec![Arc::new(LiteralStatic)], &Clock::System).await;
+    let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+    let capture = crate::recording::runtime::CaptureRuntime::disabled();
+    let controller = controller::run(
+        &network,
+        vec![Arc::new(LiteralStatic)],
+        &Clock::System,
+        &capture,
+        stop_rx,
+    )
+    .await;
     let ingestor = OperationsIngestor::new(
         storage.clone(),
         live.clone(),
@@ -129,7 +139,7 @@ async fn successful_collection_publishes_snapshot() {
     )
     .unwrap();
     let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
-    let engine = RealtimeEngine::new(ingestor, controller, trajectories);
+    let engine = RealtimeEngine::new(ingestor, controller, trajectories, capture);
     let source = Arc::new(LiteralSource { fail: false });
     let snapshot = engine.collect_once(source.as_ref()).await.unwrap();
     assert_eq!(snapshot.trips[0].original_id, "literal-trip");

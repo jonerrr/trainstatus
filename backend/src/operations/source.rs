@@ -7,6 +7,7 @@ use super::{
         trip::{StopVisit, TripRun},
     },
 };
+use crate::integrations::provider::Inputs;
 use crate::source::Source;
 
 /// Provider decoding returns stable [`RunId`] values; persistence keeps those ids.
@@ -32,6 +33,7 @@ pub trait RealtimeSource: Send + Sync {
     fn source(&self) -> Source;
     async fn collect(
         &self,
+        inputs: Inputs<'_>,
         revision: std::sync::Arc<crate::network::index::NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot>;
 }

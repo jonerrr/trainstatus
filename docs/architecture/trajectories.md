@@ -41,7 +41,7 @@ The subway ceiling rounds the 55 mph not-to-exceed speed from the [MTA speed and
 
 ## Where it is tested
 
-Backend, from `backend/`: `MTA_API_URL=https://mta.invalid cargo test --locked --features fixture-capture --lib trajectory::`
+Backend, from `backend/`: `MTA_API_URL=https://mta.invalid cargo test --locked --lib trajectory::`
 
 - [Long replays](../../backend/src/trajectory/tests/long_replay.rs) (inputs in [long-replays.json](../../backend/tests/fixtures/trajectory/long-replays.json)): handoff continuity, forward motion, speed bounds, prediction-only NJT progress.
 - [GPS replays](../../backend/src/trajectory/tests/gps.rs) and [continuity tests](../../backend/src/trajectory/tests/continuity.rs): delayed and sparse fixes, holds, delayed arrivals.

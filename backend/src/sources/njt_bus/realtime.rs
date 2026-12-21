@@ -299,9 +299,10 @@ impl RealtimeSource for NjtBusRealtime {
 
     async fn collect(
         &self,
+        inputs: Inputs<'_>,
         revision: std::sync::Arc<NetworkRevision>,
     ) -> anyhow::Result<CollectedSnapshot> {
-        self.collect_inputs(Inputs::Live, revision).await
+        self.collect_inputs(inputs, revision).await
     }
 }
 

@@ -693,7 +693,7 @@ fn history_query_at(
 fn write_ack_durable(root: &Path, ack: &SmokeAck) -> anyhow::Result<()> {
     let path = root.join(ACK_FILE);
     let bytes = serde_json::to_vec_pretty(ack)?;
-    backend::storage::sync::replace_file(&path, &bytes)
+    backend::storage::sync::replace_file(&path, |file| file.write_all(&bytes))
         .with_context(|| format!("durable ack {}", path.display()))?;
     Ok(())
 }

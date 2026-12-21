@@ -209,20 +209,16 @@ impl StaticAdapter for MtaSubwayStatic {
 
     async fn collect(&self, inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
         let infra = inputs
-            .json(
-                Input::new("infrastructure"),
-                || http::static_data().get(SUBWAY_INFRASTRUCTURE_URL),
-                false,
-            )
+            .json(Input::new("infrastructure"), || {
+                http::static_data().get(SUBWAY_INFRASTRUCTURE_URL)
+            })
             .await
             .context("Failed to fetch subway infrastructure")?;
 
         let exit_data = inputs
-            .json(
-                Input::new("exit_strategy"),
-                || http::static_data().get(EXIT_STRATEGY_URL),
-                false,
-            )
+            .json(Input::new("exit_strategy"), || {
+                http::static_data().get(EXIT_STRATEGY_URL)
+            })
             .await
             .context("Failed to fetch exit strategy data")?;
         Ok(build_static_dataset(infra, exit_data))
@@ -452,13 +448,13 @@ fn build_static_dataset(
         stops,
         route_stops,
         shapes,
+        schedule_expanded_at: None,
         scheduled_trips: vec![],
         trip_patterns: HashMap::new(),
         stop_remap: HashMap::new(),
     }
 }
 
-#[cfg(feature = "fixture-capture")]
 pub fn build_static_dataset_from_fixtures(
     infrastructure: serde_json::Value,
     exit_strategy: serde_json::Value,

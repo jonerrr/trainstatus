@@ -13,7 +13,7 @@ pub async fn fetch_vehicles(
     request: impl FnOnce() -> reqwest::RequestBuilder,
 ) -> anyhow::Result<Vec<VehicleStatus>> {
     let res: Response = inputs
-        .json(Input::keyed("oba_vehicles", agency), request, true)
+        .json(Input::keyed("oba_vehicles", agency), request)
         .await?;
 
     if res.data.limit_exceeded {

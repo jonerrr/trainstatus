@@ -3,7 +3,7 @@ use super::retired::{RetiredNetworkIndex, RetiredRoute, RetiredShape, RetiredSto
 use super::{
     catalog::CatalogResponse,
     dataset::NetworkDataset,
-    schedule::{ScheduledOccurrence, ScheduledTripEntry},
+    schedule::{SCHEDULE_RETENTION, ScheduledOccurrence, ScheduledTripEntry},
     types::{
         route::{Route, RouteData},
         stop::{RouteStopData, Stop, StopData},
@@ -42,6 +42,9 @@ pub struct IndexedStop {
 #[derive(Debug, Clone)]
 pub struct NetworkRevision {
     pub source: Source,
+    /// Per-source import revision identity; preserved across cross-source `with_stops` updates.
+    pub revision_id: uuid::Uuid,
+    pub imported_at: DateTime<Utc>,
     /// Installed by import/restore before publishing; absent on dataset-only revisions.
     pub catalog: Option<Arc<CatalogResponse>>,
     pub routes: Arc<HashMap<String, IndexedRoute>>,
@@ -57,7 +60,7 @@ impl NetworkRevision {
     /// Build a new revision with fresh schedule expiration. Import/restore use
     /// persisted entries instead so earlier service dates keep their own expiry.
     pub fn from_dataset(dataset: &NetworkDataset) -> Self {
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(48);
+        let expires_at = chrono::Utc::now() + SCHEDULE_RETENTION;
         Self::from_dataset_with_schedules(
             dataset,
             dataset
@@ -127,6 +130,8 @@ impl NetworkRevision {
 
         Self {
             source: dataset.source,
+            revision_id: uuid::Uuid::now_v7(),
+            imported_at: Utc::now(),
             catalog: None,
             routes: Arc::new(routes),
             stops: Arc::new(stops),
@@ -251,6 +256,8 @@ impl NetworkRevision {
             .collect();
         Some(Self {
             source,
+            revision_id: uuid::Uuid::now_v7(),
+            imported_at: Utc::now(),
             catalog: None,
             routes: Arc::new(routes),
             stops: Arc::new(stops),

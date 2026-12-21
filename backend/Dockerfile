@@ -20,7 +20,7 @@ RUN set -eux; \
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release
+RUN test -n "$MTA_API_URL" && cargo build --locked --release --bin backend
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 

@@ -1,6 +1,5 @@
 use crate::alerts::{
-    gtfs::{GtfsAlertSource, mta_alert, run_pipeline},
-    store::Alerts,
+    gtfs::{GtfsAlertSource, collect, mta_alert},
     types::{AlertCollection, MtaAlert},
 };
 use crate::feed::{Alert, FeedMessage};
@@ -66,7 +65,11 @@ impl AlertsAdapter for MtaBusAlerts {
         Source::MtaBus
     }
 
-    async fn run(&self, alerts: &Alerts, clock: &Clock) -> anyhow::Result<()> {
-        run_pipeline(self, alerts, clock).await
+    async fn collect(
+        &self,
+        inputs: Inputs<'_>,
+        clock: &Clock,
+    ) -> anyhow::Result<Option<AlertCollection>> {
+        collect(self, inputs, clock).await
     }
 }

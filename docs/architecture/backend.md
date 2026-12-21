@@ -8,19 +8,20 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 
 ## Modules (`backend/src/`)
 
-| Module          | Owns                                                                                                                                                              |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `app.rs`        | Construction, production HTTP assembly, owner handles, background worker startup/shutdown. `main.rs` handles process lifetime and signals.                        |
-| `network/`      | Static imports, schedules, transfers, restore, atomic revision/catalog publication. A `NetworkRevision` pairs routing inputs with exact catalog bytes and ETag.   |
-| `operations/`   | Source-scoped run keys, run/visit/observation reconciliation, GPS sample writes, committed live membership, passenger indexing, retained-history materialization. |
-| `alerts/`       | Source-typed alert aggregates, transactional replacement, current membership, declared-period historical reads, local cache.                                      |
-| `trajectory/`   | Source builders, geometry, PCHIP, continuity. See [trajectories](trajectories.md).                                                                                |
-| `sources/`      | `RealtimeSource`, `AlertsAdapter`, `StaticAdapter` per provider.                                                                                                  |
-| `api/`          | Request validation, handlers, borrowed domain-to-DTO encoding, OpenAPI. `AppState` holds owner read handles and a readiness check.                                |
-| `integrations/` | Provider input transport, GTFS-RT/OBA protocol helpers, Valhalla routing.                                                                                         |
-| `telemetry/`    | Optional OTLP lifecycle, finite operation/HTTP spans, bounded instruments, committed-state callbacks and publication summaries.                                   |
-| `protos/`       | GTFS-RT protobuf compiled in `build.rs` into `crate::feed`; provider enums are translated at collection.                                                          |
-| `storage/`      | Exclusive root lock, bounded typed CBOR/zstd codec, packed independently addressable records, checksummed journals and durable filesystem publication.            |
+| Module          | Owns                                                                                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app.rs`        | Construction, production HTTP assembly, owner handles, background worker startup/shutdown. `main.rs` handles process lifetime and signals.                            |
+| `network/`      | Static imports, schedules, transfers, restore, atomic revision/catalog publication. A `NetworkRevision` pairs routing inputs with exact catalog bytes and ETag.       |
+| `operations/`   | Source-scoped run keys, run/visit/observation reconciliation, GPS sample writes, committed live membership, passenger indexing, retained-history materialization.     |
+| `alerts/`       | Source-typed alert aggregates, transactional replacement, current membership, declared-period historical reads, local cache.                                          |
+| `trajectory/`   | Source builders, geometry, PCHIP, continuity. See [trajectories](trajectories.md).                                                                                    |
+| `sources/`      | `RealtimeSource`, `AlertsAdapter`, `StaticAdapter` per provider plus centralized adapter registry constructors.                                                       |
+| `recording/`    | Opt-in integrated provider capture (`off`/`failures`/`all`), `v3`/`TFX3` checksummed spool, content-addressed `static/` and `payloads/` blobs, bounded async handoff. |
+| `api/`          | Request validation, handlers, borrowed domain-to-DTO encoding, OpenAPI. `AppState` holds owner read handles and a readiness check.                                    |
+| `integrations/` | Provider input transport, GTFS-RT/OBA protocol helpers, Valhalla routing.                                                                                             |
+| `telemetry/`    | Optional OTLP lifecycle, finite operation/HTTP spans, bounded instruments, committed-state callbacks and publication summaries.                                       |
+| `protos/`       | GTFS-RT protobuf compiled in `build.rs` into `crate::feed`; provider enums are translated at collection.                                                              |
+| `storage/`      | Exclusive root lock, bounded typed CBOR/zstd codec, packed independently addressable records, checksummed journals and durable filesystem publication.                |
 
 `network`, `operations`, `alerts` and `trajectory` own their domain, persistence and reads. Typed persisted records/indexes are distinct from HTTP DTOs. Source-specific payload ADTs remain shared where appropriate. No SQL server, embedded database engine, database URL or connection pool participates in the backend.
 
@@ -49,7 +50,7 @@ Feeds → `RealtimeSource` → `CollectedSnapshot` (pinned `NetworkRevision`) �
 
 - Deterministic `RunId` is an opaque BLAKE3 digest. Scheduled buses use provider trip ID and explicit/resolved service date; subway uses normalized base train line, origin time and origin code plus resolved date. Mutable vehicle assignment, trip type, destination and current direction do not identify a scheduled occurrence. Missing/ambiguous NJT dates isolate the run. Helium date inference retains a documented finite window.
 - Visits use a nonnegative ordered sequence, including repeated stops. Missing bus sequences require one unique scheduled occurrence; conflicting repeated sequences reject a collection.
-- Omission removes live membership, not retained calls. Source commits serialize; the root's exclusive writer lock prevents independent backend processes from opening it together.
+- Omission removes live membership, not retained calls. Source commits serialize through durable append and live publication inside an owned non-cancellable task in `OperationsIngestor` (calling the single synchronous `OperationsOwner::commit`); the root's exclusive writer lock prevents independent backend processes from opening it together.
 - Live reads retain the last accepted `Arc` and perform no filesystem reads. Failure preserves it; successful empty collection clears it. Startup returns `503` until a successful collection. Known routes remain present when empty; unknown requested route IDs are omitted from `routes`. Live `updated_at` is the acceptance time, not refetch time.
 - `at` selects latest authoritative runs with any arrival/departure in inclusive `[at, at + 4h]`, returning all retained visits and the latest retained observation sample in `[at - 5 min, at]` as historical `VehicleStatus`. Hot records shadow archive versions before predicates. This is latest-record materialization, not prediction replay.
 - History admission allows eight running-or-waiting requests, while a separate execution semaphore allows two running requests. Further admission returns `503`; live traffic bypasses both. Cancellation while queued releases admission immediately. Once started, an owned task retains both permits through blocking reads, calculation and response encoding, even if the HTTP caller leaves.
@@ -72,7 +73,19 @@ An owned save task serializes mutations through durable and in-memory publicatio
 
 ## Development checks
 
-From the repository root, run `mise run check`, `mise run test:unit`, and `mise run smoke:storage`. See [backend/TESTING.md](../../backend/TESTING.md) for testing and fixture commands.
+From the repository root, run `mise run check`, `mise run test`, and `mise run smoke`. From `backend/`, run `mise run bench` or `mise run bench --root <spool>`. See [backend/TESTING.md](../../backend/TESTING.md) for testing and fixture commands.
+
+Like the server, the fixture CLI uses jemalloc on non-MSVC targets to limit memory retention after allocation bursts such as static schedule expansion.
+
+The integrated runtime recorder (`recording/`) syncs raw `v3`/`TFX3` poll frames on a dedicated writer thread with bounded event and byte budgets. Separate static and realtime budgets charge response bytes on arrival and hold that charge through queueing and retries. Blob writes stream through compression on the writer thread. A background worker seals segments at UTC hours or size limits. Shutdown closes the writer queue and waits up to five seconds for it to drain. Capture runs inside the backend process. `fixtures` provides offline tooling for `inspect-recording`, `failures`, `extract`, `replay` (including `--retry-failures`, `--paced`, `--speed`, `--serve`), `export-day`, `restore-days`, and `list`.
+
+All sources share response capture, staging and revision activation. Each successful static publication carries a durable `revision_id` and `imported_at` in `NetworkManifest`/`NetworkRevision` (preserved across `with_stops()`), registered with the capture writer before `NetworkIndex::publish_publication` exposes it. NJT static recording checks GTFS metadata (including presence of the stop-times file) and processes ArcGIS pages one at a time, tagging malformed GTFS zips and non-200 OBA responses structurally as `Decode`. A failed refresh leaves the previous revision active. NJT downloads retry one HTTP 401/403 with a refreshed token only when live (`!inputs.is_replay()`); capture retains both attempts and replay resolves the last attempt for a logical input.
+
+A checksummed sidecar per immutable segment indexes complete realtime polls from `all` sessions, capture gaps, static activations and dependencies, failures, and record bounds. Missing or unreadable indexes are reconstructed from raw frames. Inspection bypasses caches; daily export verifies selected segments (plus `static/` and `payloads/` blobs) and restore regenerates indexes. Strict benchmark windows intersect source coverage and split spans at capture gaps, session boundaries and intervals over two minutes. Normal replay retains outages.
+
+The queue assigns strictly increasing capture times per source, including across restarts. Pending loss is written as a coverage break before the next accepted poll or at shutdown. Replay streams each source in capture order and merges sources by capture time. Poll completion and provider observation times remain available separately. It applies static activations in order and supplies each realtime poll with its pinned revision. NJT schedule expansion uses the original expansion clock, and retained schedule expiry uses the original import time. The decoder returns provider snapshots, alert collections, or (only under `--retry-failures`) isolated static candidates, not accepted storage deltas: reconciliation still belongs to operations.
+
+`fixtures/replay.rs` advances the recorded clock, applies those inputs to local owners, and reports results (plus `retry_outcomes` when `--retry-failures` is set). Failed static candidates and mismatched-revision realtime retries run in isolated scratch stores so they never mutate the main replay `NetworkIndex` or NJT schedules. Under `--serve <addr>` or `derive_trajectories`, replay drives trajectory derivation without starting production pollers. `fixtures/window.rs` selects a duration from shared coverage or pins the start for both tests and external recording workloads (`recording` and `history`). The `retention` benchmark advances a controlled clock across Eastern midnight and NJT's 48-hour schedule expiry to verify archival, expiry, and reopen.
 
 ## Local storage
 
