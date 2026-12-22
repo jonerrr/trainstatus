@@ -36,7 +36,7 @@ pub fn export_day(root: &Path, date: NaiveDate, output: &Path) -> Result<()> {
         let mut coverage = Coverage::default();
         let mut static_ids = BTreeSet::new();
         let mut payload_ids = BTreeSet::new();
-        for segment in spool::scan_segments(root, source)? {
+        for segment in spool::scan_segments_in_range(root, source, Some(from), Some(to))? {
             if segment.first_at < to && segment.last_at >= from {
                 let file = segment
                     .path
@@ -65,12 +65,12 @@ pub fn export_day(root: &Path, date: NaiveDate, output: &Path) -> Result<()> {
             );
         }
         for id in static_ids {
-            spool::load_static_blob(root, source, &id)?;
+            spool::verify_blob_checksum(root, source, "static", &id)?;
             let file = relative.join("static").join(format!("{id}.cbor.zst"));
             stage_file(&stage.path, &root.join(&file), &file)?;
         }
         for id in payload_ids {
-            spool::load_payload_blob(root, source, &id)?;
+            spool::verify_blob_checksum(root, source, "payloads", &id)?;
             let file = relative.join("payloads").join(format!("{id}.cbor.zst"));
             stage_file(&stage.path, &root.join(&file), &file)?;
         }

@@ -2,8 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, File},
-    io::{BufWriter, Write},
+    fs,
     path::Path,
 };
 
@@ -18,7 +17,8 @@ use crate::{
     integrations::provider::{CapturedResponse, ResponseOutcome},
     recording::{
         format::{
-            AttemptOutcome, AttemptRecord, FailureStage, PayloadRef, StaticBinding, StreamKind,
+            AttemptOutcome, AttemptRecord, FailureStage, PayloadRef, Record, SPOOL_VERSION_DIR,
+            StaticBinding, StreamKind,
         },
         spool::{self, PollReader},
     },
@@ -100,6 +100,7 @@ pub fn list_failures(
 ) -> Result<Vec<FailureEntry>> {
     let mut entries: Vec<FailureEntry> = Vec::new();
     let mut groups: HashMap<_, usize> = HashMap::new();
+    let mut verified_static: HashMap<(Source, String), bool> = HashMap::new();
 
     for &source in sources {
         let mut reader = PollReader::open(root, source, from, to)?;
@@ -146,7 +147,13 @@ pub fn list_failures(
                 // Compressed payload identity is enough to group repeated failures.
                 let responses = spool::read_attempt_responses(root, source, &attempt);
                 let (available_inputs, has_body_bytes, missing_dependencies) =
-                    inspect_attempt_dependencies(root, source, &attempt, responses.as_deref().ok());
+                    inspect_attempt_dependencies(
+                        root,
+                        source,
+                        &attempt,
+                        responses.as_deref().ok(),
+                        &mut verified_static,
+                    );
                 let idx = entries.len();
                 groups.insert(key, idx);
                 entries.push(FailureEntry {
@@ -207,63 +214,91 @@ pub fn extract_event(
     let target_at = target.event_at();
 
     let responses = spool::read_attempt_responses(root, source, &target);
-    let (available_inputs, _has_body, missing_dependencies) =
-        inspect_attempt_dependencies(root, source, &target, responses.as_deref().ok());
+    let mut verified_static = HashMap::new();
+    let (available_inputs, _has_body, missing_dependencies) = inspect_attempt_dependencies(
+        root,
+        source,
+        &target,
+        responses.as_deref().ok(),
+        &mut verified_static,
+    );
 
-    let mut file = BufWriter::new(File::create(stage.path.join("responses.cbor"))?);
-    ciborium::ser::into_writer(&responses.unwrap_or_default(), &mut file)?;
-    file.flush()?;
+    let chain_ids: BTreeSet<Uuid> = retry_chain.iter().copied().collect();
+    if let Some(from) = warmup_from {
+        ensure!(from <= target_at, "--warmup-from must not follow the event");
+    }
+    let mut selected: BTreeMap<Uuid, AttemptRecord> = BTreeMap::new();
+    let mut warmup_events = 0usize;
+    let mut reader = PollReader::open(root, source, None, None)?;
+    while let Some(attempt) = reader.next_attempt()? {
+        let at = attempt.event_at();
+        let in_warmup = warmup_from.is_some_and(|from| at >= from && at < target_at);
+        if in_warmup {
+            warmup_events += 1;
+        }
+        if in_warmup || chain_ids.contains(&attempt.event_id) {
+            selected.insert(attempt.event_id, attempt);
+        }
+    }
+    selected.entry(target.event_id).or_insert(target);
+    let case = {
+        let target = selected
+            .get(&event_id)
+            .expect("target event was included in extracted spool");
+        ExtractedCase {
+            event_id: target.event_id,
+            source,
+            stream: target.kind,
+            outcome: target.outcome,
+            stage: target.failure_stage,
+            failed_input: target.failed_input.clone(),
+            started_at: target.started_at,
+            completed_at: target.completed_at,
+            clock: target_at,
+            static_binding: target.static_binding.clone(),
+            retry_chain,
+            available_inputs,
+            missing_dependencies,
+            warmup_events,
+        }
+    };
 
-    if let Some(binding) = &target.static_binding
-        && !missing_dependencies.contains(&"static_baseline")
-    {
-        let src_blob = root
-            .join(crate::recording::format::SPOOL_VERSION_DIR)
+    let mut attempts: Vec<AttemptRecord> = selected.into_values().collect();
+    attempts.sort_by_key(|attempt| (attempt.event_at(), attempt.event_id));
+
+    let mut static_digests = BTreeSet::new();
+    let mut payload_digests = BTreeSet::new();
+    for attempt in &attempts {
+        if let Some(binding) = &attempt.static_binding {
+            static_digests.insert(binding.blob_digest.clone());
+        }
+        if let PayloadRef::Blob(digest) = &attempt.payload {
+            payload_digests.insert(digest.clone());
+        }
+    }
+    for (subdir, digests) in [("static", static_digests), ("payloads", payload_digests)] {
+        let src_dir = root
+            .join(SPOOL_VERSION_DIR)
             .join(source.as_str())
-            .join("static")
-            .join(format!("{}.cbor.zst", binding.blob_digest));
-        let dst_dir = stage.path.join("static");
-        fs::create_dir_all(&dst_dir)?;
-        fs::copy(
-            &src_blob,
-            dst_dir.join(format!("{}.cbor.zst", binding.blob_digest)),
-        )?;
+            .join(subdir);
+        let dst_dir = stage
+            .path
+            .join(SPOOL_VERSION_DIR)
+            .join(source.as_str())
+            .join(subdir);
+        for digest in digests {
+            if spool::verify_blob_checksum(root, source, subdir, &digest).is_ok() {
+                fs::create_dir_all(&dst_dir)?;
+                fs::copy(
+                    src_dir.join(format!("{digest}.cbor.zst")),
+                    dst_dir.join(format!("{digest}.cbor.zst")),
+                )?;
+            }
+        }
     }
 
-    let warmup_events = if let Some(from) = warmup_from {
-        ensure!(from <= target_at, "--warmup-from must not follow the event");
-        let mut reader = PollReader::open(root, source, Some(from), Some(target_at))?;
-        let mut writer = BufWriter::new(File::create(stage.path.join("warmup.cbor"))?);
-        // An indefinite-length CBOR array keeps the warm-up stream in the case format.
-        writer.write_all(&[0x9f])?;
-        let mut count = 0;
-        while let Some(attempt) = reader.next_attempt()? {
-            ciborium::ser::into_writer(&attempt, &mut writer)?;
-            count += 1;
-        }
-        writer.write_all(&[0xff])?;
-        writer.flush()?;
-        count
-    } else {
-        0
-    };
-
-    let case = ExtractedCase {
-        event_id: target.event_id,
-        source,
-        stream: target.kind,
-        outcome: target.outcome,
-        stage: target.failure_stage,
-        failed_input: target.failed_input.clone(),
-        started_at: target.started_at,
-        completed_at: target.completed_at,
-        clock: target_at,
-        static_binding: target.static_binding.clone(),
-        retry_chain,
-        available_inputs,
-        missing_dependencies,
-        warmup_events,
-    };
+    let records: Vec<Record> = attempts.into_iter().map(Record::Attempt).collect();
+    spool::write_sealed_segment(&stage.path, source, &records)?;
     fs::write(
         stage.path.join("case.json"),
         serde_json::to_vec_pretty(&case)?,
@@ -277,6 +312,7 @@ fn inspect_attempt_dependencies(
     source: Source,
     attempt: &AttemptRecord,
     responses: Option<&[CapturedResponse]>,
+    verified_static: &mut HashMap<(Source, String), bool>,
 ) -> (Vec<InputSummary>, bool, Vec<&'static str>) {
     let mut missing = Vec::new();
     let (inputs, has_body_bytes) = match responses {
@@ -299,17 +335,23 @@ fn inspect_attempt_dependencies(
             (Vec::new(), false)
         }
     };
+    let check_static = |digest: &str, cache: &mut HashMap<(Source, String), bool>| -> bool {
+        let key = (source, digest.to_owned());
+        *cache
+            .entry(key)
+            .or_insert_with(|| spool::verify_blob_checksum(root, source, "static", digest).is_ok())
+    };
     if attempt.kind == StreamKind::Realtime {
         let baseline_ok = !attempt.baseline_missing
             && attempt
                 .static_binding
                 .as_ref()
-                .is_some_and(|b| spool::load_static_blob(root, source, &b.blob_digest).is_ok());
+                .is_some_and(|b| check_static(&b.blob_digest, verified_static));
         if !baseline_ok {
             missing.push("static_baseline");
         }
     } else if let Some(binding) = &attempt.static_binding
-        && spool::load_static_blob(root, source, &binding.blob_digest).is_err()
+        && !check_static(&binding.blob_digest, verified_static)
     {
         missing.push("static_baseline");
     }

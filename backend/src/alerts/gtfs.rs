@@ -1,4 +1,3 @@
-use super::store::Alerts;
 use super::types::{
     ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
     AlertTranslation, MtaAlert, MtaAlertData,
@@ -7,11 +6,9 @@ use crate::feed::{Alert, FeedMessage};
 use crate::integrations::provider::Inputs;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
-use crate::sources::AlertsAdapter;
 use crate::utils::clock::Clock;
-use async_trait::async_trait;
 use chrono::DateTime;
-use tracing::{info, instrument, warn};
+use tracing::{info, warn};
 
 /// MTA uses a language suffix to distinguish HTML from plain translations.
 pub fn mta_translations(alert: &Alert) -> Vec<AlertTranslation> {
@@ -109,14 +106,16 @@ pub fn mta_alert<T: GtfsAlertSource>(
 #[path = "tests/gtfs.rs"]
 mod tests;
 
-#[async_trait]
 pub trait GtfsAlertSource: Send + Sync {
     type Alert: Send;
     fn source(&self) -> Source;
     fn collection(&self, alerts: Vec<Self::Alert>) -> AlertCollection;
 
     /// Fetch and decode all GTFS-RT alert feeds for this source.
-    async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>>;
+    fn fetch_feeds(
+        &self,
+        inputs: Inputs<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<FeedMessage>>> + Send;
 
     /// Process a GTFS-RT alert into our internal Alert representation.
     /// Returns None if the alert should be skipped (e.g., missing mercury extension).
@@ -169,17 +168,4 @@ pub async fn collect<T: GtfsAlertSource>(
 
     info!(count = processed.len(), "Processed alerts");
     Ok(Some(adapter.collection(processed)))
-}
-
-#[instrument(level = "debug", skip(adapter, inputs, alerts, clock), fields(trainstatus.source = adapter.source().as_str()))]
-pub async fn collect_and_save(
-    adapter: &dyn AlertsAdapter,
-    inputs: Inputs<'_>,
-    alerts: &Alerts,
-    clock: &Clock,
-) -> anyhow::Result<Option<usize>> {
-    match adapter.collect(inputs, clock).await? {
-        Some(collection) => Ok(Some(alerts.save_all(collection).await?)),
-        None => Ok(None),
-    }
 }

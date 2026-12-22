@@ -1,5 +1,3 @@
-use async_trait::async_trait;
-
 use super::{
     identity::{RunId, RunRef},
     types::{
@@ -7,7 +5,6 @@ use super::{
         trip::{StopVisit, TripRun},
     },
 };
-use crate::integrations::provider::Inputs;
 use crate::source::Source;
 
 /// Provider decoding returns stable [`RunId`] values; persistence keeps those ids.
@@ -26,14 +23,4 @@ pub struct CollectedSnapshot {
     pub renormalize: Option<std::sync::Arc<Renormalize>>,
     pub trips: Vec<(TripRun<RunId>, Vec<StopVisit<RunId>>)>,
     pub positions: Vec<CollectedObservation>,
-}
-
-#[async_trait]
-pub trait RealtimeSource: Send + Sync {
-    fn source(&self) -> Source;
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        revision: std::sync::Arc<crate::network::index::NetworkRevision>,
-    ) -> anyhow::Result<CollectedSnapshot>;
 }

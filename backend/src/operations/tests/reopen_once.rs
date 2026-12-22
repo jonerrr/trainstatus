@@ -102,32 +102,35 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         })
         .unwrap();
     {
-        let mut writer = owner.sources[source.index()].lock().unwrap();
-        let samples = crate::operations::tests::support::njt_series(
-            &writer.active.sample_store,
-            [GpsSample {
-                observed_at: at,
-                point: geo::Point::new(-74.0, 40.7),
-            }],
-        );
-        writer
-            .archive
-            .append_batch(ArchiveBatch {
-                source,
-                runs: vec![ArchivedRun {
-                    trip: input.trips[0].0.clone(),
-                    visits: input.trips[0].1.clone(),
-                    samples,
-                    shapes: vec![],
-                    min_call: at,
-                    max_call: at,
+        let trip = input.trips[0].0.clone();
+        let visits = input.trips[0].1.clone();
+        owner.with_writer(source, move |writer, hot| {
+            let samples = crate::operations::tests::support::njt_series(
+                &hot.active.sample_store,
+                [GpsSample {
+                    observed_at: at,
+                    point: geo::Point::new(-74.0, 40.7),
                 }],
-                dictionary: RetainedDictionary {
-                    routes: HashMap::new(),
-                    stops: HashMap::new(),
-                },
-            })
-            .unwrap();
+            );
+            writer
+                .archive
+                .append_batch(ArchiveBatch {
+                    source,
+                    runs: vec![ArchivedRun {
+                        trip,
+                        visits,
+                        samples,
+                        shapes: vec![],
+                        min_call: at,
+                        max_call: at,
+                    }],
+                    dictionary: RetainedDictionary {
+                        routes: HashMap::new(),
+                        stops: HashMap::new(),
+                    },
+                })
+                .unwrap();
+        });
     }
     input.trips[0].1.pop();
     let first = owner.commit(input.clone()).unwrap();
@@ -234,32 +237,35 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         })
         .unwrap();
     {
-        let mut writer = owner.sources[source.index()].lock().unwrap();
-        let samples = crate::operations::tests::support::njt_series(
-            &writer.active.sample_store,
-            [GpsSample {
-                observed_at: at,
-                point: geo::Point::new(-74.0, 40.7),
-            }],
-        );
-        writer
-            .archive
-            .append_batch(ArchiveBatch {
-                source,
-                runs: vec![ArchivedRun {
-                    trip: input.trips[0].0.clone(),
-                    visits: input.trips[0].1.clone(),
-                    samples,
-                    shapes: vec![],
-                    min_call: at,
-                    max_call: observed_at,
+        let trip = input.trips[0].0.clone();
+        let visits = input.trips[0].1.clone();
+        owner.with_writer(source, move |writer, hot| {
+            let samples = crate::operations::tests::support::njt_series(
+                &hot.active.sample_store,
+                [GpsSample {
+                    observed_at: at,
+                    point: geo::Point::new(-74.0, 40.7),
                 }],
-                dictionary: RetainedDictionary {
-                    routes: HashMap::new(),
-                    stops: HashMap::new(),
-                },
-            })
-            .unwrap();
+            );
+            writer
+                .archive
+                .append_batch(ArchiveBatch {
+                    source,
+                    runs: vec![ArchivedRun {
+                        trip,
+                        visits,
+                        samples,
+                        shapes: vec![],
+                        min_call: at,
+                        max_call: observed_at,
+                    }],
+                    dictionary: RetainedDictionary {
+                        routes: HashMap::new(),
+                        stops: HashMap::new(),
+                    },
+                })
+                .unwrap();
+        });
     }
     let point = geo::Point::new(-73.999, 40.7);
     let snapshot = owner
@@ -369,14 +375,9 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
         owner.commit(input.clone()).unwrap();
     }
     // Every old provider run retires after its poll; the journal still contains all three acceptances.
-    assert!(
-        owner.sources[source.index()]
-            .lock()
-            .unwrap()
-            .active
-            .get_trip(&id)
-            .is_none()
-    );
+    owner.with_writer(source, move |_writer, hot| {
+        assert!(hot.active.get_trip(&id).is_none());
+    });
     drop(owner);
     let recovered = OperationsOwner::open(
         Storage::open(&root).unwrap(),

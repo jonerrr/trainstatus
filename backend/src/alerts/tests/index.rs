@@ -239,28 +239,32 @@ async fn inferred_reappearance_across_months_remains_selectable() {
         entities: notice.entities.clone(),
     };
     let mut manifest = AlertsManifest::default();
-    for (sequence, observed, notices) in [
-        (1, "2025-01-01T00:00:00Z", vec![persisted(&notice)]),
-        (2, "2025-02-01T00:00:00Z", vec![]),
-        (3, "2025-09-01T00:00:00Z", {
+    for (observed, notices) in [
+        ("2025-01-01T00:00:00Z", vec![persisted(&notice)]),
+        ("2025-02-01T00:00:00Z", vec![]),
+        ("2025-09-01T00:00:00Z", {
             notice.recorded_at = at("2025-09-01T00:00:00Z");
             vec![persisted(&notice)]
         }),
     ] {
-        let refs =
-            prepare_alert_refs(&store.root, &manifest, Source::NjtBus, &[], &notices).unwrap();
+        let refs = prepare_alert_refs(
+            &store.root,
+            &store.blocks,
+            &manifest,
+            Source::NjtBus,
+            &[],
+            &notices,
+        )
+        .unwrap();
         let closed_presence =
             prepare_closed_presence(&manifest, Source::NjtBus, &refs, at(observed));
-        let record = AlertsJournalRecord {
-            journal_generation: 0,
-            journal_sequence: sequence,
+        let prepared = PreparedPublication {
             source: Source::NjtBus,
             alerts: refs,
             closed_presence,
             tombstone_original_ids: vec![],
-            observed_at: at(observed),
         };
-        manifest = publish_manifest(&store.root, &manifest, &record).unwrap();
+        manifest = publish_manifest(&store.root, &manifest, &prepared).unwrap();
     }
     let manifest = Arc::new(manifest);
     for time in ["2025-01-15T00:00:00Z", "2025-09-15T00:00:00Z"] {
@@ -283,7 +287,7 @@ async fn inferred_reappearance_across_months_remains_selectable() {
 }
 
 #[tokio::test]
-async fn uncertain_manifest_publication_requires_reopen_and_keeps_replayable_wal() {
+async fn uncertain_manifest_publication_requires_reopen_and_cleans_orphans_on_reopen() {
     let root = TestRoot::new();
     let store = root.open();
     let mut notice = alert("pending", "2025-01-01T00:00:00Z", None);
@@ -292,15 +296,17 @@ async fn uncertain_manifest_publication_requires_reopen_and_keeps_replayable_wal
         .await
         .unwrap();
     let saved = store.root.join("saved-root");
+    let orphan_index = store.root.join("sources/njt_bus/index-g2.cbor.zst");
     std::fs::rename(&store.manifest_path, &saved).unwrap();
     std::fs::create_dir(&store.manifest_path).unwrap();
-    notice.translations[0].text = "pending WAL content".into();
+    notice.translations[0].text = "uncommitted content".into();
     assert!(
         store
             .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
             .await
             .is_err()
     );
+    assert!(orphan_index.is_file());
     std::fs::remove_dir(&store.manifest_path).unwrap();
     std::fs::rename(saved, &store.manifest_path).unwrap();
     let retry = store
@@ -326,15 +332,18 @@ async fn uncertain_manifest_publication_requires_reopen_and_keeps_replayable_wal
             .unwrap()[0]
             .translations[0]
             .text,
-        "pending WAL content"
+        "pending"
     );
+    assert!(!orphan_index.exists());
 }
 
 #[tokio::test]
-async fn repeated_content_keeps_its_record_but_advances_observation() {
+async fn repeated_content_and_unchanged_polls_skip_rewrite_and_preserve_clocks() {
     let root = TestRoot::new();
     let store = root.open();
     let mut notice = alert("freshness", "2025-01-01T00:00:00Z", None);
+    let initial_recorded_at = notice.recorded_at;
+    let initial_updated_at = notice.updated_at;
     notice.active_periods.clear();
     store
         .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
@@ -342,6 +351,8 @@ async fn repeated_content_keeps_its_record_but_advances_observation() {
         .unwrap();
     let first = store.manifest.read().await.clone();
     let first_ref = &first.sources[&Source::NjtBus].current[0];
+
+    // Poll-time recorded_at/updated_at bumps on unchanged NJT alerts must be a no-op.
     notice.recorded_at = at("2025-02-01T00:00:00Z");
     notice.updated_at = at("2025-02-01T00:00:00Z");
     store
@@ -349,22 +360,31 @@ async fn repeated_content_keeps_its_record_but_advances_observation() {
         .await
         .unwrap();
     let second = store.manifest.read().await.clone();
+    assert_eq!(first.generation, second.generation);
     let second_ref = &second.sources[&Source::NjtBus].current[0];
     assert_eq!(first_ref.record_path, second_ref.record_path);
-    assert_eq!(second_ref.recorded_at, notice.recorded_at);
-    assert_eq!(second_ref.updated_at, notice.updated_at);
+    assert_eq!(second_ref.recorded_at, initial_recorded_at);
+    assert_eq!(second_ref.updated_at, initial_updated_at);
     assert_eq!(
         second_ref.inferred_presence[0].last_seen,
-        notice.recorded_at
+        initial_recorded_at
     );
-    let result = store
-        .get_all(Source::NjtBus, Some(at("2025-01-15T00:00:00Z")))
+
+    // Changing content on an NJT alert updates clocks and opens/extends presence.
+    notice.translations[0].text = "updated".into();
+    store
+        .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
         .await
         .unwrap();
-    assert_eq!(result[0].recorded_at, notice.recorded_at);
-    assert_eq!(result[0].updated_at, notice.updated_at);
+    let third = store.manifest.read().await.clone();
+    assert!(third.generation > second.generation);
+    let third_ref = &third.sources[&Source::NjtBus].current[0];
+    assert_eq!(third_ref.recorded_at, notice.recorded_at);
+    assert_eq!(third_ref.updated_at, notice.updated_at);
+    assert_eq!(third_ref.inferred_presence[0].last_seen, notice.recorded_at);
     drop(first);
     drop(second);
+    drop(third);
     drop(store);
     let reopened = root.open();
     let result = reopened
@@ -373,6 +393,18 @@ async fn repeated_content_keeps_its_record_but_advances_observation() {
         .unwrap();
     assert_eq!(result[0].updated_at, notice.updated_at);
     assert_eq!(result[0].recorded_at, notice.recorded_at);
+
+    // Repeated empty polls must also succeed without advancing generation.
+    reopened
+        .save_all(AlertCollection::MtaBus(vec![]))
+        .await
+        .unwrap();
+    let gen_before_empty = reopened.manifest.read().await.generation;
+    reopened
+        .save_all(AlertCollection::MtaBus(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(reopened.manifest.read().await.generation, gen_before_empty);
 }
 
 #[tokio::test]
@@ -443,28 +475,56 @@ async fn crowded_bucket_freshness_preserves_historical_page_and_clocks() {
         .map(|id| alert(id, "2025-01-01T00:00:00Z", Some("2025-01-31T00:00:00Z")))
         .collect();
     let mut live = alert(&ids[128], "2025-09-01T00:00:00Z", None);
+    let initial_recorded = live.recorded_at;
     notices.push(live.clone());
-    store
-        .save_all(AlertCollection::NjtBus(notices))
-        .await
-        .unwrap();
-    store
-        .save_all(AlertCollection::NjtBus(vec![live.clone()]))
-        .await
-        .unwrap();
+    let wrap_mta = |items: Vec<AlertDetails>| {
+        AlertCollection::MtaBus(
+            items
+                .into_iter()
+                .map(|details| crate::alerts::types::MtaAlert {
+                    details,
+                    data: crate::alerts::types::MtaAlertData {
+                        display_before_active: 0,
+                        alert_type: "TEST".into(),
+                        clone_id: None,
+                    },
+                })
+                .collect(),
+        )
+    };
+    store.save_all(wrap_mta(notices)).await.unwrap();
+    store.save_all(wrap_mta(vec![live.clone()])).await.unwrap();
     let before = store.manifest.read().await.clone();
-    let closed = index(&store, &before)
+    let closed_index: SourceHeadIndex = codec::read(
+        &store
+            .root
+            .join(&before.sources[&Source::MtaBus].head_index_path),
+    )
+    .unwrap();
+    let closed = closed_index
         .buckets
         .into_iter()
         .find(|page| page.bucket == bucket && page.max_end == Some(at("2025-01-31T00:00:00Z")))
         .unwrap();
+
+    // Only recorded_at advancing must not trigger a rewrite.
+    live.recorded_at = at("2025-09-02T00:00:00Z");
+    store.save_all(wrap_mta(vec![live.clone()])).await.unwrap();
+    assert_eq!(store.manifest.read().await.generation, before.generation);
+
+    // Provider updated_at advancing on MTA reuses the record path and preserves closed pages.
+    live.updated_at = at("2025-09-03T00:00:00Z");
     live.recorded_at = at("2025-09-03T00:00:00Z");
-    store
-        .save_all(AlertCollection::NjtBus(vec![live.clone()]))
-        .await
-        .unwrap();
+    store.save_all(wrap_mta(vec![live.clone()])).await.unwrap();
     let after = store.manifest.read().await.clone();
-    let retained = index(&store, &after)
+    assert!(after.generation > before.generation);
+    let after_index: SourceHeadIndex = codec::read(
+        &store
+            .root
+            .join(&after.sources[&Source::MtaBus].head_index_path),
+    )
+    .unwrap();
+    let retained = after_index
         .buckets
         .into_iter()
         .find(|page| page.page_path == closed.page_path)
@@ -476,13 +536,14 @@ async fn crowded_bucket_freshness_preserves_historical_page_and_clocks() {
     let reopened = root.open();
     let manifest = reopened.manifest.read().await.clone();
     let current = reopened
-        .query_current(&manifest, Source::NjtBus, at("2025-09-04T00:00:00Z"))
+        .query_current(&manifest, Source::MtaBus, at("2025-09-04T00:00:00Z"))
         .await
         .unwrap();
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].recorded_at, live.recorded_at);
+    assert_eq!(current[0].updated_at, live.updated_at);
+    assert_eq!(current[0].recorded_at, initial_recorded);
     let historical = reopened
-        .get_all(Source::NjtBus, Some(at("2025-01-15T00:00:00Z")))
+        .get_all(Source::MtaBus, Some(at("2025-01-15T00:00:00Z")))
         .await
         .unwrap();
     assert_eq!(historical.len(), 128);
@@ -492,17 +553,18 @@ async fn crowded_bucket_freshness_preserves_historical_page_and_clocks() {
             .all(|entry| entry.recorded_at == at("2025-01-01T00:00:00Z"))
     );
     let historical_live = reopened
-        .get_all(Source::NjtBus, Some(at("2025-09-04T00:00:00Z")))
+        .get_all(Source::MtaBus, Some(at("2025-09-04T00:00:00Z")))
         .await
         .unwrap();
-    assert_eq!(historical_live[0].recorded_at, live.recorded_at);
+    assert_eq!(historical_live[0].updated_at, live.updated_at);
+    assert_eq!(historical_live[0].recorded_at, initial_recorded);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_save_still_publishes_durable_manifest() {
     let root = TestRoot::new();
     let store = root.open();
-    let fill = store.fill_locks[&Source::NjtBus].lock().await;
+    let fill = store.fill_locks[Source::NjtBus.index()].lock().await;
     let writer = store.clone();
     let notice = alert("cancelled-save", "2025-09-01T00:00:00Z", None);
     let save =

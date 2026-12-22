@@ -4,9 +4,7 @@ use crate::integrations::{
 };
 use crate::operations::{
     identity::{RunId, RunRef, eastern_service_date},
-    source::{
-        CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-    },
+    source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{MtaSubwayPositionData, PositionData},
         trip::{
@@ -16,7 +14,6 @@ use crate::operations::{
     },
 };
 use crate::source::Source;
-use async_trait::async_trait;
 use chrono::{DateTime, NaiveTime, Utc};
 use serde::Deserialize;
 use tracing::warn;
@@ -82,15 +79,18 @@ struct HeliumTripStop {
     // rail_transfers: Vec<String>,
 }
 
-pub struct MtaSubwayRealtime;
-
-pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<CollectedSnapshot> {
+pub async fn collect(
+    inputs: Inputs<'_>,
+    revision: std::sync::Arc<crate::network::index::NetworkRevision>,
+) -> anyhow::Result<CollectedSnapshot> {
     let response = inputs
         .json(Input::new("trips"), || {
             http::realtime().get(SUBWAY_TRIPS_URL)
         })
         .await?;
-    Ok(build_realtime_from_response(response))
+    let mut snapshot = build_realtime_from_response(response);
+    snapshot.network_revision = Some(revision);
+    Ok(snapshot)
 }
 
 pub fn build_realtime_from_fixture(
@@ -243,23 +243,6 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
         renormalize: None,
         trips,
         positions,
-    }
-}
-
-#[async_trait]
-impl RealtimeSource for MtaSubwayRealtime {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        revision: std::sync::Arc<crate::network::index::NetworkRevision>,
-    ) -> anyhow::Result<CollectedSnapshot> {
-        let mut snapshot = collect(inputs).await?;
-        snapshot.network_revision = Some(revision);
-        Ok(snapshot)
     }
 }
 

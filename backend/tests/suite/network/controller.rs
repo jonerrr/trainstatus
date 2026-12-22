@@ -3,32 +3,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use async_trait::async_trait;
-
 use crate::support::{TestContext, mta_bus_dataset, njt_bus_dataset, test_owners};
-use backend::{
-    integrations::provider::Inputs,
-    network::{controller, dataset::NetworkDataset},
-    source::Source,
-    sources::StaticAdapter,
-    utils::clock::Clock,
-};
-
-struct CountingStaticAdapter {
-    imports: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl StaticAdapter for CountingStaticAdapter {
-    fn source(&self) -> Source {
-        Source::MtaBus
-    }
-
-    async fn collect(&self, _inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        self.imports.fetch_add(1, Ordering::SeqCst);
-        Ok(mta_bus_dataset())
-    }
-}
+use backend::{network::controller, source::Source, utils::clock::Clock};
 
 #[tokio::test]
 async fn static_controller_initializes_empty_index_from_storage() {
@@ -37,11 +13,17 @@ async fn static_controller_initializes_empty_index_from_storage() {
     let stores = test_owners(storage);
     let imports = Arc::new(AtomicUsize::new(0));
     let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-    let controller = controller::run(
+    let collect_imports = imports.clone();
+    let collect: controller::StaticCollectFn = Arc::new(move |_inputs, _clock| {
+        let collect_imports = collect_imports.clone();
+        Box::pin(async move {
+            collect_imports.fetch_add(1, Ordering::SeqCst);
+            Ok(mta_bus_dataset())
+        })
+    });
+    let controller = controller::run_with_collectors(
         &stores.network,
-        vec![Arc::new(CountingStaticAdapter {
-            imports: imports.clone(),
-        })],
+        vec![(Source::MtaBus, collect)],
         &Clock::System,
         &backend::recording::runtime::CaptureRuntime::disabled(),
         stop_rx,
@@ -92,23 +74,6 @@ fn restart_schedule() -> backend::network::schedule::ScheduledTrip {
     }
 }
 
-struct CountingNjtAdapter {
-    imports: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl StaticAdapter for CountingNjtAdapter {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
-    async fn collect(&self, _inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        self.imports.fetch_add(1, Ordering::SeqCst);
-        let mut dataset = njt_bus_dataset();
-        dataset.scheduled_trips.push(restart_schedule());
-        Ok(dataset)
-    }
-}
-
 #[tokio::test]
 async fn njt_restart_restores_without_collection() {
     let ctx = TestContext::new();
@@ -121,11 +86,19 @@ async fn njt_restart_restores_without_collection() {
     for _ in 0..2 {
         let restarted = test_owners(storage.clone());
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let controller = controller::run(
+        let collect_imports = imports.clone();
+        let collect: controller::StaticCollectFn = Arc::new(move |_inputs, _clock| {
+            let collect_imports = collect_imports.clone();
+            Box::pin(async move {
+                collect_imports.fetch_add(1, Ordering::SeqCst);
+                let mut dataset = njt_bus_dataset();
+                dataset.scheduled_trips.push(restart_schedule());
+                Ok(dataset)
+            })
+        });
+        let controller = controller::run_with_collectors(
             &restarted.network,
-            vec![Arc::new(CountingNjtAdapter {
-                imports: imports.clone(),
-            })],
+            vec![(Source::NjtBus, collect)],
             &Clock::System,
             &backend::recording::runtime::CaptureRuntime::disabled(),
             stop_rx,

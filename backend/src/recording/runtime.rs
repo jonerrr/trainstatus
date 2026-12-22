@@ -1,6 +1,7 @@
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
@@ -14,14 +15,14 @@ use uuid::Uuid;
 
 use super::{
     format::{
-        AttemptOutcome, AttemptRecord, FailureStage, GapReason, PayloadRef, Record, StreamKind,
-        next_capture_at,
+        AttemptOutcome, AttemptRecord, FailureStage, GapReason, PayloadRef, Record, StaticBinding,
+        StreamKind, next_capture_at,
     },
     policy::{
         CaptureConfig, CaptureMode, CaptureStateReason, MAX_QUEUE_EVENTS, REALTIME_MAX_QUEUE_BYTES,
         STATIC_MAX_QUEUE_BYTES, classify_success, should_retain,
     },
-    spool::{BudgetExhausted, Spool, SpoolLockConflict},
+    spool::{BudgetExhausted, SYNC_INTERVAL, Spool, SpoolLockConflict},
 };
 use crate::{
     integrations::provider::{Capture, CaptureBudget, CapturedResponses, Inputs},
@@ -154,19 +155,43 @@ impl SourceQueue {
     }
 }
 
+struct StaticJob {
+    attempt: Box<QueuedAttempt>,
+}
+
+struct StaticReady {
+    attempt: Box<QueuedAttempt>,
+    digest: anyhow::Result<String>,
+}
+
 struct WriterQueue {
-    sender: Option<mpsc::SyncSender<WriterCommand>>,
+    open: bool,
+    commands: VecDeque<WriterCommand>,
+    static_ready: VecDeque<StaticReady>,
     sources: [SourceQueue; Source::ALL.len()],
     done: Option<oneshot::Receiver<()>>,
 }
 
+struct WriterInbox {
+    queue: Mutex<WriterQueue>,
+    wake: Condvar,
+}
+
 impl WriterQueue {
     /// Assign times under the same lock as queue admission so FIFO order is also time order.
-    fn submit(&mut self, mut attempt: QueuedAttempt, now: DateTime<Utc>) -> bool {
-        let Some(sender) = &self.sender else {
-            return false;
-        };
+    fn submit(&mut self, mut attempt: QueuedAttempt, now: DateTime<Utc>) -> (bool, bool) {
+        if !self.open {
+            return (false, false);
+        }
         let state = &mut self.sources[attempt.source.index()];
+        if self.commands.len() >= MAX_QUEUE_EVENTS {
+            state.record_drop(
+                attempt.record.kind,
+                attempt.capture.bytes(),
+                GapReason::QueueOverflow,
+            );
+            return (true, false);
+        }
         let at = next_capture_at(state.last_at, now);
         attempt.gap = state.gap.map(|gap| (at, gap));
         let captured_at = if attempt.gap.is_some() {
@@ -175,28 +200,17 @@ impl WriterQueue {
             at
         };
         attempt.record.captured_at = captured_at;
-        match sender.try_send(WriterCommand::Attempt(Box::new(attempt))) {
-            Ok(()) => {
-                state.last_at = Some(captured_at);
-                state.gap = None;
-                false
-            }
-            Err(mpsc::TrySendError::Full(WriterCommand::Attempt(attempt))) => {
-                state.record_drop(
-                    attempt.record.kind,
-                    attempt.capture.bytes(),
-                    GapReason::QueueOverflow,
-                );
-                true
-            }
-            Err(_) => false,
-        }
+        self.commands
+            .push_back(WriterCommand::Attempt(Box::new(attempt)));
+        state.last_at = Some(captured_at);
+        state.gap = None;
+        (false, true)
     }
 }
 
 struct ActiveRuntime {
     session_id: Uuid,
-    queue: Mutex<WriterQueue>,
+    inbox: Arc<WriterInbox>,
     telemetry: Arc<CaptureTelemetry>,
 }
 
@@ -312,18 +326,23 @@ impl CaptureRuntime {
             .seal_backlog
             .store(spool.seal_backlog(), Ordering::Relaxed);
 
-        let (sender, receiver) = mpsc::sync_channel::<WriterCommand>(MAX_QUEUE_EVENTS);
         let (done_tx, done_rx) = oneshot::channel();
-        let active = Arc::new(ActiveRuntime {
-            session_id,
+        let inbox = Arc::new(WriterInbox {
             queue: Mutex::new(WriterQueue {
-                sender: Some(sender),
+                open: true,
+                commands: VecDeque::new(),
+                static_ready: VecDeque::new(),
                 sources: Source::ALL.map(|source| SourceQueue {
                     last_at: spool.last_at(source),
                     gap: None,
                 }),
                 done: Some(done_rx),
             }),
+            wake: Condvar::new(),
+        });
+        let active = Arc::new(ActiveRuntime {
+            session_id,
+            inbox: inbox.clone(),
             telemetry: telemetry.clone(),
         });
         let writer_active = Arc::downgrade(&active);
@@ -333,7 +352,7 @@ impl CaptureRuntime {
             .spawn(move || {
                 if let Err(error) = writer_loop(
                     &mut spool,
-                    receiver,
+                    inbox.clone(),
                     writer_active,
                     &writer_telemetry,
                     session_id,
@@ -349,6 +368,12 @@ impl CaptureRuntime {
                         CaptureStateReason::WriterFault
                     };
                     writer_telemetry.set_disabled(reason);
+                    {
+                        let mut queue = inbox.queue.lock().unwrap();
+                        queue.open = false;
+                        queue.commands.clear();
+                        queue.static_ready.clear();
+                    }
                     tracing::error!(
                         name: "trainstatus.capture.disabled",
                         reason = reason.as_str(),
@@ -476,21 +501,20 @@ impl CaptureRuntime {
             return true;
         };
         let (tx, rx) = oneshot::channel();
-        let sent = active
-            .queue
-            .lock()
-            .unwrap()
-            .sender
-            .as_ref()
-            .is_some_and(|sender| {
-                sender
-                    .try_send(WriterCommand::CheckBinding {
-                        source,
-                        revision_id,
-                        respond_to: tx,
-                    })
-                    .is_ok()
-            });
+        let sent = {
+            let mut queue = active.inbox.queue.lock().unwrap();
+            if queue.open && queue.commands.len() < MAX_QUEUE_EVENTS {
+                queue.commands.push_back(WriterCommand::CheckBinding {
+                    source,
+                    revision_id,
+                    respond_to: tx,
+                });
+                active.inbox.wake.notify_one();
+                true
+            } else {
+                false
+            }
+        };
         if !sent {
             return false;
         }
@@ -502,8 +526,9 @@ impl CaptureRuntime {
             return;
         };
         let done = {
-            let mut queue = active.queue.lock().unwrap();
-            queue.sender.take();
+            let mut queue = active.inbox.queue.lock().unwrap();
+            queue.open = false;
+            active.inbox.wake.notify_all();
             queue.done.take()
         };
         if let Some(done) = done {
@@ -622,7 +647,7 @@ impl Attempt {
                 match capture.finish() {
                     Ok(responses) => Arc::new(responses),
                     Err(bytes) => {
-                        active.queue.lock().unwrap().sources[source.index()].record_drop(
+                        active.inbox.queue.lock().unwrap().sources[source.index()].record_drop(
                             record.kind,
                             bytes,
                             GapReason::ByteBudgetExceeded,
@@ -651,11 +676,8 @@ impl Attempt {
                 }
             }
             AttemptOutcome::Success | AttemptOutcome::Empty if static_activate.is_none() => {
-                (record.outcome, record.failed_input) =
+                (record.outcome, record.failed_input, record.failure_stage) =
                     classify_success(outcome == AttemptOutcome::Empty, &capture.responses);
-                if record.outcome == AttemptOutcome::Degraded {
-                    record.failure_stage = Some(FailureStage::Fetch);
-                }
             }
             _ => {}
         }
@@ -665,18 +687,22 @@ impl Attempt {
         });
         if active.telemetry.is_active() && should_retain(record.mode, &record) {
             let bytes = capture.bytes();
-            let mut queue = active.queue.lock().unwrap();
-            let full = queue.submit(
-                QueuedAttempt {
-                    source,
-                    record,
-                    capture,
-                    static_activate,
-                    gap: None,
-                },
-                Utc::now(),
-            );
-            drop(queue);
+            let (full, admitted) = {
+                let mut queue = active.inbox.queue.lock().unwrap();
+                queue.submit(
+                    QueuedAttempt {
+                        source,
+                        record,
+                        capture,
+                        static_activate,
+                        gap: None,
+                    },
+                    Utc::now(),
+                )
+            };
+            if admitted {
+                active.inbox.wake.notify_one();
+            }
             if full && let Some(metrics) = crate::telemetry::metrics::metrics() {
                 metrics.record_capture_drop(source, GapReason::QueueOverflow, bytes);
             }
@@ -685,78 +711,161 @@ impl Attempt {
     }
 }
 
+struct StaticStagerWorker {
+    sender: Option<mpsc::Sender<StaticJob>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StaticStagerWorker {
+    fn start(spool: &Spool, inbox: Arc<WriterInbox>) -> anyhow::Result<Self> {
+        let stager = spool.blob_stager();
+        let (sender, receiver) = mpsc::channel::<StaticJob>();
+        let handle = thread::Builder::new()
+            .name("capture-static".into())
+            .spawn(move || {
+                for StaticJob { attempt } in receiver {
+                    let digest = stager.stage_static(attempt.source, &attempt.capture.responses);
+                    let mut queue = inbox.queue.lock().unwrap();
+                    queue
+                        .static_ready
+                        .push_back(StaticReady { attempt, digest });
+                    inbox.wake.notify_one();
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, job: StaticJob) -> anyhow::Result<()> {
+        self.sender
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("capture static stager closed"))?
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("capture static stager stopped early"))
+    }
+
+    fn join(&mut self) {
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StaticStagerWorker {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
 fn writer_loop(
     spool: &mut Spool,
-    receiver: mpsc::Receiver<WriterCommand>,
+    inbox: Arc<WriterInbox>,
     active: Weak<ActiveRuntime>,
     telemetry: &CaptureTelemetry,
     session_id: Uuid,
 ) -> anyhow::Result<()> {
-    while let Ok(command) = receiver.recv() {
-        match command {
-            WriterCommand::Attempt(attempt) => {
-                let QueuedAttempt {
-                    source,
-                    mut record,
-                    mut capture,
-                    static_activate,
-                    gap,
-                } = *attempt;
-                if let Some((at, gap)) = gap {
-                    spool.append(source, gap.record(at))?;
+    let mut static_worker = StaticStagerWorker::start(spool, inbox.clone())?;
+    let mut pending_static = [0usize; Source::ALL.len()];
+    let mut held: [VecDeque<WriterCommand>; Source::ALL.len()] =
+        std::array::from_fn(|_| VecDeque::new());
+
+    enum NextItem {
+        Static(StaticReady),
+        Command(WriterCommand),
+        Shutdown,
+    }
+
+    loop {
+        let next = {
+            let mut queue = inbox.queue.lock().unwrap();
+            loop {
+                if let Some(ready) = queue.static_ready.pop_front() {
+                    break NextItem::Static(ready);
                 }
-                if let Some((imported_at, expanded_at)) = static_activate {
-                    let revision_id = record.static_revision_id.expect("static revision");
-                    record.static_binding = Some(spool.register_static_at(
-                        source,
-                        revision_id,
-                        imported_at,
-                        expanded_at,
-                        record.captured_at,
-                        &capture.responses,
-                    )?);
-                } else if record.retry_of.is_some()
-                    || !matches!(
-                        record.outcome,
-                        AttemptOutcome::Success | AttemptOutcome::Empty
-                    )
+                if let Some(command) = queue.commands.pop_front() {
+                    break NextItem::Command(command);
+                }
+                if !queue.open && pending_static.iter().all(|&count| count == 0) {
+                    break NextItem::Shutdown;
+                }
+                let (returned_queue, timeout) =
+                    inbox.wake.wait_timeout(queue, SYNC_INTERVAL).unwrap();
+                queue = returned_queue;
+                if timeout.timed_out() && queue.static_ready.is_empty() && queue.commands.is_empty()
                 {
-                    if !capture.responses.is_empty() {
-                        record.payload =
-                            PayloadRef::Blob(spool.stage_payload(source, &capture.responses)?);
-                    }
-                } else {
-                    let capture =
-                        Arc::get_mut(&mut capture).expect("ordinary poll owns its responses");
-                    record.payload = PayloadRef::Inline(std::mem::take(&mut capture.responses));
+                    drop(queue);
+                    spool.sync_due()?;
+                    queue = inbox.queue.lock().unwrap();
                 }
-                let at = record.event_at();
-                spool.append(source, Record::Attempt(record))?;
-                telemetry
-                    .last_event_micros
-                    .fetch_max(at.timestamp_micros(), Ordering::Relaxed);
-                telemetry
-                    .disk_remaining_bytes
-                    .store(spool.remaining_bytes(), Ordering::Relaxed);
-                telemetry
-                    .seal_backlog
-                    .store(spool.seal_backlog(), Ordering::Relaxed);
             }
-            WriterCommand::CheckBinding {
-                source,
-                revision_id,
-                respond_to,
-            } => {
-                let _ = respond_to.send(spool.verified_binding(source, revision_id)?.is_some());
+        };
+
+        match next {
+            NextItem::Static(StaticReady {
+                mut attempt,
+                digest,
+            }) => {
+                let source = attempt.source;
+                pending_static[source.index()] -= 1;
+                let digest = digest?;
+                let (imported_at, expanded_at) = attempt
+                    .static_activate
+                    .take()
+                    .expect("static activation metadata");
+                let revision_id = attempt.record.static_revision_id.expect("static revision");
+                let binding = StaticBinding {
+                    revision_id,
+                    blob_digest: digest,
+                    imported_at,
+                    expanded_at,
+                    activated_at: attempt.record.captured_at,
+                };
+                spool.commit_static_binding(source, binding.clone())?;
+                attempt.record.static_binding = Some(binding);
+                append_attempt(spool, telemetry, *attempt)?;
+                while pending_static[source.index()] == 0 {
+                    let Some(command) = held[source.index()].pop_front() else {
+                        break;
+                    };
+                    dispatch_command(
+                        spool,
+                        telemetry,
+                        &static_worker,
+                        &mut pending_static,
+                        command,
+                    )?;
+                }
+                spool.sync_due()?;
             }
+            NextItem::Command(command) => {
+                let source = command_source(&command);
+                if pending_static[source.index()] > 0 {
+                    held[source.index()].push_back(command);
+                } else {
+                    dispatch_command(
+                        spool,
+                        telemetry,
+                        &static_worker,
+                        &mut pending_static,
+                        command,
+                    )?;
+                }
+                spool.sync_due()?;
+            }
+            NextItem::Shutdown => break,
         }
     }
+
+    static_worker.join();
     // A graceful shutdown can drain a final gap even if no further attempt arrived.
     let Some(active) = active.upgrade() else {
         return spool.flush_and_close_fast();
     };
     let gaps = {
-        let mut queue = active.queue.lock().unwrap();
+        let mut queue = active.inbox.queue.lock().unwrap();
         Source::ALL.map(|source| queue.sources[source.index()].gap.take())
     };
     let now = Utc::now();
@@ -771,6 +880,83 @@ fn writer_loop(
         spool.append(source, Record::SessionEnded { id: session_id, at })?;
     }
     spool.flush_and_close_fast()
+}
+
+fn command_source(command: &WriterCommand) -> Source {
+    match command {
+        WriterCommand::Attempt(attempt) => attempt.source,
+        WriterCommand::CheckBinding { source, .. } => *source,
+    }
+}
+
+fn dispatch_command(
+    spool: &mut Spool,
+    telemetry: &CaptureTelemetry,
+    static_worker: &StaticStagerWorker,
+    pending_static: &mut [usize; Source::ALL.len()],
+    command: WriterCommand,
+) -> anyhow::Result<()> {
+    match command {
+        WriterCommand::Attempt(attempt) if attempt.static_activate.is_some() => {
+            pending_static[attempt.source.index()] += 1;
+            static_worker.submit(StaticJob { attempt })
+        }
+        WriterCommand::Attempt(mut attempt) => {
+            let source = attempt.source;
+            if attempt.record.retry_of.is_some()
+                || !matches!(
+                    attempt.record.outcome,
+                    AttemptOutcome::Success | AttemptOutcome::Empty
+                )
+            {
+                if !attempt.capture.responses.is_empty() {
+                    attempt.record.payload =
+                        PayloadRef::Blob(spool.stage_payload(source, &attempt.capture.responses)?);
+                }
+            } else {
+                let capture =
+                    Arc::get_mut(&mut attempt.capture).expect("ordinary poll owns its responses");
+                attempt.record.payload = PayloadRef::Inline(std::mem::take(&mut capture.responses));
+            }
+            append_attempt(spool, telemetry, *attempt)
+        }
+        WriterCommand::CheckBinding {
+            source,
+            revision_id,
+            respond_to,
+        } => {
+            let _ = respond_to.send(spool.verified_binding(source, revision_id)?.is_some());
+            Ok(())
+        }
+    }
+}
+
+fn append_attempt(
+    spool: &mut Spool,
+    telemetry: &CaptureTelemetry,
+    attempt: QueuedAttempt,
+) -> anyhow::Result<()> {
+    let QueuedAttempt {
+        source,
+        record,
+        gap,
+        ..
+    } = attempt;
+    if let Some((at, gap)) = gap {
+        spool.append(source, gap.record(at))?;
+    }
+    let at = record.event_at();
+    spool.append(source, Record::Attempt(record))?;
+    telemetry
+        .last_event_micros
+        .fetch_max(at.timestamp_micros(), Ordering::Relaxed);
+    telemetry
+        .disk_remaining_bytes
+        .store(spool.remaining_bytes(), Ordering::Relaxed);
+    telemetry
+        .seal_backlog
+        .store(spool.seal_backlog(), Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -151,18 +151,13 @@ impl RecordedPoll {
         let provider = Inputs::Replay(&responses);
         match self.attempt.kind {
             StreamKind::Static => {
-                match sources::static_adapter(self.source)
-                    .collect(provider, clock)
-                    .await
-                {
+                match sources::collect_static(self.source, provider, clock).await {
                     Ok(dataset) => Ok(Decoded::StaticCandidate(dataset)),
                     Err(error) => Ok(Decoded::Rejected(error)),
                 }
             }
             StreamKind::Alerts => {
-                let alerts = sources::alerts_adapter(self.source)
-                    .collect(provider, clock)
-                    .await;
+                let alerts = sources::collect_alerts(self.source, provider, clock).await;
                 Ok(match alerts {
                     Ok(Some(alerts)) => Decoded::Alerts(alerts),
                     Ok(None) => Decoded::NoChange,
@@ -179,9 +174,8 @@ impl RecordedPoll {
             }
             StreamKind::Realtime => {
                 let revision = revision.context("static import did not publish a revision")?;
-                let snapshot = sources::realtime_adapter(self.source)
-                    .collect(provider, revision.clone())
-                    .await;
+                let snapshot =
+                    sources::collect_realtime(self.source, provider, revision.clone()).await;
                 let mut snapshot = match snapshot {
                     Ok(snapshot) => snapshot,
                     Err(error) => return Ok(Decoded::Rejected(error)),
@@ -204,8 +198,7 @@ pub async fn decode_static(
         tokio::task::spawn_blocking(move || spool::load_static_blob(&root, source, &digest_owned))
             .await??;
     let clock = Clock::Recorded(Arc::new(std::sync::Mutex::new(binding.expanded_at)));
-    sources::static_adapter(source)
-        .collect(Inputs::Replay(&responses), &clock)
+    sources::collect_static(source, Inputs::Replay(&responses), &clock)
         .await
         .with_context(|| format!("decode {source} static blob {}", binding.blob_digest))
 }

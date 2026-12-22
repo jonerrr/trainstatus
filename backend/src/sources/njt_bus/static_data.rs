@@ -19,10 +19,8 @@ use crate::network::types::stop::Stop;
 use crate::network::types::stop::StopData;
 use crate::network::types::stop::{NjtBusStopData, NjtBusStopDirection};
 use crate::source::Source;
-use crate::sources::StaticAdapter;
 use crate::utils::clock::Clock;
 use anyhow::Context;
-use async_trait::async_trait;
 use geo::Point;
 use gtfs_structures::{Gtfs, GtfsReader};
 use tracing::warn;
@@ -31,45 +29,35 @@ use super::patterns::{self, PatternDataset, PatternFeature};
 
 const NJT_DEFAULT_COLOR: &str = "1A2B57";
 const NJT_GTFS_URL: &str = "https://pcsdata.njtransit.com/api/GTFSG2/getGTFS";
-pub struct NjtBusStatic;
+pub async fn collect(inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<NetworkDataset> {
+    let gtfs = fetch_gtfs(inputs, GtfsReader::default()).await?;
 
-#[async_trait]
-impl StaticAdapter for NjtBusStatic {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
+    // Collapse parent/child gate stops that share a public `stop_code` into a
+    // single canonical stop, and build the `child_stop_id -> canonical_id`
+    // remap used to rewrite route_stops, cached trips, and realtime feeds.
+    let (stops, stop_remap) = collapse_stops(&gtfs);
+    let expanded_at = clock.now();
+    let scheduled_trips = expand_gtfs(&gtfs, expanded_at, |template| {
+        prepare_schedule_template(template, &stop_remap);
+    });
 
-    async fn collect(&self, inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        let gtfs = fetch_gtfs(inputs, GtfsReader::default()).await?;
-
-        // Collapse parent/child gate stops that share a public `stop_code` into a
-        // single canonical stop, and build the `child_stop_id -> canonical_id`
-        // remap used to rewrite route_stops, cached trips, and realtime feeds.
-        let (stops, stop_remap) = collapse_stops(&gtfs);
-        let expanded_at = clock.now();
-        let scheduled_trips = expand_gtfs(&gtfs, expanded_at, |template| {
-            prepare_schedule_template(template, &stop_remap);
-        });
-
-        let features = patterns::fetch_patterns(inputs)
-            .await
-            .context("Failed to fetch NJT operating patterns")?;
-        let (gtfs, patterns) = tokio::task::spawn_blocking(move || {
-            let patterns = patterns::build_patterns(&gtfs, features);
-            (gtfs, patterns)
-        })
+    let features = patterns::fetch_patterns(inputs)
         .await
-        .context("NJT pattern matching task panicked")?;
-        anyhow::ensure!(
-            !patterns.shapes.is_empty(),
-            "No valid NJT operating patterns; retaining previous import"
-        );
-        let mut dataset =
-            build_static_dataset(&gtfs, patterns, scheduled_trips, stops, &stop_remap);
-        dataset.schedule_expanded_at = Some(expanded_at);
+        .context("Failed to fetch NJT operating patterns")?;
+    let (gtfs, patterns) = tokio::task::spawn_blocking(move || {
+        let patterns = patterns::build_patterns(&gtfs, features);
+        (gtfs, patterns)
+    })
+    .await
+    .context("NJT pattern matching task panicked")?;
+    anyhow::ensure!(
+        !patterns.shapes.is_empty(),
+        "No valid NJT operating patterns; retaining previous import"
+    );
+    let mut dataset = build_static_dataset(&gtfs, patterns, scheduled_trips, stops, &stop_remap);
+    dataset.schedule_expanded_at = Some(expanded_at);
 
-        Ok(dataset)
-    }
+    Ok(dataset)
 }
 
 async fn fetch_gtfs(inputs: Inputs<'_>, reader: GtfsReader) -> anyhow::Result<Gtfs> {

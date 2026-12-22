@@ -2,7 +2,6 @@ use crate::network::dataset::NetworkDataset;
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, ensure};
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use geo::{LineString, Point};
 use proj4rs::Proj;
@@ -26,14 +25,12 @@ use crate::network::types::stop::RouteStopData;
 use crate::network::types::stop::Stop;
 use crate::network::types::stop::StopData;
 use crate::source::Source;
-use crate::sources::StaticAdapter;
 use crate::sources::mta_bus::AGENCIES;
 use crate::trajectory::geometry::cumulative_distances;
 use crate::trajectory::geometry::project_linestring_wgs84_to_epsg;
 use crate::trajectory::geometry::project_point_onto_line;
 use crate::trajectory::geometry::project_point_wgs84_to_epsg;
 use crate::trajectory::types::source_projected_epsg_code;
-use crate::utils::clock::Clock;
 
 const BUS_INFRASTRUCTURE_URL: &str = concat!(
     env!("MTA_API_URL"),
@@ -163,19 +160,9 @@ struct HeliumBusStopRoute {
     shape_ids: Vec<String>,
 }
 
-pub struct MtaBusStatic;
-
-#[async_trait]
-impl StaticAdapter for MtaBusStatic {
-    fn source(&self) -> Source {
-        Source::MtaBus
-    }
-
-    async fn collect(&self, inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        let (infra, oba) =
-            tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
-        build_static_dataset(infra, oba)
-    }
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
+    let (infra, oba) = tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
+    build_static_dataset(infra, oba)
 }
 
 fn build_static_dataset(

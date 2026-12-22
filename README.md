@@ -70,9 +70,9 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 3. Copy `dev.pod.yml.example` to `dev.pod.yml` if you want the optional Datadog Agent container for [telemetry](#optional-telemetry).
 4. Create `fnox.local.toml` in the repository root with your provider secrets as described in [Local secrets](#local-secrets).
    - Non-sensitive variables like `TRAINSTATUS_DATA_DIR` are already set in the root `mise.toml`. Put additional non-sensitive overrides from [backend configuration](backend/README.md#config) in `backend/mise.local.toml`.
-5. Within the `backend/` directory, run `mise bootstrap packages` to install the required build dependencies for Valhalla and protobufs.
+5. Within the `backend/` directory, run `mise bootstrap packages` to install the required native build dependencies (CMake, pkg-config, protobuf compiler).
 6. Pull the two geo image tags in [Production Setup](#production-setup) or build them locally with `mise //geo:build` (it will take a while).
-7. Run `mise //geo:export` to export the Valhalla tile extract, `basemap.pmtiles`, and static glyphs into `geo/artifacts/`.
+7. Run `mise //geo:export` to export `basemap.pmtiles` and static glyphs into `geo/artifacts/`.
 8. Start the backend and frontend with `mise dev`.
 
 `mise containers:down` stops the dev pod and keeps its volumes. `mise reset` deletes that pod and its volumes, then creates them again. Both commands take an optional suffix, `dev` by default: `mise reset demo` targets the `trainstatus-demo` pod from `demo.pod.yml`.

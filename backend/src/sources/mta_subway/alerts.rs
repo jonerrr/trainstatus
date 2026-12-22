@@ -1,14 +1,11 @@
 use crate::alerts::{
-    gtfs::{GtfsAlertSource, collect, mta_alert},
+    gtfs::{GtfsAlertSource, mta_alert},
     types::{AlertCollection, MtaAlert},
 };
 use crate::feed::{Alert, FeedMessage};
 use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
 use crate::source::Source;
-use crate::sources::AlertsAdapter;
-use crate::utils::clock::Clock;
-use async_trait::async_trait;
 
 // TODO: get alerts from helium api since this doesn't have the right stop ids
 // OR switch back to use gtfs stop id for everything
@@ -18,7 +15,6 @@ const ALERTS: &str = "mta_subway_alerts";
 const ALERTS_URL: &str =
     "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts";
 
-#[async_trait]
 impl GtfsAlertSource for MtaSubwayAlerts {
     type Alert = MtaAlert;
     fn source(&self) -> Source {
@@ -62,20 +58,5 @@ impl GtfsAlertSource for MtaSubwayAlerts {
         at: chrono::DateTime<chrono::Utc>,
     ) -> Option<Self::Alert> {
         mta_alert(self, entity_id, alert, at)
-    }
-}
-
-#[async_trait]
-impl AlertsAdapter for MtaSubwayAlerts {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        clock: &Clock,
-    ) -> anyhow::Result<Option<AlertCollection>> {
-        collect(self, inputs, clock).await
     }
 }

@@ -1,4 +1,3 @@
-pub mod history;
 pub mod ingestion;
 pub mod recording;
 pub mod retention;

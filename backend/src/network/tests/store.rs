@@ -458,3 +458,134 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn same_timestamp_and_catalog_persist_publishes_new_revision_and_schedules() {
+    use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("network-pub-collision-{}", uuid::Uuid::now_v7()));
+    let storage = Storage::open(&dir).unwrap();
+    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let imported_at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
+
+    let mut first = sample_dataset();
+    first.scheduled_trips.push(ScheduledTrip {
+        template: Arc::new(TripTemplate {
+            trip_id: "trip-v1".into(),
+            route_id: "B63".into(),
+            headsign: "First".into(),
+            direction_id: 0,
+            start_seconds: 3600,
+            stop_times: vec![ScheduledStopTime {
+                stop_id: "1".into(),
+                arrival: 3600,
+                departure: 3600,
+                stop_sequence: 1,
+            }],
+        }),
+        start_date: date,
+    });
+    let rev1 = uuid::Uuid::now_v7();
+    let reported1 = Arc::new(std::sync::Mutex::new(None));
+    let cb1 = reported1.clone();
+    network
+        .persist_revision(first, rev1, Some(imported_at), move |res| {
+            *cb1.lock().unwrap() = Some(res.is_ok());
+        })
+        .await
+        .unwrap();
+    assert_eq!(*reported1.lock().unwrap(), Some(true));
+    assert_eq!(
+        network
+            .network_index()
+            .get(Source::MtaBus)
+            .unwrap()
+            .revision_id,
+        rev1
+    );
+
+    let mut second = sample_dataset();
+    second.scheduled_trips.push(ScheduledTrip {
+        template: Arc::new(TripTemplate {
+            trip_id: "trip-v2".into(),
+            route_id: "B63".into(),
+            headsign: "Second".into(),
+            direction_id: 0,
+            start_seconds: 7200,
+            stop_times: vec![ScheduledStopTime {
+                stop_id: "1".into(),
+                arrival: 7200,
+                departure: 7200,
+                stop_sequence: 1,
+            }],
+        }),
+        start_date: date,
+    });
+    let rev2 = uuid::Uuid::now_v7();
+    assert_ne!(rev1, rev2);
+    let reported2 = Arc::new(std::sync::Mutex::new(None));
+    let cb2 = reported2.clone();
+    network
+        .persist_revision(second, rev2, Some(imported_at), move |res| {
+            *cb2.lock().unwrap() = Some(res.is_ok());
+        })
+        .await
+        .unwrap();
+    assert_eq!(*reported2.lock().unwrap(), Some(true));
+
+    let live = network.network_index().get(Source::MtaBus).unwrap();
+    assert_eq!(live.revision_id, rev2);
+    assert!(
+        live.scheduled_trip("trip-v2", "20260528", imported_at)
+            .is_some()
+    );
+    assert!(
+        live.scheduled_trip("trip-v1", "20260528", imported_at)
+            .is_none()
+    );
+
+    drop(network);
+    let reopened = Network::new(storage, NetworkIndex::new(), Clock::System).unwrap();
+    let restored = reopened.network_index().get(Source::MtaBus).unwrap();
+    assert_eq!(restored.revision_id, rev2);
+    assert!(
+        restored
+            .scheduled_trip("trip-v2", "20260528", imported_at)
+            .is_some()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn consecutive_static_imports_share_per_source_geometry_cache() {
+    let dir = std::env::temp_dir().join(format!("network-shared-cache-{}", uuid::Uuid::now_v7()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage = Storage::open(&dir).unwrap();
+    let index = NetworkIndex::new();
+    let network = Network::new(storage, index.clone(), Clock::System).unwrap();
+    let mut dataset = sample_dataset();
+    dataset.shapes.push(crate::network::types::shape::Shape {
+        id: "shared-shape".into(),
+        source: Source::MtaBus,
+        geom: Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into()),
+    });
+    network.persist(dataset.clone()).await.unwrap();
+    let first = index
+        .get(Source::MtaBus)
+        .unwrap()
+        .shape("shared-shape")
+        .unwrap()
+        .unwrap();
+
+    network.persist(dataset).await.unwrap();
+    let second = index
+        .get(Source::MtaBus)
+        .unwrap()
+        .shape("shared-shape")
+        .unwrap()
+        .unwrap();
+
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let _ = std::fs::remove_dir_all(&dir);
+}

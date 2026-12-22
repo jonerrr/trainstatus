@@ -83,22 +83,13 @@ async fn fetch_pages(
     inputs: Inputs<'_>,
     mut consume: impl FnMut(Vec<PatternFeature>),
 ) -> anyhow::Result<()> {
-    let client = (!inputs.is_replay())
-        .then(|| {
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-        })
-        .transpose()?;
     let mut count = 0;
     let mut previous = None;
     loop {
         let offset = count.to_string();
         let page = inputs
             .json(Input::keyed("operating_patterns", &offset), || {
-                client
-                    .as_ref()
-                    .expect("live ArcGIS request requires a client")
+                crate::integrations::http::static_data()
                     .get(PATTERN_URL)
                     .query(&[
                         ("where", "1=1".to_owned()),
@@ -114,7 +105,10 @@ async fn fetch_pages(
                     ])
             })
             .await?;
-        validate_page(&mut previous, &page)?;
+        if let Err(error) = validate_page(&mut previous, &page) {
+            inputs.mark_malformed(Input::keyed("operating_patterns", &offset));
+            return Err(error);
+        }
         count += page.features.len();
         consume(page.features);
         if !page.exceeded_transfer_limit {

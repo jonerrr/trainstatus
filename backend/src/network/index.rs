@@ -302,14 +302,30 @@ struct NetworkRegistry {
     source_updated_at: HashMap<Source, DateTime<Utc>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NetworkIndex {
     registry: Arc<std::sync::RwLock<NetworkRegistry>>,
+    shape_caches: Arc<[super::shape_index::GeometryCache; Source::ALL.len()]>,
+}
+
+impl Default for NetworkIndex {
+    fn default() -> Self {
+        Self {
+            registry: Arc::default(),
+            shape_caches: Arc::new(std::array::from_fn(|_| {
+                super::shape_index::new_geometry_cache()
+            })),
+        }
+    }
 }
 
 impl NetworkIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn shape_cache(&self, source: Source) -> super::shape_index::GeometryCache {
+        self.shape_caches[source.index()].clone()
     }
 
     pub fn publish_bundle(&self, revisions: Vec<NetworkRevision>) {

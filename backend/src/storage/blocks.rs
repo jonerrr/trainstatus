@@ -2,14 +2,11 @@
 
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use anyhow::Context;
@@ -29,7 +26,6 @@ const ENTRY_LEN: usize = 12;
 const TARGET_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = MAX_CODEC_UNCOMPRESSED + 16 * 1024 * 1024 + 16;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RecordRef {
@@ -206,35 +202,14 @@ impl BlockStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let (temporary, mut file) = loop {
-            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let temporary = self
-                .root
-                .join(format!(".{id}.{}-{sequence}.part", std::process::id()));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => break (temporary, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let result = (|| -> anyhow::Result<()> {
+        super::sync::replace_file(path, |file| {
             file.write_all(directory)?;
             for bytes in records {
                 file.write_all(bytes)?;
             }
-            file.sync_all()?;
-            fs::rename(&temporary, path)?;
-            fsync_parent(path)?;
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result.with_context(|| format!("publish immutable block {}", path.display()))
+        })
+        .with_context(|| format!("publish immutable block {}", path.display()))
     }
 
     fn open_reader(&self, id: ContentId) -> anyhow::Result<BlockReader> {

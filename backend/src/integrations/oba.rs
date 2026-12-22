@@ -1,9 +1,6 @@
 use super::provider::{Input, Inputs};
-use crate::debug_rt_data;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
-use tokio::fs::{create_dir_all, write};
-use tracing::error;
 // TODO: combine other oba fetchers (like static mta bus data) into a common module
 
 /// Generic OBA API fetch function that works with any OneBusAway-compatible API
@@ -17,20 +14,12 @@ pub async fn fetch_vehicles(
         .await?;
 
     if res.data.limit_exceeded {
+        inputs.mark_malformed(Input::keyed("oba_vehicles", agency));
         bail!("OBA API limit exceeded");
     }
     if res.data.out_of_range {
+        inputs.mark_malformed(Input::keyed("oba_vehicles", agency));
         bail!("OBA API request out of range");
-    }
-    // TODO: put gtfs and oba data in one common directory (and maybe common format)
-    if !inputs.is_replay() && *debug_rt_data() {
-        create_dir_all("./debug_data/oba").await.ok();
-
-        let json_path = "./debug_data/oba/vehicles.json";
-        let json_str = serde_json::to_string_pretty(&res)?;
-        if let Err(e) = write(json_path, json_str).await {
-            error!(json_path, error.message = %e, "Failed to write OBA debug output");
-        }
     }
 
     Ok(res.data.list)

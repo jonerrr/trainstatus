@@ -6,7 +6,6 @@ use crate::integrations::{
     provider::{Input, Inputs},
 };
 use anyhow::Context;
-use async_trait::async_trait;
 use geo::{LineString, Point};
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +25,6 @@ use crate::network::types::stop::StopData;
 use crate::network::types::stop::StopType;
 use crate::network::types::stop::VerticalDirection;
 use crate::source::Source;
-use crate::sources::StaticAdapter;
-use crate::utils::clock::Clock;
 
 const SUBWAY_INFRASTRUCTURE_URL: &str = concat!(env!("MTA_API_URL"), "/v1/infrastructure/subway");
 
@@ -199,30 +196,21 @@ struct ExitStrategyEgressPoint {
 
 // --- Static adapter ---
 
-pub struct MtaSubwayStatic;
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
+    let infra = inputs
+        .json(Input::new("infrastructure"), || {
+            http::static_data().get(SUBWAY_INFRASTRUCTURE_URL)
+        })
+        .await
+        .context("Failed to fetch subway infrastructure")?;
 
-#[async_trait]
-impl StaticAdapter for MtaSubwayStatic {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-
-    async fn collect(&self, inputs: Inputs<'_>, _clock: &Clock) -> anyhow::Result<NetworkDataset> {
-        let infra = inputs
-            .json(Input::new("infrastructure"), || {
-                http::static_data().get(SUBWAY_INFRASTRUCTURE_URL)
-            })
-            .await
-            .context("Failed to fetch subway infrastructure")?;
-
-        let exit_data = inputs
-            .json(Input::new("exit_strategy"), || {
-                http::static_data().get(EXIT_STRATEGY_URL)
-            })
-            .await
-            .context("Failed to fetch exit strategy data")?;
-        Ok(build_static_dataset(infra, exit_data))
-    }
+    let exit_data = inputs
+        .json(Input::new("exit_strategy"), || {
+            http::static_data().get(EXIT_STRATEGY_URL)
+        })
+        .await
+        .context("Failed to fetch exit strategy data")?;
+    Ok(build_static_dataset(infra, exit_data))
 }
 
 fn build_static_dataset(

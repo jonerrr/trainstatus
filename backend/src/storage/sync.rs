@@ -37,10 +37,7 @@ pub fn create_dir_durable(path: &Path) -> io::Result<()> {
             File::open(path)?.sync_all()?;
             fsync_parent(path)
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
-            // Another owner may have just created this directory but not synced its entry.
-            fsync_parent(path)
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = path
                 .parent()

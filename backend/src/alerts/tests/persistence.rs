@@ -1,7 +1,4 @@
-use super::support::{
-    TestDir, append_stale_journal_frame, install_bus_route, journal_watermark,
-    write_manifest_without_journal, write_uncommitted_journal_only_njt,
-};
+use super::support::{TestDir, install_bus_route, manifest_generation};
 use crate::alerts::store::Alerts;
 use crate::alerts::types::{
     ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
@@ -322,95 +319,21 @@ async fn typed_writes_inherit_source_and_keep_other_sources_current() {
 }
 
 #[tokio::test]
-async fn checkpoint_watermark_skips_stale_journal_after_crash_before_reset() {
-    let dir = TestDir::new();
-    let store = open_alerts(&dir);
-    let alert = seed(&store).await;
-    store
-        .save_all(AlertCollection::NjtBus(vec![]))
-        .await
-        .unwrap();
-    let (generation, sequence) = journal_watermark(&dir);
-    assert!(generation > 0 || sequence > 0);
-    append_stale_journal_frame(&dir, Source::NjtBus).unwrap();
-    drop(store);
-    let reopened = open_alerts(&dir);
-    assert!(
-        reopened
-            .get_all(Source::NjtBus, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let historical = reopened
-        .get_all(Source::NjtBus, Some(alert.recorded_at))
-        .await
-        .unwrap();
-    assert_eq!(historical.len(), 1);
-    assert_eq!(historical[0].id, alert.id);
-}
-
-#[tokio::test]
 async fn identical_poll_skips_publication_generation() {
     let dir = TestDir::new();
     let store = open_alerts(&dir);
     let alert = seed(&store).await;
-    let before = journal_watermark(&dir);
+    let before = manifest_generation(&dir);
     store
         .save_all(AlertCollection::NjtBus(vec![alert]))
         .await
         .unwrap();
-    let after = journal_watermark(&dir);
+    let after = manifest_generation(&dir);
     assert_eq!(before, after);
 }
 
 #[tokio::test]
-async fn first_poll_replays_gen0_seq0_when_manifest_missing() {
-    let dir = TestDir::new();
-    let root = dir.alerts_root();
-    let now = Utc::now();
-    let created_at = now - chrono::Duration::hours(1);
-    let alert = AlertDetails {
-        id: resolve_alert_id(Source::NjtBus, "journal-only", created_at),
-        original_id: "journal-only".into(),
-        created_at,
-        updated_at: now,
-        recorded_at: now,
-        translations: vec![AlertTranslation {
-            section: AlertSection::Header,
-            format: AlertFormat::Plain,
-            language: "en".into(),
-            text: "Journal replay".into(),
-        }],
-        active_periods: vec![ActivePeriod {
-            start_time: created_at,
-            end_time: None,
-        }],
-        entities: Vec::new(),
-    };
-    write_uncommitted_journal_only_njt(&dir, &alert).unwrap();
-    assert!(!root.join("manifest.cbor.zst").exists());
-    let store = open_alerts(&dir);
-    assert!(root.join("manifest.cbor.zst").exists());
-    let loaded = store.get_all(Source::NjtBus, None).await.unwrap();
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].translations[0].text, "Journal replay");
-}
-
-#[test]
-fn missing_journal_with_existing_manifest_fails_closed() {
-    let dir = TestDir::new();
-    write_manifest_without_journal(&dir).unwrap();
-    assert!(dir.alerts_root().join("manifest.cbor.zst").exists());
-    assert!(!dir.alerts_root().join("journal").exists());
-    assert!(
-        Alerts::new(dir.storage(), NetworkIndex::new(), Clock::System).is_err(),
-        "manifest without journal must fail closed"
-    );
-}
-
-#[tokio::test]
-async fn restart_replays_journal_and_retains_history() {
+async fn restart_retains_live_and_historical_alerts() {
     let dir = TestDir::new();
     let storage = dir.storage();
     let alert = {

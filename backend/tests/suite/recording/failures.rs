@@ -211,12 +211,33 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
     assert_eq!(extracted.event_id, decode_event_id);
     assert!(extracted.warmup_events >= 1);
     assert!(extract_dir.join("case.json").is_file());
-    assert!(extract_dir.join("responses.cbor").is_file());
-    let warmup: Vec<AttemptRecord> =
-        ciborium::de::from_reader(fs::File::open(extract_dir.join("warmup.cbor")).unwrap())
-            .unwrap();
-    assert_eq!(warmup.len(), extracted.warmup_events);
-    assert!(warmup.iter().all(|poll| poll.event_at() < extracted.clock));
+    let summary =
+        backend::recording::spool::inspect(&extract_dir, Source::MtaSubway, false).unwrap();
+    assert_eq!(summary.segments, 1);
+    assert_eq!(summary.static_revisions, 1);
+    assert_eq!(summary.payload_blobs, 1);
+    assert_eq!(
+        summary.realtime.failed + summary.static_refresh.successful,
+        extracted.warmup_events as u64 + 1
+    );
+    let extract_replay = replay::replay(Options {
+        root: extract_dir.clone(),
+        data_dir: ctx.path().join("extracted-replay"),
+        sources: vec![Source::MtaSubway],
+        from: None,
+        to: None,
+        warmup_from: None,
+        paced: false,
+        record_timings: false,
+        retry_failures: true,
+        speed: 1.0,
+        serve_addr: None,
+        derive_trajectories: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(extract_replay.retry_outcomes.recovered, 1);
+    assert_eq!(extract_replay.retry_outcomes.still_failing, 0);
     let case_text = fs::read_to_string(extract_dir.join("case.json")).unwrap();
     for forbidden in [
         "Authorization",
@@ -310,6 +331,127 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
         .find(|trip| trip.original_id == "06 2236  MOT/BBR")
         .expect("recovered trip must survive reopen");
     assert_eq!(trip.updated_at.timestamp(), 1_791_340_598);
+}
+
+#[tokio::test]
+async fn extract_with_blob_warmup_preserves_all_referenced_blobs() {
+    let ctx = TestContext::new();
+    let spool = ctx.path().join("warmup-blob-spool");
+    let source = Source::MtaSubway;
+    let session = Uuid::now_v7();
+    let rev = Uuid::now_v7();
+    let t0 = base_time();
+    let mut writer = Spool::open(&spool, 256 * 1024 * 1024).unwrap();
+    let binding = writer
+        .register_static_at(
+            source,
+            rev,
+            t0 - TimeDelta::seconds(120),
+            t0 - TimeDelta::seconds(120),
+            t0 - TimeDelta::seconds(120),
+            &[
+                read_fixture("infrastructure", "static/basic/raw/infrastructure.json"),
+                read_fixture("exit_strategy", "static/basic/raw/exit_strategy.json"),
+            ],
+        )
+        .unwrap();
+    writer
+        .append(
+            source,
+            Record::Attempt(AttemptRecord {
+                event_id: Uuid::now_v7(),
+                session_id: session,
+                mode: backend::recording::policy::CaptureMode::All,
+                kind: StreamKind::Static,
+                started_at: t0 - TimeDelta::seconds(120),
+                completed_at: t0 - TimeDelta::seconds(120),
+                captured_at: t0 - TimeDelta::seconds(120),
+                outcome: AttemptOutcome::Success,
+                failure_stage: None,
+                failed_input: None,
+                static_revision_id: Some(rev),
+                static_binding: Some(binding),
+                baseline_missing: false,
+                retry_of: None,
+                payload: PayloadRef::Inline(vec![]),
+            }),
+        )
+        .unwrap();
+    let warmup_digest = writer
+        .stage_payload(
+            source,
+            &[read_fixture("trips", "realtime/basic/raw/trips.json")],
+        )
+        .unwrap();
+    writer
+        .append(
+            source,
+            Record::Attempt(AttemptRecord {
+                event_id: Uuid::now_v7(),
+                session_id: session,
+                mode: backend::recording::policy::CaptureMode::All,
+                kind: StreamKind::Realtime,
+                started_at: t0 - TimeDelta::seconds(30),
+                completed_at: t0 - TimeDelta::seconds(30),
+                captured_at: t0 - TimeDelta::seconds(30),
+                outcome: AttemptOutcome::Failed,
+                failure_stage: Some(FailureStage::Decode),
+                failed_input: Some("trips".into()),
+                static_revision_id: Some(rev),
+                static_binding: None,
+                baseline_missing: false,
+                retry_of: None,
+                payload: PayloadRef::Blob(warmup_digest),
+            }),
+        )
+        .unwrap();
+    let target_id = Uuid::now_v7();
+    let target_digest = writer
+        .stage_payload(
+            source,
+            &[CapturedResponse {
+                name: "trips".into(),
+                key: None,
+                outcome: ResponseOutcome::Http(503),
+            }],
+        )
+        .unwrap();
+    writer
+        .append(
+            source,
+            Record::Attempt(AttemptRecord {
+                event_id: target_id,
+                session_id: session,
+                mode: backend::recording::policy::CaptureMode::All,
+                kind: StreamKind::Realtime,
+                started_at: t0,
+                completed_at: t0,
+                captured_at: t0,
+                outcome: AttemptOutcome::Failed,
+                failure_stage: Some(FailureStage::Fetch),
+                failed_input: Some("trips".into()),
+                static_revision_id: Some(rev),
+                static_binding: None,
+                baseline_missing: false,
+                retry_of: None,
+                payload: PayloadRef::Blob(target_digest),
+            }),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    let extract_dir = ctx.path().join("extracted-warmup");
+    let case = failures::extract_event(
+        &spool,
+        target_id,
+        &extract_dir,
+        Some(t0 - TimeDelta::seconds(120)),
+    )
+    .unwrap();
+    assert_eq!(case.warmup_events, 2);
+    let summary = backend::recording::spool::inspect(&extract_dir, source, false).unwrap();
+    assert_eq!(summary.static_revisions, 1);
+    assert_eq!(summary.payload_blobs, 2);
 }
 
 #[tokio::test]

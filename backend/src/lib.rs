@@ -94,18 +94,6 @@ pub fn mta_oba_api_key() -> &'static str {
     API_KEY.get_or_init(|| var("MTA_OBA_API_KEY").expect("MTA_OBA_API_KEY must be set"))
 }
 
-pub fn valhalla_tile_extract() -> &'static str {
-    static VALHALLA_TILE_EXTRACT: OnceLock<String> = OnceLock::new();
-    VALHALLA_TILE_EXTRACT.get_or_init(|| {
-        var("VALHALLA_TILE_EXTRACT").unwrap_or_else(|_| "/data/valhalla_tiles.tar".into())
-    })
-}
-
-pub fn debug_rt_data() -> &'static bool {
-    static DEBUG_RT_DATA: OnceLock<bool> = OnceLock::new();
-    DEBUG_RT_DATA.get_or_init(|| var("DEBUG_RT_DATA").is_ok())
-}
-
 pub fn api_prefix() -> &'static str {
     static API_PREFIX: OnceLock<String> = OnceLock::new();
     API_PREFIX.get_or_init(|| {

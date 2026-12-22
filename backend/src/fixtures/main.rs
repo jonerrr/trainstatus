@@ -298,9 +298,10 @@ Commands:
            --root is required.
   failures List failed, degraded, and cancelled attempts with durable event IDs, stage,
            repeat count, available inputs, and missing dependencies.
-  extract  Export a single failure event by durable UUID into a new directory with
-           case.json (no secrets/URLs/headers), responses.cbor, static blob if present,
-           and optional warmup.cbor (--warmup-from <RFC3339>).
+  extract  Export a single failure event by durable UUID into a minimal self-contained
+           v3 spool with case.json (no secrets/URLs/headers), referenced static and
+           payload blobs, and optional warmup events (--warmup-from <RFC3339>).
+           Replay extracted cases directly with `fixtures replay --root <dir> --retry-failures`.
   replay   Apply sealed polls to a new storage root using recorded UTC times.
            --root and --data-dir are required. Select --source all or one source.
            --from, --to, and --warmup-from take RFC3339 timestamps. Use --retry-failures

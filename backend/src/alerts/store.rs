@@ -11,48 +11,57 @@ use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec;
 use crate::storage::content::ContentId;
-use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId};
 use crate::storage::store::Storage;
 use crate::storage::sync::create_dir_durable;
 use crate::utils::clock::Clock;
-use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, Utc};
-use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
 
 const TTL: Duration = Duration::from_secs(30);
 const RECORD_CACHE_CAPACITY: u64 = 64 * 1024 * 1024;
-const INDEX_CACHE_CAPACITY: u64 = 16 * 1024 * 1024;
-const BUCKET_PAGE_CACHE_CAPACITY: u64 = 32 * 1024 * 1024;
 
-fn cache_weight(value: &impl Serialize) -> u32 {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
+fn alert_content_weight(content: &AlertContent) -> u32 {
+    let mut bytes = std::mem::size_of::<AlertContent>();
+    bytes = bytes.saturating_add(content.original_id.len());
+    match &content.data {
+        AlertData::MtaSubway(data) | AlertData::MtaBus(data) => {
+            bytes = bytes.saturating_add(data.alert_type.len());
+            if let Some(clone_id) = &data.clone_id {
+                bytes = bytes.saturating_add(clone_id.len());
+            }
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        AlertData::NjtBus => {}
+    }
+    for translation in &content.translations {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<AlertTranslation>())
+            .saturating_add(translation.language.len())
+            .saturating_add(translation.text.len());
+    }
+    bytes = bytes.saturating_add(
+        content
+            .active_periods
+            .len()
+            .saturating_mul(std::mem::size_of::<ActivePeriod>()),
+    );
+    for entity in &content.entities {
+        bytes = bytes.saturating_add(std::mem::size_of::<AffectedEntity>());
+        if let Some(route_id) = &entity.route_id {
+            bytes = bytes.saturating_add(route_id.len());
+        }
+        if let Some(stop_id) = &entity.stop_id {
+            bytes = bytes.saturating_add(stop_id.len());
         }
     }
-    let mut counter = Counter(0);
-    if ciborium::ser::into_writer(value, &mut counter).is_err() {
-        return u32::MAX;
-    }
-    counter
-        .0
-        .saturating_mul(4)
-        .saturating_add(256)
-        .min(u32::MAX as usize) as u32
+    bytes.min(u32::MAX as usize) as u32
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,57 +180,17 @@ struct SourcePublication {
     current: Vec<CurrentAlertRef>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct JournalWatermark {
-    generation: u64,
-    sequence: u64,
-}
-
-impl From<JournalRecordId> for JournalWatermark {
-    fn from(id: JournalRecordId) -> Self {
-        Self {
-            generation: id.generation,
-            sequence: id.sequence,
-        }
-    }
-}
-
-impl From<JournalWatermark> for JournalRecordId {
-    fn from(w: JournalWatermark) -> Self {
-        Self {
-            generation: w.generation,
-            sequence: w.sequence,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct AlertsManifest {
     generation: u64,
-    journal_watermark: JournalWatermark,
     sources: HashMap<Source, SourcePublication>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct AlertsJournalRecord {
-    journal_generation: u64,
-    journal_sequence: u64,
+struct PreparedPublication {
     source: Source,
     alerts: Vec<CurrentAlertRef>,
     closed_presence: Vec<(AlertKey, Vec<InferredPresenceWindow>)>,
     tombstone_original_ids: Vec<String>,
-    /// Observation time for this successful membership snapshot (window closes/opens).
-    #[serde(default)]
-    observed_at: DateTime<Utc>,
-}
-
-impl AlertsJournalRecord {
-    fn record_id(&self) -> JournalRecordId {
-        JournalRecordId {
-            generation: self.journal_generation,
-            sequence: self.journal_sequence,
-        }
-    }
 }
 
 /// Tracks in-flight manifest pins so GC retains artifacts reachable from active readers.
@@ -266,6 +235,8 @@ struct CachedLiveAlerts {
     encoded: OnceLock<(Bytes, String)>,
 }
 
+type LiveCacheSlot = StdMutex<Option<(Instant, Arc<CachedLiveAlerts>)>>;
+
 #[derive(Clone)]
 pub struct Alerts {
     clock: Clock,
@@ -277,12 +248,9 @@ pub struct Alerts {
     manifest: Arc<RwLock<Arc<AlertsManifest>>>,
     pin_registry: Arc<ManifestPinRegistry>,
     mutation: Arc<Mutex<()>>,
-    journal: Arc<Mutex<Journal<AlertsJournalRecord>>>,
-    publication_cache: Cache<Source, Arc<CachedLiveAlerts>>,
-    fill_locks: Arc<HashMap<Source, Mutex<()>>>,
+    live_cache: Arc<[LiveCacheSlot; Source::ALL.len()]>,
+    fill_locks: Arc<[Mutex<()>; Source::ALL.len()]>,
     record_cache: moka::sync::Cache<RecordRef, Arc<AlertContent>>,
-    head_index_cache: moka::sync::Cache<(Source, u64), Arc<SourceHeadIndex>>,
-    bucket_page_cache: moka::sync::Cache<String, Arc<HeadBucketPage>>,
     gc_pending: Arc<StdMutex<HashSet<PathBuf>>>,
     publication_uncertain: Arc<AtomicBool>,
 }
@@ -302,20 +270,8 @@ impl Alerts {
         create_dir_durable(&root)?;
         create_dir_durable(&root.join("records"))?;
         let manifest_path = root.join("manifest.cbor.zst");
-        let journal_path = root.join("journal");
 
-        let manifest_existed = manifest_path.exists();
-        let mut manifest = load_manifest(&manifest_path)?;
-        let watermark = manifest.journal_watermark;
-
-        let (_replayed, journal) = replay_pending_journal(
-            &root,
-            &mut manifest,
-            &manifest_path,
-            &journal_path,
-            manifest_existed,
-            watermark,
-        )?;
+        let manifest = load_manifest(&manifest_path)?;
         // Explicit startup maintenance also removes artifacts left by interrupted publications.
         gc_unreferenced(&root, &[Arc::new(manifest.clone())])?;
         let blocks = BlockStore::open(root.join("records"))?;
@@ -332,45 +288,36 @@ impl Alerts {
                 pins: StdMutex::new(Vec::new()),
             }),
             mutation: Arc::new(Mutex::new(())),
-            journal: Arc::new(Mutex::new(journal)),
-            publication_cache: Cache::builder()
-                .max_capacity(64 * 1024 * 1024)
-                .weigher(|_: &Source, cached: &Arc<CachedLiveAlerts>| {
-                    cached.alerts.iter().fold(256u32, |total, alert| {
-                        total.saturating_add(cache_weight(&(
-                            &alert.original_id,
-                            &alert.data,
-                            &alert.translations,
-                            &alert.active_periods,
-                            &alert.entities,
-                        )))
-                    })
-                })
-                .time_to_live(TTL)
-                .build(),
-            fill_locks: Arc::new(
-                Source::ALL
-                    .into_iter()
-                    .map(|source| (source, Mutex::new(())))
-                    .collect(),
-            ),
+            live_cache: Arc::new(std::array::from_fn(|_| StdMutex::new(None))),
+            fill_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             record_cache: moka::sync::Cache::builder()
                 .max_capacity(RECORD_CACHE_CAPACITY)
-                .weigher(|_: &RecordRef, value: &Arc<AlertContent>| cache_weight(value.as_ref()))
-                .build(),
-            head_index_cache: moka::sync::Cache::builder()
-                .max_capacity(INDEX_CACHE_CAPACITY)
-                .weigher(|_: &(Source, u64), value: &Arc<SourceHeadIndex>| {
-                    cache_weight(value.as_ref())
+                .weigher(|_: &RecordRef, value: &Arc<AlertContent>| {
+                    alert_content_weight(value.as_ref())
                 })
-                .build(),
-            bucket_page_cache: moka::sync::Cache::builder()
-                .max_capacity(BUCKET_PAGE_CACHE_CAPACITY)
-                .weigher(|_: &String, value: &Arc<HeadBucketPage>| cache_weight(value.as_ref()))
                 .build(),
             gc_pending: Arc::new(StdMutex::new(HashSet::new())),
             publication_uncertain: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn publication_uncertain(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.publication_uncertain)
+    }
+
+    fn get_live_cached(&self, source: Source) -> Option<Arc<CachedLiveAlerts>> {
+        let mut slot = self.live_cache[source.index()].lock().unwrap();
+        if let Some((cached_at, cached)) = slot.as_ref() {
+            if cached_at.elapsed() < TTL {
+                return Some(Arc::clone(cached));
+            }
+            *slot = None;
+        }
+        None
+    }
+
+    fn set_live_cached(&self, source: Source, cached: Arc<CachedLiveAlerts>) {
+        *self.live_cache[source.index()].lock().unwrap() = Some((Instant::now(), cached));
     }
 
     pub async fn get_all(
@@ -405,12 +352,12 @@ impl Alerts {
     }
 
     async fn load_live_cached(&self, source: Source) -> anyhow::Result<Arc<CachedLiveAlerts>> {
-        if let Some(cached) = self.publication_cache.get(&source).await {
+        if let Some(cached) = self.get_live_cached(source) {
             return Ok(cached);
         }
 
-        let _fill = self.fill_locks[&source].lock().await;
-        if let Some(cached) = self.publication_cache.get(&source).await {
+        let _fill = self.fill_locks[source.index()].lock().await;
+        if let Some(cached) = self.get_live_cached(source) {
             return Ok(cached);
         }
 
@@ -425,7 +372,7 @@ impl Alerts {
             alerts,
             encoded: OnceLock::new(),
         });
-        self.publication_cache.insert(source, cached.clone()).await;
+        self.set_live_cached(source, cached.clone());
         Ok(cached)
     }
 
@@ -435,26 +382,30 @@ impl Alerts {
         source: Source,
         at: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Alert>> {
-        let Some(publication) = manifest.sources.get(&source) else {
+        if !manifest.sources.contains_key(&source) {
             return Ok(Vec::new());
-        };
-
-        let mut alerts = Vec::with_capacity(publication.current.len());
-        for reference in &publication.current {
-            if !membership_active_at(reference, at) {
-                continue;
-            }
-            let content = self
-                .load_record_pinned(manifest, &reference.record_path)
-                .await?;
-            alerts.push(alert_from_content(
-                &content,
-                reference.updated_at,
-                reference.recorded_at,
-            ));
         }
-        alerts.sort_by_key(|alert| std::cmp::Reverse(alert.updated_at));
-        Ok(alerts)
+        let manifest = Arc::clone(manifest);
+        let blocks = self.blocks.clone();
+        let record_cache = self.record_cache.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Alert>> {
+            let publication = &manifest.sources[&source];
+            let mut alerts = Vec::with_capacity(publication.current.len());
+            for reference in &publication.current {
+                if !membership_active_at(reference, at) {
+                    continue;
+                }
+                let content = load_record_sync(&blocks, &record_cache, &reference.record_path)?;
+                alerts.push(alert_from_content(
+                    &content,
+                    reference.updated_at,
+                    reference.recorded_at,
+                ));
+            }
+            alerts.sort_by_key(|alert| std::cmp::Reverse(alert.updated_at));
+            Ok(alerts)
+        })
+        .await?
     }
 
     async fn query_historical(
@@ -463,95 +414,34 @@ impl Alerts {
         source: Source,
         at: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Alert>> {
-        let Some(publication) = manifest.sources.get(&source) else {
+        if !manifest.sources.contains_key(&source) {
             return Ok(Vec::new());
-        };
-
-        let index = self
-            .load_head_index(manifest, source, &publication.head_index_path)
-            .await?;
-
-        let mut alerts = Vec::new();
-        for descriptor in relevant_buckets(&index, at) {
-            let page = self.load_bucket_page(&descriptor.page_path).await?;
-            for (key, entry) in &page.entries {
-                if membership_active_at_entry(key, entry, at) {
-                    let content = self
-                        .load_record_pinned(manifest, &entry.record_path)
-                        .await?;
-                    alerts.push(alert_from_content(
-                        &content,
-                        entry.updated_at,
-                        entry.recorded_at,
-                    ));
+        }
+        let manifest = Arc::clone(manifest);
+        let root = self.root.clone();
+        let blocks = self.blocks.clone();
+        let record_cache = self.record_cache.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Alert>> {
+            let publication = &manifest.sources[&source];
+            let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
+            let mut alerts = Vec::new();
+            for descriptor in relevant_buckets(&index, at) {
+                let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
+                for (key, entry) in &page.entries {
+                    if membership_active_at_entry(key, entry, at) {
+                        let content = load_record_sync(&blocks, &record_cache, &entry.record_path)?;
+                        alerts.push(alert_from_content(
+                            &content,
+                            entry.updated_at,
+                            entry.recorded_at,
+                        ));
+                    }
                 }
             }
-        }
-        alerts.sort_by_key(|alert| std::cmp::Reverse(alert.updated_at));
-        Ok(alerts)
-    }
-
-    async fn load_record_pinned(
-        &self,
-        _manifest: &AlertsManifest,
-        record_path: &RecordRef,
-    ) -> anyhow::Result<Arc<AlertContent>> {
-        let cache_key = record_path.clone();
-        if let Some(alert) = self.record_cache.get(&cache_key) {
-            return Ok(alert);
-        }
-
-        let blocks = self.blocks.clone();
-        let path = record_path.clone();
-        let alert = tokio::task::spawn_blocking(move || -> anyhow::Result<AlertContent> {
-            blocks.read(&path)
+            alerts.sort_by_key(|alert| std::cmp::Reverse(alert.updated_at));
+            Ok(alerts)
         })
-        .await??;
-
-        let alert = Arc::new(alert);
-        self.record_cache.insert(cache_key, alert.clone());
-        Ok(alert)
-    }
-
-    async fn load_head_index(
-        &self,
-        manifest: &AlertsManifest,
-        source: Source,
-        path: &str,
-    ) -> anyhow::Result<Arc<SourceHeadIndex>> {
-        let publication = manifest.sources.get(&source);
-        let generation = publication.map(|p| p.generation).unwrap_or(0);
-        let cache_key = (source, generation);
-        if let Some(index) = self.head_index_cache.get(&cache_key) {
-            return Ok(index);
-        }
-
-        let root = self.root.clone();
-        let rel = path.to_string();
-        let index = tokio::task::spawn_blocking(move || -> anyhow::Result<SourceHeadIndex> {
-            codec::read(&root.join(&rel))
-        })
-        .await??;
-
-        let arc = Arc::new(index);
-        self.head_index_cache.insert(cache_key, arc.clone());
-        Ok(arc)
-    }
-
-    async fn load_bucket_page(&self, page_path: &str) -> anyhow::Result<Arc<HeadBucketPage>> {
-        if let Some(page) = self.bucket_page_cache.get(page_path) {
-            return Ok(page);
-        }
-        let root = self.root.clone();
-        let rel = page_path.to_string();
-        let page = tokio::task::spawn_blocking(move || -> anyhow::Result<HeadBucketPage> {
-            codec::read(&root.join(&rel))
-        })
-        .await??;
-        let arc = Arc::new(page);
-        self.bucket_page_cache
-            .insert(page_path.to_string(), arc.clone());
-        Ok(arc)
+        .await?
     }
 
     #[tracing::instrument(skip_all, level = "debug")]
@@ -588,70 +478,53 @@ impl Alerts {
         let Some((pinned, new_manifest, persisted)) =
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let pinned = owner.manifest.blocking_read().clone();
-                let mut journal = owner.journal.blocking_lock();
-                if journal.is_poisoned() {
-                    let options = if owner.manifest_path.exists() {
-                        JournalOpenOptions::after_checkpoint(storage_watermark(pinned.journal_watermark))
-                    } else {
-                        JournalOpenOptions::default()
-                    };
-                    let (recovered, pending) = Journal::open_with_watermark(
-                        &owner.root.join("journal"), options,
-                    ).context("reopen poisoned alerts journal")?;
-                    anyhow::ensure!(pending.is_empty(), "poisoned alerts journal has pending publications; reopen storage to replay them");
-                    *journal = recovered;
-                }
-                let persisted: Vec<PersistedAlert> = alerts.into_iter()
+                let persisted: Vec<PersistedAlert> = alerts
+                    .into_iter()
                     .map(|alert| to_persisted(alert, source, &owner.network_index))
                     .collect();
                 let observed_at = owner.clock.now();
-                if !source_needs_publish(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)? {
+                if !source_needs_publish(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)?
+                {
                     return Ok(None);
                 }
-                let journal_id = journal.next_record_id();
-                let refs = prepare_alert_refs(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)?;
+                let refs = prepare_alert_refs(
+                    &owner.root,
+                    &owner.blocks,
+                    &pinned,
+                    source,
+                    &cloned_mta_ids,
+                    &persisted,
+                )?;
                 let closed_presence = prepare_closed_presence(&pinned, source, &refs, observed_at);
-                let record = AlertsJournalRecord {
-                    journal_generation: journal_id.generation,
-                    journal_sequence: journal_id.sequence,
+                let prepared = PreparedPublication {
                     source,
                     alerts: refs,
                     closed_presence,
                     tombstone_original_ids: cloned_mta_ids,
-                    observed_at,
                 };
-                anyhow::ensure!(!journal.is_poisoned(), "alerts journal is poisoned and could not be recovered");
-                journal.append(&record)?;
-                let result = publish_manifest(&owner.root, &pinned, &record).and_then(|manifest| {
-                    validate_source_publication(&owner.root, &manifest, source, &persisted)?;
-                    Ok(manifest)
-                });
-                let new_manifest = match result {
-                    Ok(manifest) => manifest,
-                    Err(error) => {
-                        let _ = journal.reset();
-                        return Err(error);
-                    }
-                };
+                let new_manifest = publish_manifest(&owner.root, &pinned, &prepared)?;
+                validate_source_publication(&owner.root, &new_manifest, source, &persisted)?;
                 if let Err(error) = write_manifest(&owner.manifest_path, &new_manifest) {
                     owner.publication_uncertain.store(true, Ordering::Release);
                     return Err(error);
                 }
-                if let Err(error) = journal.reset() {
-                    tracing::warn!(error = %format!("{error:#}"), "alerts journal reset failed after durable publish; poll accepted, next save will recover");
-                }
                 Ok(Some((pinned, new_manifest, persisted)))
-            }).await.inspect_err(|_| {
+            })
+            .await
+            .inspect_err(|_| {
                 self.publication_uncertain.store(true, Ordering::Release);
             })??
         else {
+            if let Some(metrics) = crate::telemetry::metrics::metrics() {
+                metrics.alerts_published(source, published_count);
+            }
             return Ok(published_count);
         };
 
         let at = self.clock.now();
         let refreshed = materialize_current_live(&new_manifest, source, &persisted, at);
 
-        let _fill = self.fill_locks[&source].lock().await;
+        let _fill = self.fill_locks[source.index()].lock().await;
         let new_manifest = Arc::new(new_manifest);
         {
             let mut manifest = self.manifest.write().await;
@@ -659,15 +532,13 @@ impl Alerts {
         }
 
         let _pin = self.pin_registry.pin(Arc::clone(&new_manifest));
-        self.publication_cache
-            .insert(
-                source,
-                Arc::new(CachedLiveAlerts {
-                    alerts: refreshed,
-                    encoded: OnceLock::new(),
-                }),
-            )
-            .await;
+        self.set_live_cached(
+            source,
+            Arc::new(CachedLiveAlerts {
+                alerts: refreshed,
+                encoded: OnceLock::new(),
+            }),
+        );
 
         let gc_manifests = dedup_manifests_for_gc(
             self.pin_registry.active_manifests(),
@@ -742,52 +613,17 @@ fn alert_from_content(
     }
 }
 
-fn replay_pending_journal(
-    root: &Path,
-    manifest: &mut AlertsManifest,
-    manifest_path: &Path,
-    journal_path: &Path,
-    manifest_existed: bool,
-    watermark: JournalWatermark,
-) -> anyhow::Result<(bool, Journal<AlertsJournalRecord>)> {
-    let options = if manifest_existed {
-        if !journal_path.exists() {
-            anyhow::bail!(
-                "alerts journal missing while manifest exists at {}",
-                manifest_path.display()
-            );
-        }
-        JournalOpenOptions::after_checkpoint(storage_watermark(watermark))
-    } else {
-        JournalOpenOptions::default()
-    };
-
-    let (mut journal, pending_records) = Journal::open_with_watermark(journal_path, options)?;
-    let replayed = !pending_records.is_empty();
-
-    for record in &pending_records {
-        *manifest = publish_manifest(root, manifest, record)?;
+fn load_record_sync(
+    blocks: &BlockStore,
+    record_cache: &moka::sync::Cache<RecordRef, Arc<AlertContent>>,
+    record_path: &RecordRef,
+) -> anyhow::Result<Arc<AlertContent>> {
+    if let Some(alert) = record_cache.get(record_path) {
+        return Ok(alert);
     }
-
-    if replayed {
-        write_manifest(manifest_path, manifest)?;
-        journal.reset()?;
-    } else if manifest_existed {
-        let watermark_id = JournalRecordId::from(watermark);
-        let next = journal.next_record_id();
-        if next.generation == watermark_id.generation && next.sequence > watermark_id.sequence {
-            journal.reset()?;
-        }
-    }
-
-    Ok((replayed, journal))
-}
-
-fn storage_watermark(watermark: JournalWatermark) -> crate::storage::journal::JournalWatermark {
-    crate::storage::journal::JournalWatermark {
-        generation: watermark.generation,
-        sequence: watermark.sequence,
-    }
+    let alert = Arc::new(blocks.read(record_path)?);
+    record_cache.insert(record_path.clone(), Arc::clone(&alert));
+    Ok(alert)
 }
 
 fn load_manifest(path: &Path) -> anyhow::Result<AlertsManifest> {
@@ -1111,16 +947,13 @@ fn source_needs_publish(
         );
     };
 
-    let mut next: HashMap<AlertKey, (ContentId, DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
+    let mut next: HashMap<AlertKey, (ContentId, DateTime<Utc>)> = HashMap::new();
     for alert in persisted {
         let key = AlertKey {
             created_at: alert.created_at,
             original_id: alert.original_id.clone(),
         };
-        next.insert(
-            key,
-            (content_hash(alert)?, alert.updated_at, alert.recorded_at),
-        );
+        next.insert(key, (content_hash(alert)?, alert.updated_at));
     }
 
     if persisted.is_empty() && !publication.current.is_empty() {
@@ -1132,13 +965,11 @@ fn source_needs_publish(
     }
 
     for current in &publication.current {
-        let Some((hash, updated_at, recorded_at)) = next.get(&current.key) else {
+        let Some((hash, updated_at)) = next.get(&current.key) else {
             return Ok(true);
         };
-        if hash != &current.content_hash
-            || *updated_at != current.updated_at
-            || *recorded_at != current.recorded_at
-        {
+        let updated_changed = source != Source::NjtBus && *updated_at != current.updated_at;
+        if hash != &current.content_hash || updated_changed {
             return Ok(true);
         }
     }
@@ -1178,6 +1009,7 @@ fn tombstone_targets_exist(
 
 fn prepare_alert_refs(
     root: &Path,
+    blocks: &BlockStore,
     previous: &AlertsManifest,
     source: Source,
     tombstones: &[String],
@@ -1206,16 +1038,31 @@ fn prepare_alert_refs(
                 .and_then(|publication| publication.current.iter().find(|entry| entry.key == key))
         {
             let hash = content_hash(alert)?;
-            let reference = (current.content_hash == hash).then(|| current.record_path.clone());
+            let unchanged = current.content_hash == hash;
+            let reference = unchanged.then(|| current.record_path.clone());
             let presence = if uses_inferred_presence(&alert.active_periods) {
-                extend_inferred_presence(&current.inferred_presence, alert.recorded_at)
+                if unchanged {
+                    current.inferred_presence.clone()
+                } else {
+                    extend_inferred_presence(&current.inferred_presence, alert.recorded_at)
+                }
             } else {
                 Vec::new()
+            };
+            let updated_at = if unchanged && source == Source::NjtBus {
+                current.updated_at
+            } else {
+                alert.updated_at
+            };
+            let recorded_at = if unchanged {
+                current.recorded_at
+            } else {
+                alert.recorded_at
             };
             if reference.is_none() {
                 content.push(AlertContentRef::from(alert));
             }
-            prepared.push((key, hash, reference, presence));
+            prepared.push((key, hash, reference, presence, updated_at, recorded_at));
             continue;
         }
         let bucket = head_bucket(&key.original_id);
@@ -1235,24 +1082,29 @@ fn prepare_alert_refs(
         if reference.is_none() {
             content.push(AlertContentRef::from(alert));
         }
-        prepared.push((key, hash, reference, presence));
+        prepared.push((
+            key,
+            hash,
+            reference,
+            presence,
+            alert.updated_at,
+            alert.recorded_at,
+        ));
     }
-    // Immutable content must be durable before the WAL can reference it.
-    let mut written = BlockStore::open(root.join("records"))?
-        .write(&content)?
-        .into_iter();
+    // Immutable content must be durable before the manifest can reference it.
+    let mut written = blocks.write(&content)?.into_iter();
     Ok(persisted
         .iter()
         .zip(prepared)
         .map(
-            |(alert, (key, hash, reference, presence))| CurrentAlertRef {
+            |(alert, (key, hash, reference, presence, updated_at, recorded_at))| CurrentAlertRef {
                 key,
                 record_path: reference
                     .unwrap_or_else(|| written.next().expect("one reference per record")),
                 content_hash: hash,
                 id: alert.id,
-                updated_at: alert.updated_at,
-                recorded_at: alert.recorded_at,
+                updated_at,
+                recorded_at,
                 periods: alert.active_periods.clone(),
                 inferred_presence: presence,
             },
@@ -1315,9 +1167,9 @@ fn find_head_page(
 fn publish_manifest(
     root: &Path,
     previous: &AlertsManifest,
-    record: &AlertsJournalRecord,
+    prepared: &PreparedPublication,
 ) -> anyhow::Result<AlertsManifest> {
-    let source = record.source;
+    let source = prepared.source;
     let source_dir = ensure_source_tree(root, source)?;
     let prev_publication = previous.sources.get(&source);
     let prev_source_gen = prev_publication.map(|p| p.generation).unwrap_or(0);
@@ -1333,7 +1185,7 @@ fn publish_manifest(
 
     let mut pages: HashMap<String, HeadBucketPage> = HashMap::new();
     let mut touched: HashSet<String> = HashSet::new();
-    for original_id in &record.tombstone_original_ids {
+    for original_id in &prepared.tombstone_original_ids {
         let bucket = head_bucket(original_id);
         for descriptor in prev_index.buckets.iter().filter(|d| d.bucket == bucket) {
             if !pages.contains_key(&descriptor.page_path) {
@@ -1354,11 +1206,11 @@ fn publish_manifest(
         }
     }
 
-    let mut current = Vec::with_capacity(record.alerts.len());
-    for alert in &record.alerts {
+    let mut current = Vec::with_capacity(prepared.alerts.len());
+    for alert in &prepared.alerts {
         anyhow::ensure!(
             block_path(root, &alert.record_path).is_file(),
-            "alert WAL references a missing content block"
+            "alert publication references a missing content block"
         );
         let key = alert.key.clone();
         let record_path = alert.record_path.clone();
@@ -1413,7 +1265,7 @@ fn publish_manifest(
         });
     }
 
-    for (key, closed) in &record.closed_presence {
+    for (key, closed) in &prepared.closed_presence {
         let old_record = prev_publication
             .and_then(|publication| {
                 publication
@@ -1532,7 +1384,6 @@ fn publish_manifest(
 
     Ok(AlertsManifest {
         generation: previous.generation.saturating_add(1),
-        journal_watermark: record.record_id().into(),
         sources,
     })
 }
@@ -1810,79 +1661,10 @@ fn normalize_entities(
 #[cfg(test)]
 pub mod test_support {
     use super::*;
-    use crate::storage::journal::Journal;
 
-    fn njt_persisted(alert: &crate::alerts::types::AlertDetails) -> PersistedAlert {
-        PersistedAlert {
-            id: alert.id,
-            source: Source::NjtBus,
-            original_id: alert.original_id.clone(),
-            created_at: alert.created_at,
-            updated_at: alert.updated_at,
-            recorded_at: alert.recorded_at,
-            data: AlertData::NjtBus,
-            translations: alert.translations.clone(),
-            active_periods: alert.active_periods.clone(),
-            entities: alert.entities.clone(),
-        }
-    }
-
-    pub fn journal_watermark_parts(root: &Path) -> anyhow::Result<(u64, u64)> {
+    pub fn manifest_generation(root: &Path) -> anyhow::Result<u64> {
         let manifest: AlertsManifest = codec::read(&root.join("manifest.cbor.zst"))?;
-        let watermark = manifest.journal_watermark;
-        Ok((watermark.generation, watermark.sequence))
-    }
-
-    pub fn append_stale_journal_frame(root: &Path, source: Source) -> anyhow::Result<()> {
-        let manifest: AlertsManifest = codec::read(&root.join("manifest.cbor.zst"))?;
-        let watermark = manifest.journal_watermark;
-        let path = root.join("journal");
-        let options = JournalOpenOptions::after_checkpoint(storage_watermark(watermark));
-        let (mut journal, _) = Journal::open_with_watermark(&path, options)?;
-        journal.append(&AlertsJournalRecord {
-            journal_generation: 0,
-            journal_sequence: 0,
-            source,
-            alerts: Vec::new(),
-            closed_presence: Vec::new(),
-            tombstone_original_ids: Vec::new(),
-            observed_at: Utc::now(),
-        })
-    }
-
-    pub fn write_uncommitted_journal_only(
-        root: &Path,
-        source: Source,
-        alerts: Vec<crate::alerts::types::AlertDetails>,
-    ) -> anyhow::Result<()> {
-        create_dir_durable(root)?;
-        create_dir_durable(&root.join("records"))?;
-        let persisted: Vec<_> = alerts.iter().map(njt_persisted).collect();
-        let refs = prepare_alert_refs(root, &AlertsManifest::default(), source, &[], &persisted)?;
-        let journal_path = root.join("journal");
-        let (mut journal, _) =
-            Journal::open_with_watermark(&journal_path, JournalOpenOptions::default())?;
-        journal.append(&AlertsJournalRecord {
-            journal_generation: 0,
-            journal_sequence: 0,
-            source,
-            alerts: refs,
-            closed_presence: Vec::new(),
-            tombstone_original_ids: Vec::new(),
-            observed_at: Utc::now(),
-        })
-    }
-
-    pub fn write_manifest_without_journal(root: &Path) -> anyhow::Result<()> {
-        let manifest = AlertsManifest {
-            generation: 1,
-            journal_watermark: JournalWatermark {
-                generation: 0,
-                sequence: 0,
-            },
-            sources: HashMap::new(),
-        };
-        write_manifest(&root.join("manifest.cbor.zst"), &manifest)
+        Ok(manifest.generation)
     }
 }
 

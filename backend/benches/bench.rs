@@ -25,9 +25,6 @@ enum Invocation {
     Recording {
         args: workloads::recording::RecordingArgs,
     },
-    History {
-        args: workloads::history::HistoryArgs,
-    },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
@@ -38,12 +35,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
     let mut from: Option<DateTime<Utc>> = None;
     let mut minutes: i64 = 5;
     let mut warmup_minutes: i64 = 1;
+    let mut trajectories = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--bench" => {
                 // Cargo appends `--bench` when running `harness = false` targets.
+            }
+            "--trajectories" => {
+                trajectories = true;
             }
             "--help" | "-h" => return Ok(Invocation::Help),
             "--child" => {
@@ -127,27 +128,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
         let root = root
             .canonicalize()
             .with_context(|| format!("missing or unreadable recording spool {}", root.display()))?;
-        return if mode == "history" {
-            Ok(Invocation::History {
-                args: workloads::history::HistoryArgs {
-                    root,
-                    sources,
-                    from,
-                    warmup,
-                    duration,
-                },
-            })
-        } else {
-            Ok(Invocation::Recording {
-                args: workloads::recording::RecordingArgs {
-                    root,
-                    sources,
-                    from,
-                    warmup,
-                    duration,
-                },
-            })
-        };
+        let is_history = mode == "history";
+        return Ok(Invocation::Recording {
+            args: workloads::recording::RecordingArgs {
+                workload: if is_history { "history" } else { "recording" },
+                derive_trajectories: is_history || trajectories,
+                root,
+                sources,
+                from,
+                warmup,
+                duration,
+            },
+        });
     }
 
     let selected = workload.unwrap_or_else(|| "all".to_owned());
@@ -168,7 +160,7 @@ fn print_help() {
 
 Usage (from backend/):
   mise run bench [all|ingestion|static_restart|retention]
-  mise run bench [recording|history] --root <spool> [--source all|mta_subway|mta_bus|njt_bus] [--from <RFC3339>] [--minutes <n>] [--warmup-minutes <n>]
+  mise run bench [recording|history] --root <spool> [--trajectories] [--source all|mta_subway|mta_bus|njt_bus] [--from <RFC3339>] [--minutes <n>] [--warmup-minutes <n>]
 
 Each standard workload runs in its own process so peak RSS (VmHWM) is isolated.
 Outputs one JSON object per line."
@@ -224,11 +216,6 @@ async fn main() -> Result<()> {
         }
         Invocation::Recording { args } => {
             let result = workloads::recording::run(args).await?;
-            println!("{result}");
-            Ok(())
-        }
-        Invocation::History { args } => {
-            let result = workloads::history::run(args).await?;
             println!("{result}");
             Ok(())
         }

@@ -5,22 +5,19 @@ use crate::recording::{
     runtime::CaptureRuntime,
 };
 use crate::source::Source;
-use crate::sources::AlertsAdapter;
 use crate::telemetry::{Operation, operation, operation_error_type};
 use crate::utils::clock::Clock;
-use std::sync::Arc;
 use tokio::{sync::watch, time::sleep};
 
 pub async fn run(
     alerts: &Alerts,
-    adapters: Vec<Arc<dyn AlertsAdapter>>,
     clock: &Clock,
     network_index: &NetworkIndex,
     capture: &CaptureRuntime,
     stop: watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut workers = Vec::new();
-    for adapter in adapters {
+    for source in Source::ALL {
         let alerts = alerts.clone();
         let clock = clock.clone();
         let network_index = network_index.clone();
@@ -28,27 +25,29 @@ pub async fn run(
         let mut stop = stop.clone();
 
         workers.push(tokio::spawn(async move {
-            let source = adapter.source();
             loop {
                 let attempt = async {
                     let _ = operation(source, Operation::AlertsPoll, async {
                         let static_rev = network_index.get(source).map(|r| r.revision_id);
                         let handle = capture.begin_attempt(source, StreamKind::Alerts, static_rev);
-                        let collected = match adapter.collect(handle.inputs(), &clock).await {
-                            Ok(collected) => collected,
-                            Err(error) => {
-                                handle.finish_err(None);
-                                tracing::error!(
-                                    name: "trainstatus.alerts.failed",
-                                    {
-                                        error.message = %format_args!("{error:#}"),
-                                        error.type = %operation_error_type(&error),
-                                    },
-                                    "alert pipeline failed"
-                                );
-                                return Err(error);
-                            }
-                        };
+                        let collected =
+                            match crate::sources::collect_alerts(source, handle.inputs(), &clock)
+                                .await
+                            {
+                                Ok(collected) => collected,
+                                Err(error) => {
+                                    handle.finish_err(None);
+                                    tracing::error!(
+                                        name: "trainstatus.alerts.failed",
+                                        {
+                                            error.message = %format_args!("{error:#}"),
+                                            error.type = %operation_error_type(&error),
+                                        },
+                                        "alert pipeline failed"
+                                    );
+                                    return Err(error);
+                                }
+                            };
                         match collected {
                             Some(collection) => match alerts.save_all(collection).await {
                                 Ok(count) => {

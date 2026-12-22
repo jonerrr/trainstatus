@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -139,6 +140,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 source,
                 rx,
                 local.state.trajectories.clone(),
+                http_stop_rx.clone(),
                 move |snapshot| {
                     let deriver = deriver.clone();
                     async move { deriver.derive(snapshot).await }
@@ -170,8 +172,10 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
     let mut report = Report::default();
     let mut last_at: Option<DateTime<Utc>> = None;
     let index = local.network.network_index();
-    let mut previous_revisions: [Option<Arc<NetworkRevision>>; Source::ALL.len()] =
+    let mut recent_revisions: [VecDeque<(Uuid, Arc<NetworkRevision>)>; Source::ALL.len()] =
         Default::default();
+    let mut retry_scratches: HashMap<(Source, Uuid), (ScratchDir, LocalApplication)> =
+        HashMap::new();
     let mut warmup = Report::default();
     while let Some(recorded) = next {
         let source = recorded.source;
@@ -204,19 +208,17 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 .get(source)
                 .is_none_or(|revision| revision.revision_id != binding.revision_id)
         {
-            previous_revisions[source.index()] = index.get(source);
+            if let Some(prev) = index.get(source) {
+                remember_revision(&mut recent_revisions[source.index()], prev);
+            }
             hydrate_static(&local, &options.root, source, binding).await?;
+            if let Some(updated) = index.get(source) {
+                remember_revision(&mut recent_revisions[source.index()], updated);
+            }
             counts.static_imports += 1;
         }
         let is_retry = options.retry_failures && recorded.attempt.outcome == AttemptOutcome::Failed;
-        // A source has one realtime poll in flight, so only its next poll can
-        // still need the revision that was active before the refresh.
-        let previous = if recorded.attempt.kind == StreamKind::Realtime {
-            previous_revisions[source.index()].take()
-        } else {
-            None
-        };
-        let mut isolated_app = None;
+        let mut isolated_key = None;
         let revision = if recorded.attempt.kind == StreamKind::Realtime
             && (is_retry
                 || matches!(
@@ -234,22 +236,38 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 current
             } else if current.is_none() && is_retry {
                 hydrate_static(&local, &options.root, source, binding).await?;
+                if let Some(updated) = index.get(source) {
+                    remember_revision(&mut recent_revisions[source.index()], updated);
+                }
                 counts.static_imports += 1;
                 index.get(source)
             } else if is_retry {
-                let scratch = ScratchDir::new("retry-rt")?;
-                let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
-                let scratch_app =
-                    LocalApplication::open(Storage::open(&scratch.0)?, scratch_clock)?;
-                hydrate_static(&scratch_app, &options.root, source, binding).await?;
-                let revision = scratch_app.network.network_index().get(source);
-                isolated_app = Some((scratch, scratch_app));
-                revision
+                let key = (source, binding.revision_id);
+                if let std::collections::hash_map::Entry::Vacant(entry) = retry_scratches.entry(key)
+                {
+                    let scratch = ScratchDir::new("retry-rt")?;
+                    let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
+                    let scratch_app =
+                        LocalApplication::open(Storage::open(&scratch.0)?, scratch_clock)?;
+                    hydrate_static(&scratch_app, &options.root, source, binding).await?;
+                    entry.insert((scratch, scratch_app));
+                }
+                // TODO: Advance the scratch clock when reusing a revision for a later retry. or just remove the --retry-failures arg
+                isolated_key = Some(key);
+                retry_scratches
+                    .get(&key)
+                    .and_then(|(_, app)| app.network.network_index().get(source))
             } else {
-                Some(match previous {
-                    Some(previous) if previous.revision_id == binding.revision_id => previous,
-                    _ => load_pinned_revision(&options.root, source, binding).await?,
-                })
+                Some(
+                    match recent_revisions[source.index()]
+                        .iter()
+                        .find(|(id, _)| *id == binding.revision_id)
+                        .map(|(_, revision)| revision.clone())
+                    {
+                        Some(cached) => cached,
+                        None => load_pinned_revision(&options.root, source, binding).await?,
+                    },
+                )
             }
         } else {
             None
@@ -312,8 +330,11 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 }
             }
             Decoded::Realtime(snapshot) => {
-                let isolated = isolated_app.is_some();
-                let target = isolated_app.as_ref().map_or(&local, |(_, app)| app);
+                let isolated = isolated_key.is_some();
+                let target = isolated_key
+                    .as_ref()
+                    .and_then(|key| retry_scratches.get(key))
+                    .map_or(&local, |(_, app)| app);
                 let started = (!isolated && measured && options.record_timings).then(Instant::now);
                 if recorded.attempt.outcome == AttemptOutcome::Degraded {
                     counts.degraded_polls += 1;
@@ -347,23 +368,21 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                         if error.is::<StaticReferenceMissing>()
                             || error.is::<ProviderPollRejected>() =>
                     {
-                        if isolated {
+                        if is_retry {
                             counts.failed_polls += 1;
+                            counts.retry_outcomes.still_failing += 1;
                             eprintln!("{source} realtime retry at {at} rejected: {error:#}");
                         } else {
                             counts.reject(source, StreamKind::Realtime, at, &error);
-                        }
-                        if is_retry {
-                            counts.retry_outcomes.still_failing += 1;
                         }
                     }
                     Err(error) => return Err(error),
                 }
             }
         }
-        drop(isolated_app);
         next = workload.next_poll()?;
     }
+    drop(retry_scratches);
     let finished = Instant::now();
     report.elapsed_seconds = finished.duration_since(started).as_secs_f64();
     if let Some(start) = measured_start {
@@ -377,6 +396,17 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
         worker.abort();
     }
     Ok((report, local))
+}
+
+fn remember_revision(
+    recent: &mut VecDeque<(Uuid, Arc<NetworkRevision>)>,
+    revision: Arc<NetworkRevision>,
+) {
+    recent.retain(|(id, _)| *id != revision.revision_id);
+    recent.push_back((revision.revision_id, revision));
+    while recent.len() > 2 {
+        recent.pop_front();
+    }
 }
 
 async fn hydrate_static(

@@ -6,16 +6,13 @@ use crate::mta_oba_api_key;
 use crate::operations::{
     identity::{RunId, RunRef},
     normalize::gtfs_start,
-    source::{
-        CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-    },
+    source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{MtaBusPositionData, PositionData},
         trip::{BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, TripData},
     },
 };
 use crate::source::Source;
-use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
 use std::collections::HashMap;
@@ -269,21 +266,13 @@ impl MtaBusRealtime {
     }
 }
 
-#[async_trait]
-impl RealtimeSource for MtaBusRealtime {
-    fn source(&self) -> Source {
-        Source::MtaBus
-    }
-
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        revision: std::sync::Arc<crate::network::index::NetworkRevision>,
-    ) -> anyhow::Result<CollectedSnapshot> {
-        let mut snapshot = self.collect_inputs(inputs).await?;
-        snapshot.network_revision = Some(revision);
-        Ok(snapshot)
-    }
+pub async fn collect(
+    inputs: Inputs<'_>,
+    revision: std::sync::Arc<crate::network::index::NetworkRevision>,
+) -> anyhow::Result<CollectedSnapshot> {
+    let mut snapshot = MtaBusRealtime.collect_inputs(inputs).await?;
+    snapshot.network_revision = Some(revision);
+    Ok(snapshot)
 }
 
 impl MtaBusRealtime {

@@ -10,11 +10,7 @@ RUN set -eux; \
     build-essential \
     cmake \
     pkg-config \
-    clang \
-    libboost-dev \
-    libprotobuf-dev \
-    protobuf-compiler \
-    zlib1g-dev; \
+    protobuf-compiler; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -26,8 +22,6 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates \
-    libprotobuf-lite32t64 \
-    zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /app && chown 10001:10001 /app

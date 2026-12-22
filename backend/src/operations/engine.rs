@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use std::{future::Future, sync::Arc};
 
 use tokio::{sync::watch, time::sleep};
@@ -6,7 +7,7 @@ use tracing::{Span, error, info, warn};
 use super::{
     ingestor::{OperationsIngestor, ProviderPollRejected, SourceSnapshot},
     owner::StaticReferenceMissing,
-    source::{CollectedSnapshot, RealtimeSource},
+    source::CollectedSnapshot,
 };
 use crate::integrations::provider::Inputs;
 use crate::network::{controller::NetworkController, index::NetworkRevision};
@@ -44,42 +45,34 @@ impl RealtimeEngine {
         }
     }
 
-    pub async fn run(
-        &self,
-        sources: Vec<Arc<dyn RealtimeSource>>,
-        stop: watch::Receiver<bool>,
-    ) -> Vec<tokio::task::JoinHandle<()>> {
+    pub async fn run(&self, stop: watch::Receiver<bool>) -> Vec<tokio::task::JoinHandle<()>> {
         let mut workers = Vec::new();
-        for adapter in sources {
-            let source = adapter.source();
+        for source in Source::ALL {
             let rx = self.ingestor.live_snapshots.subscribe(source);
             let deriver = self.trajectories.clone();
             workers.push(tokio::spawn(trajectory_worker(
                 source,
                 rx,
                 self.trajectories.clone(),
+                stop.clone(),
                 move |snapshot| {
                     let deriver = deriver.clone();
                     async move { deriver.derive(snapshot).await }
                 },
             )));
             workers.push(tokio::spawn(
-                self.clone().collect_source(adapter, stop.clone()),
+                self.clone().collect_source(source, stop.clone()),
             ));
         }
         workers
     }
 
-    pub async fn collect_source(
-        self,
-        source: Arc<dyn RealtimeSource>,
-        mut stop: watch::Receiver<bool>,
-    ) {
+    pub async fn collect_source(self, source: Source, mut stop: watch::Receiver<bool>) {
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|stop| *stop) => return,
-                _ = self.collect_once(source.as_ref()) => {}
+                _ = self.collect_once(source) => {}
             }
             tokio::select! {
                 biased;
@@ -89,13 +82,26 @@ impl RealtimeEngine {
         }
     }
 
-    pub async fn collect_once(
+    pub async fn collect_once(&self, source: Source) -> anyhow::Result<Arc<SourceSnapshot>> {
+        self.collect_once_with(source, move |inputs, revision| {
+            Box::pin(crate::sources::collect_realtime(source, inputs, revision))
+        })
+        .await
+    }
+
+    pub async fn collect_once_with<F>(
         &self,
-        source: &dyn RealtimeSource,
-    ) -> anyhow::Result<Arc<SourceSnapshot>> {
-        let source_id = source.source();
+        source_id: Source,
+        collect: F,
+    ) -> anyhow::Result<Arc<SourceSnapshot>>
+    where
+        F: for<'a> FnOnce(
+            Inputs<'a>,
+            Arc<NetworkRevision>,
+        ) -> BoxFuture<'a, anyhow::Result<CollectedSnapshot>>,
+    {
         operation(source_id, Operation::RealtimePoll, async {
-            let result = self.collect_once_body(source, source_id).await;
+            let result = self.collect_once_body(source_id, collect).await;
             if let Err(error) = &result {
                 error!(
                     name = "trainstatus.realtime.failed",
@@ -109,11 +115,17 @@ impl RealtimeEngine {
         .await
     }
 
-    async fn collect_once_body(
+    async fn collect_once_body<F>(
         &self,
-        source: &dyn RealtimeSource,
         source_id: Source,
-    ) -> anyhow::Result<Arc<SourceSnapshot>> {
+        collect: F,
+    ) -> anyhow::Result<Arc<SourceSnapshot>>
+    where
+        F: for<'a> FnOnce(
+            Inputs<'a>,
+            Arc<NetworkRevision>,
+        ) -> BoxFuture<'a, anyhow::Result<CollectedSnapshot>>,
+    {
         self.static_controller.ensure_updated(source_id).await?;
         let revision = self
             .static_controller
@@ -123,16 +135,23 @@ impl RealtimeEngine {
         let handle =
             self.capture
                 .begin_attempt(source_id, StreamKind::Realtime, Some(revision.revision_id));
-        let mut snapshot = match collect_snapshot(source, handle.inputs(), revision.clone()).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                handle.finish_err(None);
-                return Err(error);
-            }
-        };
+        let mut snapshot =
+            match collect_snapshot(source_id, collect(handle.inputs(), revision.clone())).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    handle.finish_err(None);
+                    return Err(error);
+                }
+            };
         snapshot.network_revision = Some(revision);
-        let (result, handle) = match self.ingestor.ingest(snapshot.clone()).await {
+        let (result, handle) = match self.ingestor.ingest(snapshot).await {
             Err(error) if error.is::<StaticReferenceMissing>() => {
+                let missing = error
+                    .downcast::<StaticReferenceMissing>()
+                    .expect("checked StaticReferenceMissing");
+                let snapshot = *missing
+                    .snapshot
+                    .expect("StaticReferenceMissing retains snapshot");
                 let recovery = handle.finish_static_recovery_initial();
                 warn!(
                     name = "trainstatus.realtime.static_recovery",
@@ -185,17 +204,11 @@ impl RealtimeEngine {
     }
 }
 
-pub async fn collect_snapshot(
-    source: &dyn RealtimeSource,
-    inputs: Inputs<'_>,
-    revision: Arc<NetworkRevision>,
-) -> anyhow::Result<CollectedSnapshot> {
-    operation(
-        source.source(),
-        Operation::RealtimeCollect,
-        source.collect(inputs, revision),
-    )
-    .await
+pub async fn collect_snapshot<Fut>(source: Source, future: Fut) -> anyhow::Result<CollectedSnapshot>
+where
+    Fut: Future<Output = anyhow::Result<CollectedSnapshot>>,
+{
+    operation(source, Operation::RealtimeCollect, future).await
 }
 
 /// The closure is the derivation operation, not an adapter abstraction. Keeping
@@ -204,12 +217,22 @@ pub async fn trajectory_worker<F, Fut>(
     source: Source,
     mut rx: watch::Receiver<Option<Arc<SourceSnapshot>>>,
     trajectories: TrajectoryService,
+    mut stop: watch::Receiver<bool>,
     derive: F,
 ) where
     F: Fn(Arc<SourceSnapshot>) -> Fut,
     Fut: Future<Output = anyhow::Result<HotSnapshot>>,
 {
-    while rx.changed().await.is_ok() {
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|v| *v) => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
         let snapshot = { rx.borrow_and_update().clone() };
         let Some(snapshot) = snapshot else {
             continue;

@@ -8,9 +8,9 @@ use crate::geometry::Geom;
 use crate::storage::content::ContentId;
 
 const CACHE_BUDGET: u64 = 32 * 1024 * 1024;
-type GeometryCache = Cache<ContentId, (Arc<Geom>, u32)>;
+pub type GeometryCache = Cache<ContentId, (Arc<Geom>, u32)>;
 
-fn geometry_cache() -> GeometryCache {
+pub fn new_geometry_cache() -> GeometryCache {
     Cache::builder()
         .max_capacity(CACHE_BUDGET)
         .weigher(|_: &ContentId, (_, weight): &(Arc<Geom>, u32)| *weight)
@@ -46,11 +46,19 @@ impl ShapeIndex {
     }
 
     pub fn from_assets(assets: ShapeAssets, ids: HashMap<String, ContentId>) -> Self {
+        Self::from_assets_with_cache(assets, ids, new_geometry_cache())
+    }
+
+    pub fn from_assets_with_cache(
+        assets: ShapeAssets,
+        ids: HashMap<String, ContentId>,
+        cache: GeometryCache,
+    ) -> Self {
         Self {
             backing: Backing::Durable {
                 assets,
                 ids: Arc::new(ids),
-                cache: geometry_cache(),
+                cache,
             },
         }
     }
@@ -64,7 +72,7 @@ impl ShapeIndex {
 
     pub fn with_bindings(&self, ids: HashMap<String, ContentId>, assets: ShapeAssets) -> Self {
         let cache = match &self.backing {
-            Backing::Prepared(_) => geometry_cache(),
+            Backing::Prepared(_) => new_geometry_cache(),
             Backing::Durable { cache, .. } => cache.clone(),
         };
         Self {

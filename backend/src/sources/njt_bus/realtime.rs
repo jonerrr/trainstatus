@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
 use tracing::{debug, warn};
@@ -11,9 +10,7 @@ use crate::network::index::NetworkRevision;
 use crate::operations::{
     identity::{RunId, RunRef},
     normalize::{gtfs_start, visit_sequence},
-    source::{
-        CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-    },
+    source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData},
         trip::{BusStopTimeData, NjtBusData, StopScheduleRelationship, StopTimeData, TripData},
@@ -291,19 +288,11 @@ impl NjtBusRealtime {
     }
 }
 
-#[async_trait]
-impl RealtimeSource for NjtBusRealtime {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
-
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        revision: std::sync::Arc<NetworkRevision>,
-    ) -> anyhow::Result<CollectedSnapshot> {
-        self.collect_inputs(inputs, revision).await
-    }
+pub async fn collect(
+    inputs: Inputs<'_>,
+    revision: std::sync::Arc<NetworkRevision>,
+) -> anyhow::Result<CollectedSnapshot> {
+    NjtBusRealtime.collect_inputs(inputs, revision).await
 }
 
 // TODO: Capture an unmodified overnight NJT feed with its matching schedule to validate

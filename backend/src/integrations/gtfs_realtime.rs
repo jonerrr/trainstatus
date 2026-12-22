@@ -2,7 +2,6 @@ use super::{
     http,
     provider::{Input, Inputs},
 };
-use crate::debug_rt_data;
 use crate::feed::FeedMessage;
 use crate::network::index::NetworkRevision;
 use crate::operations::types::position::VehicleObservation;
@@ -10,8 +9,6 @@ use crate::operations::types::trip::{StopVisit, TripRun};
 use anyhow::Context;
 use futures::future::BoxFuture;
 use prost::{Message, bytes};
-use tokio::fs::{create_dir_all, write};
-use tracing::error;
 /// A future that fetches a GTFS-RT feed and returns the raw protobuf bytes.
 pub type FeedFuture<'a> = BoxFuture<'a, anyhow::Result<bytes::Bytes>>;
 
@@ -27,7 +24,6 @@ pub fn get_bytes<'a>(inputs: Inputs<'a>, name: &'static str, url: &'static str) 
 /// Fetches and decodes GTFS-RT feeds from the provided labeled futures.
 /// Each entry is a `(label, future)` pair where the future returns raw protobuf bytes.
 /// Every supplied feed is required: a fetch or decode failure rejects the entire collection.
-/// If DEBUG_RT_DATA env var is set, saves raw protobuf and decoded data to ./debug_data/gtfs/.
 pub async fn fetch_feeds(
     inputs: Inputs<'_>,
     labeled_futures: Vec<(&'static str, FeedFuture<'_>)>,
@@ -38,31 +34,12 @@ pub async fn fetch_feeds(
             let bytes = fut
                 .await
                 .with_context(|| format!("Failed to fetch feed {name}"))?;
-            let bytes_for_debug = if !inputs.is_replay() && *debug_rt_data() {
-                Some(bytes.clone())
-            } else {
-                None
-            };
 
             let decoded = FeedMessage::decode(bytes);
             if decoded.is_err() {
                 inputs.mark_malformed(Input::new(name));
             }
             let msg = decoded.with_context(|| format!("Failed to decode feed {name}"))?;
-            if let Some(raw) = bytes_for_debug {
-                create_dir_all("./debug_data/gtfs").await.ok();
-
-                let pb_path = format!("./debug_data/gtfs/{}.pb", name);
-                if let Err(e) = write(&pb_path, &raw).await {
-                    error!(pb_path, error.message = %e, "Failed to write protobuf");
-                }
-
-                let txt_path = format!("./debug_data/gtfs/{}.txt", name);
-                let debug_str = format!("{:#?}", msg);
-                if let Err(e) = write(&txt_path, debug_str).await {
-                    error!(txt_path, error.message = %e, "Failed to write debug output");
-                }
-            }
             Ok(msg)
         })
         .collect();

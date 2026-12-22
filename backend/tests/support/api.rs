@@ -21,7 +21,12 @@ pub fn app_state_from_owners(stores: TestOwners) -> AppState {
     let history = stores.ingestor.history();
     let index = stores.network.network_index();
     AppState {
-        readiness: backend::app::Readiness::new(stores.storage.clone()),
+        readiness: backend::app::Readiness::new(
+            stores.storage.clone(),
+            &stores.network,
+            &stores.ingestor,
+            &stores.alerts,
+        ),
         network: CatalogReader::new(index.clone()),
         operations: Operations::new(
             history.clone(),

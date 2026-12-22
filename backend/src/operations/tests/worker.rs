@@ -50,7 +50,8 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
     let (started, mut observed) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let (cache, dir) = trajectories();
-    let task = tokio::spawn(trajectory_worker(Source::NjtBus, rx, cache, {
+    let (_stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(trajectory_worker(Source::NjtBus, rx, cache, stop_rx, {
         let release = release.clone();
         move |snapshot| {
             let started = started.clone();
@@ -83,10 +84,12 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
     cache.publish_live(Source::NjtBus, previous).await;
     let (tx, rx) = watch::channel(None);
     let (started, mut observed) = mpsc::unbounded_channel();
+    let (_stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(trajectory_worker(
         Source::NjtBus,
         rx,
         cache.clone(),
+        stop_rx,
         move |snapshot| {
             let started = started.clone();
             async move {
@@ -127,4 +130,38 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
     task.await.unwrap();
     drop(cache);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn trajectory_worker_stops_promptly_when_stop_watch_fires_with_open_live_channel() {
+    let dir = std::env::temp_dir().join(format!("ops-shutdown-{}", uuid::Uuid::new_v4()));
+    let storage = crate::storage::store::Storage::open(&dir).unwrap();
+    let live = crate::operations::live::LiveSnapshots::default();
+    let index = crate::network::index::NetworkIndex::new();
+    let ingestor = crate::operations::ingestor::OperationsIngestor::new(
+        storage.clone(),
+        live.clone(),
+        index,
+        Clock::System,
+    )
+    .unwrap();
+    let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let rx = live.subscribe(Source::MtaSubway);
+    let worker = tokio::spawn(trajectory_worker(
+        Source::MtaSubway,
+        rx,
+        trajectories,
+        stop_rx,
+        |_| async { Ok(HotSnapshot::empty()) },
+    ));
+
+    let started = std::time::Instant::now();
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(std::time::Duration::from_secs(1), worker)
+        .await
+        .expect("trajectory_worker must exit on stop signal even while LiveSnapshots stays open")
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&dir);
 }

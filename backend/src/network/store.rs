@@ -80,6 +80,10 @@ impl Network {
         self.index.clone()
     }
 
+    pub fn publication_uncertain(&self) -> Arc<AtomicBool> {
+        self.publication_uncertain.clone()
+    }
+
     pub async fn persist(&self, dataset: NetworkDataset) -> anyhow::Result<()> {
         self.persist_revision(dataset, uuid::Uuid::now_v7(), None, |_| {})
             .await
@@ -104,6 +108,7 @@ impl Network {
                 let (committed, mut revisions, retired) = commit_publication(
                     &network.storage,
                     prepared.draft,
+                    &network.index,
                     &network.publication_uncertain,
                 )?;
                 revisions.extend(prepared.revisions);
@@ -132,7 +137,8 @@ impl Network {
         let Some(publication) = load_current_publication(self.storage.root())? else {
             return Ok(());
         };
-        let revisions = merge_publication_revisions(self.storage.root(), &publication)?;
+        let revisions =
+            merge_publication_revisions(self.storage.root(), &publication, &self.index)?;
         let retired = publication.retired_index(self.storage.root())?;
         self.index
             .publish_publication(&publication, revisions, retired);

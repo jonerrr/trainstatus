@@ -348,9 +348,45 @@ pub fn write_route_stops(
     }
 }
 
+pub fn revision_from_bundle(
+    root: &Path,
+    bundle: NetworkBundle,
+    shape_ids: HashMap<String, crate::storage::content::ContentId>,
+    shape_cache: super::shape_index::GeometryCache,
+) -> anyhow::Result<super::index::NetworkRevision> {
+    let shapes = super::shape_index::ShapeIndex::from_assets_with_cache(
+        super::assets::ShapeAssets::open_root(root, bundle.source)?,
+        shape_ids,
+        shape_cache,
+    );
+    let mut revision = super::index::NetworkRevision::try_from_sections(
+        bundle.source,
+        bundle.routes,
+        bundle.stops,
+        shapes,
+        bundle.trip_patterns,
+        bundle.stop_remap,
+    )
+    .ok_or_else(|| anyhow::anyhow!("bundle for {} is incomplete", bundle.source))?;
+    revision.set_schedules(bundle.schedules.into_iter().map(|record| {
+        super::schedule::ScheduledTripEntry {
+            trip: record.trip,
+            expires_at: record.expires_at,
+        }
+    }));
+    revision.revision_id = bundle.revision_id;
+    revision.imported_at = bundle.updated_at;
+    revision.catalog = Some(std::sync::Arc::new(super::catalog::CatalogResponse {
+        body: bytes::Bytes::from(bundle.catalog_body),
+        etag: bundle.catalog_etag,
+    }));
+    Ok(revision)
+}
+
 pub fn revision_from_manifest(
     root: &Path,
     manifest: &NetworkManifest,
+    shape_cache: super::shape_index::GeometryCache,
 ) -> anyhow::Result<super::index::NetworkRevision> {
     let routes = read_routes(root, manifest)?;
     let mut stops = read_stops(root, manifest)?;
@@ -360,9 +396,10 @@ pub fn revision_from_manifest(
         .into_iter()
         .map(|record| (record.id, record.geometry))
         .collect();
-    let shapes = super::shape_index::ShapeIndex::from_assets(
+    let shapes = super::shape_index::ShapeIndex::from_assets_with_cache(
         super::assets::ShapeAssets::open_root(root, manifest.source)?,
         ids,
+        shape_cache,
     );
     let patterns = read_blob_union::<(String, TripPattern)>(root, &manifest.trip_patterns)?
         .into_iter()
@@ -435,20 +472,23 @@ pub fn write_source_tree(
     storage_root: &Path,
     dir: &Path,
     bundle: &NetworkBundle,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashMap<String, crate::storage::content::ContentId>> {
     crate::storage::sync::create_dir_durable(dir).map_err(anyhow::Error::from)?;
     let routes = write_routes(storage_root, bundle.source, &bundle.routes)?;
     let route_stops = write_route_stops(storage_root, bundle.source, &bundle.route_stops)?;
     let stops = write_stops(storage_root, bundle.source, &bundle.stops)?;
     let shape_assets = super::assets::ShapeAssets::open_root(storage_root, bundle.source)?;
+    let mut shape_ids = HashMap::with_capacity(bundle.shapes.len());
     let shape_records = bundle
         .shapes
         .iter()
         .map(|shape| {
             anyhow::ensure!(shape.source == bundle.source, "shape source mismatch");
+            let geometry = shape_assets.put(&shape.geom)?;
+            shape_ids.insert(shape.id.clone(), geometry);
             Ok(ShapeRecord {
                 id: shape.id.clone(),
-                geometry: shape_assets.put(&shape.geom)?,
+                geometry,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -477,7 +517,8 @@ pub fn write_source_tree(
         catalog,
     };
     crate::storage::codec::write_atomic(&dir.join(MANIFEST_NAME), &manifest)?;
-    prune_orphans(dir, &manifest)
+    prune_orphans(dir, &manifest)?;
+    Ok(shape_ids)
 }
 
 fn prune_orphans(dir: &Path, manifest: &NetworkManifest) -> anyhow::Result<()> {

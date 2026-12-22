@@ -4,7 +4,7 @@ use crate::operations::live::LiveSnapshots;
 use crate::recording::{policy::CaptureConfig, runtime::CaptureRuntime};
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
-use crate::{AppState, alerts, network, sources};
+use crate::{AppState, alerts, network};
 use anyhow::Context;
 use axum::{
     Json,
@@ -71,19 +71,48 @@ async fn handler_404() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "404 not found :(")
 }
 
-/// Availability of the local persistence root, independent of provider freshness.
+/// Availability of the local persistence root and owner storage health,
+/// independent of provider freshness and capture status.
 #[derive(Clone)]
 pub struct Readiness {
     storage: Storage,
+    network_uncertain: Arc<std::sync::atomic::AtomicBool>,
+    alerts_uncertain: Arc<std::sync::atomic::AtomicBool>,
+    operations_unhealthy: Arc<[std::sync::atomic::AtomicBool; crate::source::Source::ALL.len()]>,
 }
 impl Readiness {
-    pub fn new(storage: Storage) -> Self {
-        Self { storage }
+    pub fn new(
+        storage: Storage,
+        network: &network::store::Network,
+        ingestor: &OperationsIngestor,
+        alerts: &alerts::store::Alerts,
+    ) -> Self {
+        Self {
+            storage,
+            network_uncertain: network.publication_uncertain(),
+            alerts_uncertain: alerts.publication_uncertain(),
+            operations_unhealthy: ingestor.unhealthy_flags(),
+        }
     }
     pub async fn check(&self) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
         anyhow::ensure!(
             self.storage.root().is_dir(),
             "Storage directory is unavailable"
+        );
+        anyhow::ensure!(
+            !self.network_uncertain.load(Ordering::Acquire),
+            "Network storage publication is uncertain"
+        );
+        anyhow::ensure!(
+            !self.alerts_uncertain.load(Ordering::Acquire),
+            "Alerts storage publication is uncertain"
+        );
+        anyhow::ensure!(
+            self.operations_unhealthy
+                .iter()
+                .all(|flag| !flag.load(Ordering::Acquire)),
+            "Operations storage is unhealthy"
         );
         Ok(())
     }
@@ -100,22 +129,22 @@ pub struct Application {
 impl Application {
     pub async fn shutdown(mut self) {
         let _ = self.stop.send(true);
+        let timeout = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + timeout;
         let join = async {
             for worker in &mut self.workers {
                 let _ = worker.await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(5), join)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, join).await.is_err() {
             for worker in &self.workers {
                 worker.abort();
             }
         }
         self.workers.clear();
-        self.network.shutdown();
-        self.capture.shutdown(Duration::from_secs(5)).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.network.join(remaining).await;
+        self.capture.shutdown(timeout).await;
     }
 }
 impl Drop for Application {
@@ -155,7 +184,7 @@ impl LocalApplication {
         );
         Ok(Self {
             state: AppState {
-                readiness: Readiness::new(storage),
+                readiness: Readiness::new(storage, &network, &ingestor, &alerts),
                 alerts,
                 network: network::catalog::CatalogReader::new(index),
                 operations,
@@ -181,14 +210,9 @@ pub async fn build() -> anyhow::Result<Application> {
     )?;
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let network_index = local.network.network_index();
-    let static_controller = network::controller::run(
-        &local.network,
-        sources::all_static(),
-        &clock,
-        &capture,
-        stop_rx.clone(),
-    )
-    .await;
+    let static_controller =
+        network::controller::run(&local.network, &clock, &capture, stop_rx.clone()).await;
+    let mut workers = Vec::new();
     if capture.is_active() {
         for source in crate::source::Source::ALL {
             if let Some(revision) = network_index.get(source)
@@ -197,33 +221,41 @@ pub async fn build() -> anyhow::Result<Application> {
                     .await
             {
                 let controller = static_controller.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = controller.request_capture_refresh(source).await {
-                        tracing::warn!(
-                            name: "trainstatus.capture.baseline_refresh_failed",
-                            {
-                                trainstatus.source = source.as_str(),
-                                error = %format_args!("{error:#}"),
-                            },
-                            "failed to refresh missing capture baseline for restored revision"
-                        );
+                let mut stop = stop_rx.clone();
+                workers.push(tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|v| *v) => {},
+                        result = controller.request_capture_refresh(source) => {
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    name: "trainstatus.capture.baseline_refresh_failed",
+                                    {
+                                        trainstatus.source = source.as_str(),
+                                        error = %format_args!("{error:#}"),
+                                    },
+                                    "failed to refresh missing capture baseline for restored revision"
+                                );
+                            }
+                        }
                     }
-                });
+                }));
             }
         }
     }
-    let mut workers = RealtimeEngine::new(
-        local.ingestor,
-        static_controller.clone(),
-        local.state.trajectories.clone(),
-        capture.clone(),
-    )
-    .run(sources::all_realtime(), stop_rx.clone())
-    .await;
+    workers.extend(
+        RealtimeEngine::new(
+            local.ingestor,
+            static_controller.clone(),
+            local.state.trajectories.clone(),
+            capture.clone(),
+        )
+        .run(stop_rx.clone())
+        .await,
+    );
     workers.extend(
         alerts::worker::run(
             &local.state.alerts,
-            sources::all_alerts(),
             &clock,
             &network_index,
             &capture,

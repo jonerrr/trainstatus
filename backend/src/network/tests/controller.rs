@@ -1,26 +1,7 @@
 use super::*;
-use crate::integrations::provider::Inputs;
 use crate::utils::clock::Clock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-struct FailingAdapter(Arc<AtomicUsize>);
-#[async_trait::async_trait]
-impl StaticAdapter for FailingAdapter {
-    fn source(&self) -> Source {
-        Source::MtaBus
-    }
-    async fn collect(
-        &self,
-        _inputs: Inputs<'_>,
-        _clock: &Clock,
-    ) -> anyhow::Result<crate::network::dataset::NetworkDataset> {
-        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            panic!("provider parser panicked");
-        }
-        anyhow::bail!("next collection reached the adapter")
-    }
-}
 
 #[tokio::test]
 async fn import_panic_completes_waiters_and_allows_retry() {
@@ -30,9 +11,19 @@ async fn import_panic_completes_waiters_and_allows_retry() {
     let network = Network::new(storage, NetworkIndex::new(), Clock::System).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let (_stop, stop_rx) = watch::channel(false);
-    let controller = run(
+    let collect_calls = calls.clone();
+    let collect: StaticCollectFn = Arc::new(move |_inputs, _clock| {
+        let collect_calls = collect_calls.clone();
+        Box::pin(async move {
+            if collect_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("provider parser panicked");
+            }
+            anyhow::bail!("next collection reached the adapter")
+        })
+    });
+    let controller = run_with_collectors(
         &network,
-        vec![Arc::new(FailingAdapter(calls.clone()))],
+        vec![(Source::MtaBus, collect)],
         &Clock::System,
         &CaptureRuntime::disabled(),
         stop_rx,

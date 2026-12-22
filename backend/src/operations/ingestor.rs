@@ -12,7 +12,7 @@ use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
 use chrono::{DateTime, Utc};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct ProviderPollRejected(pub &'static str);
@@ -50,7 +50,6 @@ pub struct SourceSnapshot {
 pub struct OperationsIngestor {
     owner: Arc<OperationsOwner>,
     pub live_snapshots: LiveSnapshots,
-    commit_locks: Arc<HashMap<Source, tokio::sync::Mutex<()>>>,
 }
 
 impl OperationsIngestor {
@@ -60,16 +59,15 @@ impl OperationsIngestor {
         network_index: NetworkIndex,
         clock: Clock,
     ) -> anyhow::Result<Self> {
-        let owner = OperationsOwner::open(storage, network_index, clock)?;
+        let owner = OperationsOwner::open_with_live(
+            storage,
+            network_index,
+            clock,
+            Some(live_snapshots.clone()),
+        )?;
         Ok(Self {
             owner,
             live_snapshots,
-            commit_locks: Arc::new(
-                Source::ALL
-                    .into_iter()
-                    .map(|source| (source, tokio::sync::Mutex::new(())))
-                    .collect(),
-            ),
         })
     }
 
@@ -77,49 +75,17 @@ impl OperationsIngestor {
         super::history::History::from_owner(self.owner.clone())
     }
 
-    pub async fn ingest(&self, snapshot: CollectedSnapshot) -> anyhow::Result<Arc<SourceSnapshot>> {
-        use tracing::Instrument;
-        let ingestor = self.clone();
-        // Once dispatched, commit and live publication run to completion even if the caller drops.
-        tokio::spawn(
-            async move {
-                let source = snapshot.source;
-                crate::telemetry::operation(
-                    source,
-                    crate::telemetry::Operation::RealtimeIngest,
-                    ingestor.ingest_committed(snapshot),
-                )
-                .await
-            }
-            .in_current_span(),
-        )
-        .await?
+    pub fn unhealthy_flags(&self) -> Arc<[std::sync::atomic::AtomicBool; Source::ALL.len()]> {
+        self.owner.unhealthy_flags()
     }
 
-    async fn ingest_committed(
-        &self,
-        snapshot: CollectedSnapshot,
-    ) -> anyhow::Result<Arc<SourceSnapshot>> {
+    pub async fn ingest(&self, snapshot: CollectedSnapshot) -> anyhow::Result<Arc<SourceSnapshot>> {
         let source = snapshot.source;
-        let _guard = self.commit_locks[&source].lock().await;
-        let owner = self.owner.clone();
-        let persisted = tokio::task::spawn_blocking(move || owner.commit(snapshot)).await??;
-        self.live_snapshots.publish(persisted.clone());
-        if let Some(metrics) = crate::telemetry::metrics::metrics() {
-            metrics.committed(persisted.as_ref());
-        }
-        let changes = persisted.changes;
-        tracing::info!(
-            name = "trainstatus.realtime.committed",
-            trainstatus.changed.trips = changes.trips,
-            trainstatus.changed.stop_times = changes.stop_times,
-            trainstatus.changed.vehicle_observations = changes.positions,
-            trainstatus.changed.resolved_shapes = changes.resolved_shapes,
-            trips = persisted.trips.len(),
-            stop_times = persisted.stop_times.len(),
-            positions = persisted.positions.len(),
-            "realtime snapshot committed"
-        );
-        Ok(persisted)
+        crate::telemetry::operation(
+            source,
+            crate::telemetry::Operation::RealtimeIngest,
+            self.owner.commit_async(snapshot),
+        )
+        .await
     }
 }

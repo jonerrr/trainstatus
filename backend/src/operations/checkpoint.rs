@@ -167,6 +167,8 @@ fn flush_checkpoint_samples<S: SamplePageCodec>(
     Ok(FlushedCheckpointSamples { series, roots })
 }
 
+pub struct CheckpointSwap(SealedSamples);
+
 pub fn write_active(
     checkpoint_dir: &Path,
     active: &mut ActiveState,
@@ -174,6 +176,24 @@ pub fn write_active(
     archive_manifest_seq: u64,
     checkpointed_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    let swap = write_active_readonly(
+        checkpoint_dir,
+        active,
+        watermark,
+        archive_manifest_seq,
+        checkpointed_at,
+    )?;
+    apply_checkpoint_swap(active, swap);
+    Ok(())
+}
+
+pub fn write_active_readonly(
+    checkpoint_dir: &Path,
+    active: &ActiveState,
+    watermark: JournalRecordId,
+    archive_manifest_seq: u64,
+    checkpointed_at: DateTime<Utc>,
+) -> anyhow::Result<CheckpointSwap> {
     let manifest_path = checkpoint_dir.join(MANIFEST_NAME);
     let previous: Option<SourceCheckpointMeta> = if manifest_path.exists() {
         Some(read(&manifest_path)?)
@@ -226,7 +246,14 @@ pub fn write_active(
         samples: sample_roots,
     };
     write_atomic(&manifest_path, &meta)?;
-    match (&mut active.state, sealed_samples) {
+    if let Err(error) = prune_generations(checkpoint_dir, generation) {
+        tracing::warn!(%error, "checkpoint generation cleanup failed");
+    }
+    Ok(CheckpointSwap(sealed_samples))
+}
+
+pub fn apply_checkpoint_swap(active: &mut ActiveState, swap: CheckpointSwap) {
+    match (&mut active.state, swap.0) {
         (SourceState::MtaBus(state), SealedSamples::MtaBus(samples)) => state.samples = samples,
         (SourceState::MtaSubway(state), SealedSamples::MtaSubway(samples)) => {
             state.samples = samples
@@ -234,10 +261,6 @@ pub fn write_active(
         (SourceState::NjtBus(state), SealedSamples::NjtBus(samples)) => state.samples = samples,
         _ => unreachable!("checkpoint sample source matched active state"),
     }
-    if let Err(error) = prune_generations(checkpoint_dir, generation) {
-        tracing::warn!(%error, "checkpoint generation cleanup failed");
-    }
-    Ok(())
 }
 
 fn load_source<S: SourceSpec>(

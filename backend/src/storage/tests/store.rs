@@ -33,14 +33,13 @@ fn reopen_removes_only_recognized_abandoned_publications() {
     let storage = Storage::open(root.path()).unwrap();
     let hash = "a".repeat(64);
     let abandoned = [
-        format!("operations/mta_bus/blocks/.{hash}.12-0.part"),
+        format!("operations/mta_bus/blocks/.{hash}.trsb.12-0.part"),
         "operations/mta_bus/.journal.12-1.part".into(),
         "operations/mta_bus/checkpoint/.manifest.trst.12-2.part".into(),
         "operations/mta_bus/checkpoint/generations/3/.global.trst.12-3.part".into(),
         "operations/mta_bus/archive/.manifest.trst.12-4.part".into(),
-        format!("alerts/records/.{hash}.12-5.part"),
+        format!("alerts/records/.{hash}.trsb.12-5.part"),
         "alerts/.manifest.cbor.zst.12-6.part".into(),
-        "alerts/.journal.12-7.part".into(),
         "alerts/sources/mta_bus/.index-g3.cbor.zst.12-8.part".into(),
         "alerts/sources/mta_bus/pages/.af-g3-0.cbor.zst.12-9.part".into(),
         "network/.current.trst.12-10.part".into(),
@@ -72,7 +71,7 @@ fn reopen_removes_only_recognized_abandoned_publications() {
     let outside_temp = external.path().join(".journal.12-1.part");
     fs::write(&outside_temp, b"outside").unwrap();
     symlink(external.path(), root.path().join("operations/njt_bus")).unwrap();
-    let link = root.path().join("alerts/.journal.12-20.part");
+    let link = root.path().join("alerts/.manifest.cbor.zst.12-20.part");
     symlink(&outside_temp, &link).unwrap();
     drop(storage);
 
@@ -92,7 +91,7 @@ fn rejected_second_open_preserves_active_publication() {
     let root = TempDir::new();
     let storage = Storage::open(root.path()).unwrap();
     let dir = storage.directory("alerts").unwrap();
-    let temp = dir.join(".journal.123-4.part");
+    let temp = dir.join(".manifest.cbor.zst.123-4.part");
     std::fs::write(&temp, b"active").unwrap();
 
     assert!(Storage::open(root.path()).is_err());

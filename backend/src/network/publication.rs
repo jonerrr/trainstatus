@@ -1,12 +1,13 @@
 use super::artifact::{
-    MANIFEST_NAME, NetworkBundle, NetworkManifest, ShapeRecord, write_source_tree,
+    MANIFEST_NAME, NetworkBundle, NetworkManifest, ShapeRecord, revision_from_bundle,
+    write_source_tree,
 };
 use super::chunks::{
     RetiredShapeRecord, RetiredStopRecord, append_retired_shape_chunks, append_retired_stop_chunks,
-    flatten_retired_shapes, flatten_retired_stops, gc_stale_publications, gc_unreferenced_blobs,
-    unflatten_retired_shapes, unflatten_retired_stops,
+    gc_stale_publications, gc_unreferenced_blobs, unflatten_retired_shapes,
+    unflatten_retired_stops,
 };
-use super::index::NetworkRevision;
+use super::index::{NetworkIndex, NetworkRevision};
 use super::retired::{
     RetiredImportDelta, RetiredNetworkIndex, RetiredRoute, RetiredShape, RetiredStop,
 };
@@ -75,9 +76,8 @@ impl PublicationDraft {
         retired: RetiredNetworkIndex,
         retired_delta: RetiredImportDelta,
     ) -> Self {
-        let id = publication_id(&sources, &HashMap::new(), &retired);
         Self {
-            id,
+            id: uuid::Uuid::now_v7().to_string(),
             sources,
             retired,
             reused: HashMap::new(),
@@ -86,7 +86,6 @@ impl PublicationDraft {
     }
 
     pub fn with_reused(mut self, reused: HashMap<Source, NetworkManifest>) -> Self {
-        self.id = publication_id(&self.sources, &reused, &self.retired);
         self.reused = reused;
         self
     }
@@ -149,6 +148,7 @@ pub fn load_publication_required(
 pub fn commit_publication(
     storage: &Storage,
     draft: PublicationDraft,
+    index: &NetworkIndex,
     publication_uncertain: &AtomicBool,
 ) -> anyhow::Result<(
     NetworkPublication,
@@ -160,19 +160,6 @@ pub fn commit_publication(
     let publications_root = storage.root().join(PUBLICATIONS_DIR);
     crate::storage::sync::create_dir_durable(&publications_root).map_err(anyhow::Error::from)?;
     let pub_dir = publications_root.join(&draft.id);
-    let manifest_path = pub_dir.join(PUBLICATION_MANIFEST);
-    if manifest_path.is_file() {
-        let existing: NetworkPublication = crate::storage::codec::read(&manifest_path)?;
-        anyhow::ensure!(
-            existing.id == draft.id,
-            "publication directory {} holds a different publication id",
-            draft.id
-        );
-        let revisions = revisions_in_dir(storage.root(), &pub_dir, &draft.sources)?;
-        let retired = draft.retired;
-        select_current_pointer(storage.root(), &existing, publication_uncertain)?;
-        return Ok((existing, revisions, retired));
-    }
     let build_dir = publications_root.join(format!(".{}.build", draft.id));
     if build_dir.exists() {
         std::fs::remove_dir_all(&build_dir)?;
@@ -180,9 +167,17 @@ pub fn commit_publication(
     if pub_dir.exists() {
         std::fs::remove_dir_all(&pub_dir)?;
     }
-    let publication = write_publication_tree(storage.root(), &build_dir, &draft)?;
-    let revisions = revisions_in_dir(storage.root(), &build_dir, &draft.sources)?;
     let retired = draft.retired;
+    let (publication, revisions) = write_publication_tree(
+        storage.root(),
+        &build_dir,
+        draft.id,
+        draft.sources,
+        draft.reused,
+        &retired,
+        &draft.retired_delta,
+        index,
+    )?;
     std::fs::rename(&build_dir, &pub_dir).map_err(anyhow::Error::from)?;
     crate::storage::sync::fsync_parent(&pub_dir).map_err(anyhow::Error::from)?;
     select_current_pointer(storage.root(), &publication, publication_uncertain)?;
@@ -301,6 +296,7 @@ pub fn retire_removed_sections(
 pub fn merge_publication_revisions(
     root: &Path,
     publication: &NetworkPublication,
+    index: &NetworkIndex,
 ) -> anyhow::Result<Vec<NetworkRevision>> {
     publication
         .sources
@@ -308,50 +304,45 @@ pub fn merge_publication_revisions(
         .map(|source| {
             let manifest = publication_manifest(root, publication, *source)?
                 .ok_or_else(|| anyhow::anyhow!("missing source {source}"))?;
-            super::artifact::revision_from_manifest(root, &manifest)
+            super::artifact::revision_from_manifest(root, &manifest, index.shape_cache(*source))
         })
         .collect()
 }
 
-fn revisions_in_dir(
-    root: &Path,
-    dir: &Path,
-    sources: &HashMap<Source, NetworkBundle>,
-) -> anyhow::Result<Vec<NetworkRevision>> {
-    sources
-        .keys()
-        .map(|source| {
-            let path = dir
-                .join("sources")
-                .join(source.as_str())
-                .join(MANIFEST_NAME);
-            let manifest: NetworkManifest = crate::storage::codec::read(&path)?;
-            super::artifact::revision_from_manifest(root, &manifest)
-        })
-        .collect()
-}
-
+#[allow(clippy::too_many_arguments)]
 fn write_publication_tree(
     storage_root: &Path,
     pub_dir: &Path,
-    draft: &PublicationDraft,
-) -> anyhow::Result<NetworkPublication> {
+    draft_id: String,
+    sources: HashMap<Source, NetworkBundle>,
+    reused: HashMap<Source, NetworkManifest>,
+    retired: &RetiredNetworkIndex,
+    retired_delta: &RetiredImportDelta,
+    index: &NetworkIndex,
+) -> anyhow::Result<(NetworkPublication, Vec<NetworkRevision>)> {
     crate::storage::sync::create_dir_durable(pub_dir).map_err(anyhow::Error::from)?;
     let mut refs = HashMap::new();
-    for (source, bundle) in &draft.sources {
+    let mut revisions = Vec::with_capacity(sources.len());
+    for (source, bundle) in sources {
         let relative_dir = format!("sources/{}", source.as_str());
         let dir = pub_dir.join(&relative_dir);
-        write_source_tree(storage_root, &dir, bundle)?;
+        let shape_ids = write_source_tree(storage_root, &dir, &bundle)?;
         refs.insert(
-            *source,
+            source,
             SourcePublicationRef {
                 relative_dir,
                 updated_at: bundle.updated_at,
                 catalog_etag: bundle.catalog_etag.clone(),
             },
         );
+        revisions.push(revision_from_bundle(
+            storage_root,
+            bundle,
+            shape_ids,
+            index.shape_cache(source),
+        )?);
     }
-    for (source, manifest) in &draft.reused {
+    for (source, manifest) in &reused {
         let relative_dir = format!("sources/{}", source.as_str());
         let dir = pub_dir.join(&relative_dir);
         crate::storage::sync::create_dir_durable(&dir)?;
@@ -374,29 +365,21 @@ fn write_publication_tree(
         .as_ref()
         .map(|publication| publication.retired_shape_chunks.as_slice())
         .unwrap_or(&[]);
-    let retired_stop_chunks = append_retired_stop_chunks(
-        storage_root,
-        prev_stop_ids,
-        &draft.retired_delta,
-        &draft.retired,
-    )?;
-    let retired_shape_chunks = append_retired_shape_chunks(
-        storage_root,
-        prev_shape_ids,
-        &draft.retired_delta,
-        &draft.retired,
-    )?;
+    let retired_stop_chunks =
+        append_retired_stop_chunks(storage_root, prev_stop_ids, retired_delta, retired)?;
+    let retired_shape_chunks =
+        append_retired_shape_chunks(storage_root, prev_shape_ids, retired_delta, retired)?;
     let publication = NetworkPublication {
-        id: draft.id.clone(),
+        id: draft_id,
         published_at: Utc::now(),
         sources: refs,
-        retired_routes: draft.retired.routes.clone(),
+        retired_routes: retired.routes.clone(),
         retired_stop_chunks,
         retired_shape_chunks,
     };
     let manifest_path = pub_dir.join(PUBLICATION_MANIFEST);
     crate::storage::codec::write_atomic(&manifest_path, &publication)?;
-    Ok(publication)
+    Ok((publication, revisions))
 }
 
 fn select_current_pointer(
@@ -432,51 +415,4 @@ fn install_current_pointer(root: &Path, publication: &NetworkPublication) -> any
         );
     }
     Ok(())
-}
-
-fn publication_id(
-    sources: &HashMap<Source, NetworkBundle>,
-    reused: &HashMap<Source, NetworkManifest>,
-    retired: &RetiredNetworkIndex,
-) -> String {
-    let mut material = Vec::new();
-    let mut ordered: Vec<_> = sources.keys().chain(reused.keys()).copied().collect();
-    ordered.sort_by_key(|source| source.as_str());
-    for source in ordered {
-        if let Some(bundle) = sources.get(&source) {
-            material.extend_from_slice(source.as_str().as_bytes());
-            material.extend_from_slice(bundle.catalog_etag.as_bytes());
-            material.extend_from_slice(
-                &bundle
-                    .updated_at
-                    .timestamp_nanos_opt()
-                    .unwrap_or_default()
-                    .to_le_bytes(),
-            );
-        } else if let Some(manifest) = reused.get(&source) {
-            material.extend_from_slice(source.as_str().as_bytes());
-            material.extend_from_slice(manifest.catalog_etag.as_bytes());
-            material.extend_from_slice(
-                &manifest
-                    .updated_at
-                    .timestamp_nanos_opt()
-                    .unwrap_or_default()
-                    .to_le_bytes(),
-            );
-        }
-    }
-    material.extend_from_slice(
-        &retired_material_len(retired)
-            .unwrap_or_default()
-            .to_le_bytes(),
-    );
-    blake3::hash(&material).to_hex().to_string()
-}
-
-fn retired_material_len(retired: &RetiredNetworkIndex) -> anyhow::Result<usize> {
-    let mut buf = Vec::new();
-    ciborium::ser::into_writer(&retired.routes, &mut buf)?;
-    ciborium::ser::into_writer(&flatten_retired_stops(&retired.stops), &mut buf)?;
-    ciborium::ser::into_writer(&flatten_retired_shapes(&retired.shapes), &mut buf)?;
-    Ok(buf.len())
 }

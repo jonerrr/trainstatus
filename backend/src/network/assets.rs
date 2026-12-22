@@ -33,19 +33,6 @@ impl ShapeAssets {
         let path = self.directory.join(format!("{id}.trst"));
         if !path.is_file() {
             crate::storage::codec::write_encoded_atomic(&path, &bytes)?;
-        } else {
-            ensure!(
-                std::fs::metadata(&path)?.len() == bytes.len() as u64,
-                "existing shape asset size mismatch: {}",
-                path.display()
-            );
-            ensure!(
-                std::fs::read(&path)? == bytes,
-                "existing shape asset identity mismatch: {}",
-                path.display()
-            );
-            crate::storage::sync::fsync_file(&path)?;
-            crate::storage::sync::fsync_parent(&path)?;
         }
         Ok(id)
     }

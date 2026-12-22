@@ -34,8 +34,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         }],
     };
     owner.commit(poll(OccupancyStatus::Empty)).unwrap();
-    let (obstruction, before) = {
-        let mut writer = owner.sources[source.index()].lock().unwrap();
+    let (obstruction, before) = owner.with_writer(source, |writer, _hot| {
         let meta: checkpoint::SourceCheckpointMeta =
             read(&writer.checkpoint_dir.join(checkpoint::MANIFEST_NAME)).unwrap();
         let obstruction = writer
@@ -45,7 +44,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         std::fs::write(&obstruction, b"obstruct next checkpoint directory").unwrap();
         writer.maintenance_blocked = true;
         (obstruction, writer.journal.next_record_id())
-    };
+    });
     let failure = owner
         .commit(poll(OccupancyStatus::Full))
         .err()
@@ -55,12 +54,10 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
             .downcast_ref::<OperationsMaintenancePending>()
             .is_some()
     );
-    {
-        let writer = owner.sources[source.index()].lock().unwrap();
+    owner.with_writer(source, move |writer, hot| {
         assert_eq!(writer.journal.next_record_id(), before);
         assert_eq!(
-            writer
-                .active
+            hot.active
                 .positions()
                 .into_iter()
                 .find(|p| p.vehicle_id == "bus")
@@ -70,7 +67,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
                 occupancy_status: OccupancyStatus::Empty
             })
         );
-    }
+    });
     std::fs::remove_file(obstruction).unwrap();
     let accepted = owner.commit(poll(OccupancyStatus::Full)).unwrap();
     assert_eq!(
@@ -86,20 +83,19 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         Clock::System,
     )
     .unwrap();
-    assert_eq!(
-        reopened.sources[source.index()]
-            .lock()
-            .unwrap()
-            .active
-            .positions()
-            .into_iter()
-            .find(|p| p.vehicle_id == "bus")
-            .unwrap()
-            .data,
-        PositionData::NjtBus(NjtBusPositionData {
-            occupancy_status: OccupancyStatus::Full
-        })
-    );
+    reopened.with_writer(source, |_writer, hot| {
+        assert_eq!(
+            hot.active
+                .positions()
+                .into_iter()
+                .find(|p| p.vehicle_id == "bus")
+                .unwrap()
+                .data,
+            PositionData::NjtBus(NjtBusPositionData {
+                occupancy_status: OccupancyStatus::Full
+            })
+        );
+    });
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }

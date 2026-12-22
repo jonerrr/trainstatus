@@ -1,19 +1,27 @@
 use super::{
+    dataset::NetworkDataset,
     index::NetworkIndex,
     store::{Network, StaticValidationFailed},
 };
+use crate::integrations::provider::Inputs;
 use crate::recording::{
     format::{FailureStage, StreamKind},
     runtime::CaptureRuntime,
 };
 use crate::source::Source;
-use crate::sources::StaticAdapter;
 use crate::telemetry::{Operation, operation, operation_error_type};
 use crate::utils::clock::Clock;
+use futures::future::BoxFuture;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 use uuid::Uuid;
+
+pub type StaticCollectFn = Arc<
+    dyn for<'a> Fn(Inputs<'a>, &'a Clock) -> BoxFuture<'a, anyhow::Result<NetworkDataset>>
+        + Send
+        + Sync,
+>;
 
 type ResponseSender = oneshot::Sender<anyhow::Result<()>>;
 
@@ -33,13 +41,28 @@ pub enum UpdateRequest {
 pub struct NetworkController {
     senders: Arc<HashMap<Source, mpsc::Sender<UpdateRequest>>>,
     network_index: NetworkIndex,
-    workers: Arc<Vec<tokio::task::AbortHandle>>,
+    workers: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl NetworkController {
     pub fn shutdown(&self) {
-        for worker in self.workers.iter() {
+        let workers = self.workers.lock().unwrap();
+        for worker in workers.iter() {
             worker.abort();
+        }
+    }
+
+    pub async fn join(&self, timeout: std::time::Duration) {
+        let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let join = async {
+            for worker in &mut workers {
+                let _ = worker.await;
+            }
+        };
+        if tokio::time::timeout(timeout, join).await.is_err() {
+            for worker in &workers {
+                worker.abort();
+            }
         }
     }
 
@@ -91,7 +114,25 @@ impl NetworkController {
 
 pub async fn run(
     network: &Network,
-    adapters: Vec<Arc<dyn StaticAdapter>>,
+    clock: &Clock,
+    capture: &CaptureRuntime,
+    stop: watch::Receiver<bool>,
+) -> NetworkController {
+    let collectors = Source::ALL
+        .into_iter()
+        .map(|source| {
+            let collect: StaticCollectFn = Arc::new(move |inputs, clock| {
+                Box::pin(crate::sources::collect_static(source, inputs, clock))
+            });
+            (source, collect)
+        })
+        .collect();
+    run_with_collectors(network, collectors, clock, capture, stop).await
+}
+
+pub async fn run_with_collectors(
+    network: &Network,
+    collectors: Vec<(Source, StaticCollectFn)>,
     clock: &Clock,
     capture: &CaptureRuntime,
     stop: watch::Receiver<bool>,
@@ -100,9 +141,9 @@ pub async fn run(
     let mut senders = HashMap::new();
     let mut tasks = Vec::new();
 
-    for adapter in adapters {
+    for (source, collect) in collectors {
         let (tx, rx) = mpsc::channel::<UpdateRequest>(100);
-        senders.insert(adapter.source(), tx);
+        senders.insert(source, tx);
 
         let network = network.clone();
         let clock = clock.clone();
@@ -110,31 +151,26 @@ pub async fn run(
         let stop = stop.clone();
 
         tasks.push(tokio::spawn(async move {
-            run_source_handler(network, adapter, rx, clock, capture, stop).await;
+            run_source_handler(network, source, collect, rx, clock, capture, stop).await;
         }));
     }
 
     NetworkController {
         senders: Arc::new(senders),
         network_index,
-        workers: Arc::new(
-            tasks
-                .iter()
-                .map(tokio::task::JoinHandle::abort_handle)
-                .collect(),
-        ),
+        workers: Arc::new(std::sync::Mutex::new(tasks)),
     }
 }
 
 async fn import_with_capture(
-    adapter: &dyn StaticAdapter,
+    source: Source,
+    collect: &StaticCollectFn,
     network: &Network,
     clock: &Clock,
     capture: &CaptureRuntime,
 ) -> anyhow::Result<()> {
-    let source = adapter.source();
     let handle = capture.begin_attempt(source, StreamKind::Static, None);
-    let dataset = match adapter.collect(handle.inputs(), clock).await {
+    let dataset = match collect(handle.inputs(), clock).await {
         Ok(dataset) => dataset,
         Err(error) => {
             handle.finish_err(None);
@@ -165,13 +201,13 @@ async fn import_with_capture(
 
 async fn run_source_handler(
     network: Network,
-    adapter: Arc<dyn StaticAdapter>,
+    source: Source,
+    collect: StaticCollectFn,
     mut rx: mpsc::Receiver<UpdateRequest>,
     clock: Clock,
     capture: CaptureRuntime,
     mut stop: watch::Receiver<bool>,
 ) {
-    let source = adapter.source();
     let refresh_interval = source.static_refresh_interval();
     let mut pending_waiters: Vec<ResponseSender> = Vec::new();
     let mut imports = tokio::task::JoinSet::new();
@@ -242,12 +278,12 @@ async fn run_source_handler(
                     }
                 }
                 let network = network.clone();
-                let adapter = adapter.clone();
+                let collect = collect.clone();
                 let clock = clock.clone();
                 let capture = capture.clone();
                 imports.spawn(async move {
                     operation(source, Operation::StaticImport, async move {
-                        let result = import_with_capture(adapter.as_ref(), &network, &clock, &capture).await;
+                        let result = import_with_capture(source, &collect, &network, &clock, &capture).await;
                         match &result {
                             Ok(()) => info!(
                                 name: "trainstatus.static.completed",

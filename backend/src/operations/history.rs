@@ -1,6 +1,6 @@
 use super::{
     identity::RunId,
-    owner::{OperationsOwner, history_overloaded},
+    owner::OperationsOwner,
     types::{
         position::SampleData,
         trip::{StopVisit, TripRun},
@@ -67,14 +67,6 @@ impl std::fmt::Display for HistoryOverloaded {
 
 impl std::error::Error for HistoryOverloaded {}
 
-pub fn classify(error: anyhow::Error) -> anyhow::Error {
-    if history_overloaded(&error) {
-        anyhow::Error::new(HistoryOverloaded).context(error)
-    } else {
-        error
-    }
-}
-
 #[derive(Clone)]
 pub struct History {
     owner: Arc<OperationsOwner>,
@@ -91,10 +83,7 @@ impl History {
         at: DateTime<Utc>,
         route_ids: Option<&[String]>,
     ) -> anyhow::Result<RetainedService> {
-        self.owner
-            .load_service(source, at, route_ids)
-            .await
-            .map_err(classify)
+        self.owner.load_service(source, at, route_ids).await
     }
 
     pub async fn load_trajectories(
@@ -102,10 +91,7 @@ impl History {
         source: Source,
         at: DateTime<Utc>,
     ) -> anyhow::Result<RetainedTrajectories> {
-        self.owner
-            .load_trajectories(source, at)
-            .await
-            .map_err(classify)
+        self.owner.load_trajectories(source, at).await
     }
 
     /// Loads retained observation samples for one run within inclusive `[start, end]`.
@@ -120,7 +106,6 @@ impl History {
         self.owner
             .load_run_samples(source, run_id, partition_date, start, end)
             .await
-            .map_err(classify)
     }
 
     /// Loads all retained observation samples for one run.
@@ -133,7 +118,6 @@ impl History {
         self.owner
             .load_all_run_samples(source, run_id, partition_date)
             .await
-            .map_err(classify)
     }
 }
 

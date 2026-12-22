@@ -1,6 +1,6 @@
 use super::{NJT_ALERTS_URL, njt_post_future, token_for};
 use crate::alerts::{
-    gtfs::{GtfsAlertSource, active_periods, collect},
+    gtfs::{GtfsAlertSource, active_periods},
     types::{
         AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection, AlertTranslation,
     },
@@ -10,16 +10,12 @@ use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
-use crate::sources::AlertsAdapter;
-use crate::utils::clock::Clock;
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 pub struct NjtBusAlerts;
 
 const ALERTS: &str = "njt_bus_alerts";
 
-#[async_trait]
 impl GtfsAlertSource for NjtBusAlerts {
     type Alert = AlertDetails;
     fn source(&self) -> Source {
@@ -125,20 +121,5 @@ impl GtfsAlertSource for NjtBusAlerts {
             active_periods,
             entities: affected_entities,
         })
-    }
-}
-
-#[async_trait]
-impl AlertsAdapter for NjtBusAlerts {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
-
-    async fn collect(
-        &self,
-        inputs: Inputs<'_>,
-        clock: &Clock,
-    ) -> anyhow::Result<Option<AlertCollection>> {
-        collect(self, inputs, clock).await
     }
 }

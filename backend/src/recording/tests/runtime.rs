@@ -1,50 +1,60 @@
 use super::*;
+use crate::recording::spool::{PollReader, inspect};
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_closes_full_queue_without_waiting_for_stalled_writer() {
-    let (sender, receiver) = mpsc::sync_channel(1);
     let (writer_done, done) = oneshot::channel();
     let (respond_to, _) = oneshot::channel();
-    sender
-        .try_send(WriterCommand::CheckBinding {
+    let mut commands = VecDeque::new();
+    for _ in 0..MAX_QUEUE_EVENTS {
+        let (tx, _) = oneshot::channel();
+        commands.push_back(WriterCommand::CheckBinding {
             source: Source::MtaSubway,
             revision_id: Uuid::nil(),
-            respond_to,
-        })
-        .unwrap();
+            respond_to: tx,
+        });
+    }
+    commands.pop_back();
+    commands.push_back(WriterCommand::CheckBinding {
+        source: Source::MtaSubway,
+        revision_id: Uuid::nil(),
+        respond_to,
+    });
     let telemetry = Arc::new(CaptureTelemetry::new(
         CaptureMode::All,
         CaptureStateReason::Active,
     ));
+    let inbox = Arc::new(WriterInbox {
+        queue: Mutex::new(WriterQueue {
+            open: true,
+            commands,
+            static_ready: VecDeque::new(),
+            sources: Default::default(),
+            done: Some(done),
+        }),
+        wake: Condvar::new(),
+    });
     let runtime = CaptureRuntime {
         telemetry: telemetry.clone(),
         active: Some(Arc::new(ActiveRuntime {
             session_id: Uuid::nil(),
-            queue: Mutex::new(WriterQueue {
-                sender: Some(sender),
-                sources: Default::default(),
-                done: Some(done),
-            }),
+            inbox: inbox.clone(),
             telemetry,
         })),
     };
     runtime.shutdown(Duration::from_secs(5)).await;
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(WriterCommand::CheckBinding { .. })
-    ));
-    assert!(matches!(
-        receiver.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected)
-    ));
+    let queue = inbox.queue.lock().unwrap();
+    assert!(!queue.open);
+    assert_eq!(queue.commands.len(), MAX_QUEUE_EVENTS);
     assert!(writer_done.send(()).is_err());
 }
 
 #[test]
 fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
-    let (sender, receiver) = mpsc::sync_channel(1);
     let mut queue = WriterQueue {
-        sender: Some(sender),
+        open: true,
+        commands: VecDeque::new(),
+        static_ready: VecDeque::new(),
         sources: Default::default(),
         done: None,
     };
@@ -76,22 +86,222 @@ fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
     };
     let earlier = floor - chrono::TimeDelta::seconds(2);
     let later = floor - chrono::TimeDelta::seconds(1);
-    assert!(!queue.submit(poll(StreamKind::Alerts, later), later));
-    assert!(queue.submit(poll(StreamKind::Realtime, earlier), later));
+    let (full, admitted) = queue.submit(poll(StreamKind::Alerts, later), later);
+    assert!(!full && admitted);
 
-    let WriterCommand::Attempt(first) = receiver.try_recv().unwrap() else {
-        panic!("expected the queued alert");
+    // Fill remaining slots to trigger QueueOverflow on the next realtime poll.
+    for _ in 1..MAX_QUEUE_EVENTS {
+        let (full, admitted) = queue.submit(poll(StreamKind::Alerts, later), later);
+        assert!(!full && admitted);
+    }
+    let (full, admitted) = queue.submit(poll(StreamKind::Realtime, earlier), later);
+    assert!(full && !admitted);
+
+    // Free one slot so the next realtime poll records the pending gap.
+    let first = match queue.commands.pop_front().unwrap() {
+        WriterCommand::Attempt(first) => first,
+        _ => panic!("expected the queued alert"),
     };
     assert!(first.gap.is_none());
     assert!(first.record.event_at() > floor);
+    while queue.commands.len() > 1 {
+        queue.commands.pop_front();
+    }
+    let last_alert = match queue.commands.back().unwrap() {
+        WriterCommand::Attempt(a) => a.record.event_at(),
+        _ => panic!("expected queued alert"),
+    };
 
-    assert!(!queue.submit(poll(StreamKind::Realtime, earlier), earlier));
-    let WriterCommand::Attempt(second) = receiver.try_recv().unwrap() else {
-        panic!("expected the queued realtime poll");
+    let (full, admitted) = queue.submit(poll(StreamKind::Realtime, earlier), earlier);
+    assert!(!full && admitted);
+    let second = match queue.commands.pop_back().unwrap() {
+        WriterCommand::Attempt(second) => second,
+        _ => panic!("expected the queued realtime poll"),
     };
     let (gap_at, gap) = second.gap.unwrap();
     assert_eq!(gap.kind, Some(StreamKind::Realtime));
     assert_eq!(gap.dropped_events, 1);
-    assert!(first.record.event_at() < gap_at && gap_at < second.record.event_at());
+    assert!(last_alert < gap_at && gap_at < second.record.event_at());
     assert_eq!(second.record.completed_at, earlier);
+}
+
+#[test]
+fn off_mode_creates_no_spool_and_lock_conflict_disables_capture_only() {
+    let base = super::super::tests::TempDir::new("lock");
+    let missing = base.0.join("should-not-exist");
+    let off = CaptureRuntime::start(Ok(CaptureConfig::disabled()));
+    assert!(!off.is_active());
+    assert_eq!(off.telemetry().reason(), CaptureStateReason::Off);
+    assert!(!missing.exists());
+
+    let spool_dir = base.0.join("spool");
+    let _holder = Spool::open(&spool_dir, 64 * 1024 * 1024).unwrap();
+    let conflicted = CaptureRuntime::start(Ok(CaptureConfig {
+        mode: CaptureMode::All,
+        dir: Some(spool_dir),
+        max_bytes: 64 * 1024 * 1024,
+    }));
+    assert!(!conflicted.is_active());
+    assert_eq!(
+        conflicted.telemetry().reason(),
+        CaptureStateReason::LockConflict
+    );
+}
+
+#[test]
+fn budget_exhaustion_disables_capture_without_panicking() {
+    let dir = super::super::tests::TempDir::new("budget");
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
+        mode: CaptureMode::All,
+        dir: Some(dir.0.clone()),
+        max_bytes: 700,
+    }));
+    // Trigger writes exceeding the effective budget (90% of 700 bytes).
+    for _ in 0..4 {
+        let handle = runtime.begin_attempt(Source::MtaSubway, StreamKind::Realtime, None);
+        let _ = handle.inputs();
+        handle.finish_err(Some(FailureStage::Persist));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while runtime.is_active() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        runtime.telemetry().reason(),
+        CaptureStateReason::BudgetExhausted | CaptureStateReason::WriterFault
+    ));
+}
+
+#[tokio::test]
+async fn writer_fault_releases_queued_binding_check() {
+    let dir = super::super::tests::TempDir::new("binding-check-fault");
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
+        mode: CaptureMode::All,
+        dir: Some(dir.0.clone()),
+        max_bytes: 700,
+    }));
+    assert!(runtime.is_active());
+    let active = runtime.active.as_ref().unwrap();
+    let source = Source::MtaSubway;
+    let mut handle = runtime.begin_attempt(source, StreamKind::Realtime, None);
+    let attempt = handle.0.take().unwrap();
+    let AttemptPayload::Provider(capture) = attempt.payload else {
+        panic!("expected recording inputs");
+    };
+    capture.record_body(
+        crate::integrations::provider::Input::new("subway"),
+        &bytes::Bytes::from(vec![0; 1024]),
+    );
+    let (respond_to, response) = oneshot::channel();
+    {
+        let mut queue = active.inbox.queue.lock().unwrap();
+        let mut record = attempt.record;
+        record.outcome = AttemptOutcome::Success;
+        let (_, admitted) = queue.submit(
+            QueuedAttempt {
+                source,
+                record,
+                capture: Arc::new(capture.finish().unwrap()),
+                static_activate: None,
+                gap: None,
+            },
+            Utc::now(),
+        );
+        assert!(admitted);
+        queue.commands.push_back(WriterCommand::CheckBinding {
+            source,
+            revision_id: Uuid::nil(),
+            respond_to,
+        });
+    }
+    active.inbox.wake.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        runtime.telemetry().reason(),
+        CaptureStateReason::BudgetExhausted
+    );
+    runtime.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
+    let dir = super::super::tests::TempDir::new("static-staging");
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
+        mode: CaptureMode::All,
+        dir: Some(dir.0.clone()),
+        max_bytes: 64 * 1024 * 1024,
+    }));
+    assert!(runtime.is_active());
+
+    let rev_id = Uuid::now_v7();
+    let imported_at = Utc::now();
+    // Large semi-incompressible payload so static compression takes noticeable work on capture-static.
+    let mut big = Vec::with_capacity(4 * 1024 * 1024);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..(big.capacity() / 8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        big.extend_from_slice(&state.to_le_bytes());
+    }
+    let record_body = |inputs: Inputs<'_>, name: &'static str, body: bytes::Bytes| {
+        let Inputs::Record(capture) = inputs else {
+            panic!("expected recording inputs");
+        };
+        capture.record_body(crate::integrations::provider::Input::new(name), &body);
+    };
+
+    let static_handle = runtime.begin_attempt(Source::MtaBus, StreamKind::Static, None);
+    record_body(static_handle.inputs(), "gtfs", bytes::Bytes::from(big));
+    static_handle.finish_static_success(rev_id, imported_at, imported_at);
+
+    let bus_rt = runtime.begin_attempt(Source::MtaBus, StreamKind::Realtime, Some(rev_id));
+    record_body(
+        bus_rt.inputs(),
+        "mta_bus-trips",
+        bytes::Bytes::from_static(b"bus"),
+    );
+    bus_rt.finish_success(false);
+
+    let subway_rt = runtime.begin_attempt(Source::MtaSubway, StreamKind::Realtime, None);
+    record_body(
+        subway_rt.inputs(),
+        "subway",
+        bytes::Bytes::from_static(b"sub"),
+    );
+    subway_rt.finish_success(false);
+
+    runtime.shutdown(Duration::from_secs(10)).await;
+    Spool::open(&dir.0, 64 * 1024 * 1024)
+        .unwrap()
+        .finish()
+        .unwrap();
+
+    let mut bus_reader = PollReader::open(&dir.0, Source::MtaBus, None, None).unwrap();
+    let first = bus_reader.next_attempt().unwrap().unwrap();
+    assert_eq!(first.kind, StreamKind::Static);
+    assert!(first.activates_static());
+    assert_eq!(first.static_binding.as_ref().unwrap().revision_id, rev_id);
+    let second = bus_reader.next_attempt().unwrap().unwrap();
+    assert_eq!(second.kind, StreamKind::Realtime);
+    assert!(!second.baseline_missing);
+    assert_eq!(second.static_binding.as_ref().unwrap().revision_id, rev_id);
+    assert!(bus_reader.next_attempt().unwrap().is_none());
+
+    let mut sub_reader = PollReader::open(&dir.0, Source::MtaSubway, None, None).unwrap();
+    let sub = sub_reader.next_attempt().unwrap().unwrap();
+    assert_eq!(sub.kind, StreamKind::Realtime);
+    assert_eq!(sub.outcome, AttemptOutcome::Success);
+    assert!(sub_reader.next_attempt().unwrap().is_none());
+
+    let bus_summary = inspect(&dir.0, Source::MtaBus, false).unwrap();
+    assert_eq!(bus_summary.static_revisions, 1);
+    assert_eq!(bus_summary.realtime.successful, 1);
+    let sub_summary = inspect(&dir.0, Source::MtaSubway, false).unwrap();
+    assert_eq!(sub_summary.realtime.successful, 1);
 }

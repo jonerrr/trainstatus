@@ -77,6 +77,12 @@ pub async fn run() -> Result<Value> {
         .get(Source::NjtBus)
         .context("initial NJT revision")?;
     shift_service_dates(&mut dataset, 1);
+    let replaced_dates: HashSet<_> = dataset
+        .scheduled_trips
+        .iter()
+        .map(|trip| trip.start_date)
+        .collect();
+    retained_keys.retain(|(_, date)| !replaced_dates.contains(date));
     retained_keys.extend(
         dataset
             .scheduled_trips
@@ -91,15 +97,18 @@ pub async fn run() -> Result<Value> {
     let overlap_rss_kib = rss_kib();
     drop(old);
     let steady_rss_kib = rss_kib();
+    drop(local);
+    drop(storage);
 
-    let restart = LocalApplication::open(storage, Clock::System)?;
     let start = Instant::now();
+    let storage = Storage::open(bench_root.path())?;
+    let restart = LocalApplication::open(storage, Clock::System)?;
+    let restart_ms = start.elapsed().as_secs_f64() * 1000.0;
     let restored = restart
         .network
         .network_index()
         .get(Source::NjtBus)
         .context("restored NJT revision")?;
-    let restart_ms = start.elapsed().as_secs_f64() * 1000.0;
     let restored_count: usize = restored
         .scheduled_trips
         .values()

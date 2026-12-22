@@ -10,6 +10,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -39,6 +40,7 @@ const MAX_RECORD_BYTES: usize = 512 * 1024 * 1024;
 const SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 const SEGMENT_TIMESTAMP: &str = "%Y%m%dT%H%M%S%.9f";
 const BINDINGS_FILE: &str = "bindings.trst";
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct SpoolLockConflict(pub PathBuf);
@@ -90,6 +92,7 @@ struct Active {
     index: SegmentIndex,
     file: File,
     bytes: u64,
+    dirty_since: Option<Instant>,
 }
 
 struct SegmentBounds {
@@ -176,6 +179,9 @@ impl Spool {
                     };
                 state.unclean_previous = segment_has_unclosed_session(&path).unwrap_or(true);
             }
+            for subdir in ["static", "payloads"] {
+                cleanup_blob_staging_temps(&dir.join(subdir))?;
+            }
             used += disk_bytes(&dir)?;
         }
         let headroom = sealing_headroom(max_bytes);
@@ -211,6 +217,22 @@ impl Spool {
         self.budget.pending.load(Ordering::Relaxed)
     }
 
+    pub fn blob_stager(&self) -> BlobStager {
+        BlobStager {
+            root: self.root.clone(),
+            budget: self.budget.clone(),
+        }
+    }
+
+    pub fn commit_static_binding(&mut self, source: Source, binding: StaticBinding) -> Result<()> {
+        let state = &mut self.sources[source.index()];
+        state.bindings.insert(binding.revision_id, binding);
+        let dir = self.root.join(source.as_str());
+        create_dir_durable(&dir)?;
+        codec::write_atomic(&dir.join(BINDINGS_FILE), &state.bindings)?;
+        Ok(())
+    }
+
     pub fn register_static_at(
         &mut self,
         source: Source,
@@ -220,9 +242,7 @@ impl Spool {
         activated_at: DateTime<Utc>,
         responses: &[CapturedResponse],
     ) -> Result<StaticBinding> {
-        let mut sorted: Vec<_> = responses.iter().collect();
-        sorted.sort_by(|a, b| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
-        let digest = self.stage_blob(source, "static", &sorted.as_slice())?;
+        let digest = self.blob_stager().stage_static(source, responses)?;
         let binding = StaticBinding {
             revision_id,
             blob_digest: digest,
@@ -230,11 +250,7 @@ impl Spool {
             expanded_at,
             activated_at,
         };
-        let state = &mut self.sources[source.index()];
-        state.bindings.insert(revision_id, binding.clone());
-        let dir = self.root.join(source.as_str());
-        create_dir_durable(&dir)?;
-        codec::write_atomic(&dir.join(BINDINGS_FILE), &state.bindings)?;
+        self.commit_static_binding(source, binding.clone())?;
         Ok(binding)
     }
 
@@ -255,7 +271,21 @@ impl Spool {
     }
 
     pub fn stage_payload(&self, source: Source, responses: &[CapturedResponse]) -> Result<String> {
-        self.stage_blob(source, "payloads", &responses)
+        stage_blob_at(&self.root, &self.budget, source, "payloads", &responses)
+    }
+
+    pub fn sync_due(&mut self) -> Result<()> {
+        for state in &mut self.sources {
+            if let Some(active) = state.active.as_mut()
+                && active
+                    .dirty_since
+                    .is_some_and(|since| since.elapsed() >= SYNC_INTERVAL)
+            {
+                active.file.sync_data()?;
+                active.dirty_since = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn append(&mut self, source: Source, mut record: Record) -> Result<()> {
@@ -300,6 +330,10 @@ impl Spool {
             }
         }
 
+        let barrier_sync = matches!(
+            &record,
+            Record::SessionStarted { .. } | Record::SessionEnded { .. }
+        ) || matches!(&record, Record::Attempt(a) if a.activates_static());
         let payload = encode(&record)?;
         let bytes = (HEADER_BYTES + payload.len()) as u64;
         if state.active.as_ref().is_some_and(|active| {
@@ -325,62 +359,33 @@ impl Spool {
                 index: SegmentIndex::default(),
                 file,
                 bytes: 0,
+                dirty_since: None,
             });
         }
         let active = state.active.as_mut().unwrap();
         write_frame(&mut active.file, &payload)?;
-        active.file.sync_data()?;
+        if barrier_sync
+            || active
+                .dirty_since
+                .is_some_and(|since| since.elapsed() >= SYNC_INTERVAL)
+        {
+            active.file.sync_data()?;
+            active.dirty_since = None;
+        } else if active.dirty_since.is_none() {
+            active.dirty_since = Some(Instant::now());
+        }
         active.bytes += bytes;
         active.index.observe(&record);
         state.last_at = Some(at);
         Ok(())
     }
 
-    fn stage_blob(
-        &self,
-        source: Source,
-        subdir: &str,
-        responses: &impl Serialize,
-    ) -> Result<String> {
-        let mut frame = FrameDigest::default();
-        ciborium::ser::into_writer(responses, &mut frame)?;
-        let checksum = frame.hash.finalize();
-        let id = checksum.to_hex().to_string();
-        let path = self
-            .root
-            .join(source.as_str())
-            .join(subdir)
-            .join(format!("{id}.cbor.zst"));
-        if !path.try_exists()? {
-            let mut reserved = 0;
-            let result = replace_file(&path, |file| {
-                let writer = BudgetWriter {
-                    file,
-                    budget: &self.budget,
-                    reserved: &mut reserved,
-                };
-                let mut encoder = zstd::Encoder::new(writer, 3)?;
-                encoder.write_all(&frame_header(frame.len, checksum))?;
-                ciborium::ser::into_writer(responses, &mut encoder).map_err(
-                    |error| match error {
-                        ciborium::ser::Error::Io(error) => error,
-                        error => io::Error::other(error),
-                    },
-                )?;
-                encoder.finish()?;
-                Ok(())
-            });
-            if let Err(error) = result {
-                self.budget.used.fetch_sub(reserved, Ordering::Relaxed);
-                return Err(error.into());
-            }
-        }
-        Ok(id)
-    }
-
     fn rotate(&mut self, source: Source) -> Result<()> {
         let state = &mut self.sources[source.index()];
         if let Some(active) = state.active.take() {
+            if active.dirty_since.is_some() {
+                active.file.sync_data()?;
+            }
             drop(active.file);
             let dir = self.root.join(source.as_str());
             let bounds = SegmentBounds {
@@ -427,25 +432,131 @@ fn payload_path(dir: &Path, id: &str) -> PathBuf {
     dir.join("payloads").join(format!("{id}.cbor.zst"))
 }
 
-#[derive(Default)]
-struct FrameDigest {
+#[derive(Clone)]
+pub struct BlobStager {
+    root: PathBuf,
+    budget: Arc<Budget>,
+}
+
+impl BlobStager {
+    pub fn stage_static(&self, source: Source, responses: &[CapturedResponse]) -> Result<String> {
+        let mut sorted: Vec<_> = responses.iter().collect();
+        sorted.sort_by(|a, b| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
+        stage_blob_at(
+            &self.root,
+            &self.budget,
+            source,
+            "static",
+            &sorted.as_slice(),
+        )
+    }
+}
+
+struct HashingBoundedWriter<W> {
+    inner: W,
     hash: blake3::Hasher,
     len: usize,
 }
 
-impl Write for FrameDigest {
+impl<W: Write> Write for HashingBoundedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.len += bytes.len();
-        if self.len > MAX_RECORD_BYTES {
-            return Err(io::Error::other("capture record exceeds size limit"));
-        }
-        self.hash.update(bytes);
-        Ok(bytes.len())
+        let _ = self
+            .len
+            .checked_add(bytes.len())
+            .filter(|&len| len <= MAX_RECORD_BYTES)
+            .ok_or_else(|| io::Error::other("capture record exceeds size limit"))?;
+        let written = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.len += written;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.inner.flush()
     }
+}
+
+fn cleanup_blob_staging_temps(dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".staging-") && name.ends_with(".cbor.zst.part") {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        fsync_parent(&dir.join("placeholder"))?;
+    }
+    Ok(())
+}
+
+/// Streams CBOR directly through BLAKE3 and zstd into a unique temp file in one pass,
+/// then atomically renames into place (or discards and refunds budget if already present).
+fn stage_blob_at(
+    root: &Path,
+    budget: &Budget,
+    source: Source,
+    subdir: &str,
+    responses: &impl Serialize,
+) -> Result<String> {
+    let dir = root.join(source.as_str()).join(subdir);
+    create_dir_durable(&dir)?;
+    let temp = dir.join(format!(".staging-{}.cbor.zst.part", Uuid::now_v7()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let mut reserved = 0u64;
+    let write_result = (|| -> Result<String> {
+        let writer = BudgetWriter {
+            file: &mut file,
+            budget,
+            reserved: &mut reserved,
+        };
+        let encoder = zstd::Encoder::new(writer, 3)?;
+        let mut hashing = HashingBoundedWriter {
+            inner: encoder,
+            hash: blake3::Hasher::new(),
+            len: 0,
+        };
+        ciborium::ser::into_writer(responses, &mut hashing).map_err(|error| match error {
+            ciborium::ser::Error::Io(error) => error,
+            error => io::Error::other(error),
+        })?;
+        let checksum = hashing.hash.finalize();
+        hashing.inner.finish()?;
+        file.sync_all()?;
+        Ok(checksum.to_hex().to_string())
+    })();
+    drop(file);
+    let id = match write_result {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            budget.used.fetch_sub(reserved, Ordering::Relaxed);
+            return Err(error);
+        }
+    };
+    let final_path = dir.join(format!("{id}.cbor.zst"));
+    if final_path.try_exists()? {
+        let _ = fs::remove_file(&temp);
+        budget.used.fetch_sub(reserved, Ordering::Relaxed);
+    } else if let Err(error) =
+        fs::rename(&temp, &final_path).and_then(|()| fsync_parent(&final_path))
+    {
+        let _ = fs::remove_file(&temp);
+        budget.used.fetch_sub(reserved, Ordering::Relaxed);
+        return Err(error.into());
+    }
+    Ok(id)
 }
 
 struct BudgetWriter<'a> {
@@ -677,27 +788,16 @@ fn encode(value: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
 }
 
 fn write_frame(writer: &mut impl Write, payload: &[u8]) -> Result<()> {
-    write_checked_frame(writer, payload, blake3::hash(payload))
-}
-
-fn write_checked_frame(
-    writer: &mut impl Write,
-    payload: &[u8],
-    checksum: blake3::Hash,
-) -> Result<()> {
-    writer.write_all(&frame_header(payload.len(), checksum))?;
-    writer.write_all(payload)?;
-    Ok(())
-}
-
-fn frame_header(len: usize, checksum: blake3::Hash) -> [u8; HEADER_BYTES] {
+    let checksum = blake3::hash(payload);
     let mut header = [0; HEADER_BYTES];
     header[..4].copy_from_slice(MAGIC);
-    header[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     let header_checksum = blake3::hash(&header[..8]);
     header[8..16].copy_from_slice(&header_checksum.as_bytes()[..8]);
     header[16..].copy_from_slice(checksum.as_bytes());
-    header
+    writer.write_all(&header)?;
+    writer.write_all(payload)?;
+    Ok(())
 }
 
 fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
@@ -933,7 +1033,41 @@ pub fn inspect(root: &Path, source: Source, reindex: bool) -> Result<Summary> {
 }
 
 fn verify_blob(dir: &Path, subdir: &str, id: &str) -> Result<u64> {
-    Ok(read_blob(dir, subdir, id)?.1)
+    ensure!(valid_digest(id), "invalid {subdir} capture digest");
+    let path = dir.join(subdir).join(format!("{id}.cbor.zst"));
+    let file = File::open(&path).with_context(|| format!("read {}", path.display()))?;
+    let disk_bytes = file.metadata()?.len();
+    let mut reader = zstd::Decoder::new(BufReader::new(file))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0usize;
+    let mut buf = [0u8; 65_536];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read)
+            .filter(|&len| len <= MAX_RECORD_BYTES)
+            .context("capture record exceeds size limit")?;
+        hasher.update(&buf[..read]);
+    }
+    ensure!(total > 0, "empty {subdir} capture blob");
+    ensure!(
+        hasher.finalize().to_hex().as_str() == id,
+        "{subdir} capture digest mismatch"
+    );
+    Ok(disk_bytes)
+}
+
+/// Verifies a compressed blob's size bound and BLAKE3 digest by streaming through zstd
+/// without CBOR-deserializing its contents. Returns disk bytes.
+pub fn verify_blob_checksum(root: &Path, source: Source, subdir: &str, id: &str) -> Result<u64> {
+    verify_blob(
+        &root.join(SPOOL_VERSION_DIR).join(source.as_str()),
+        subdir,
+        id,
+    )
 }
 
 pub fn load_static_blob(root: &Path, source: Source, id: &str) -> Result<Vec<CapturedResponse>> {
@@ -970,17 +1104,21 @@ fn read_blob(dir: &Path, subdir: &str, id: &str) -> Result<(Vec<CapturedResponse
     let path = dir.join(subdir).join(format!("{id}.cbor.zst"));
     let file = File::open(&path).with_context(|| format!("read {}", path.display()))?;
     let disk_bytes = file.metadata()?.len();
-    let mut reader = zstd::Decoder::new(file)?;
-    let payload = read_frame(&mut reader)?.context("empty capture blob")?;
+    let reader = zstd::Decoder::new(BufReader::new(file))?;
+    let mut payload = Vec::new();
+    reader
+        .take((MAX_RECORD_BYTES + 1) as u64)
+        .read_to_end(&mut payload)?;
+    ensure!(!payload.is_empty(), "empty {subdir} capture blob");
+    ensure!(
+        payload.len() <= MAX_RECORD_BYTES,
+        "capture record exceeds size limit"
+    );
     ensure!(
         blake3::hash(&payload).to_hex().as_str() == id,
         "{subdir} capture digest mismatch"
     );
     let responses = decode(&payload)?;
-    ensure!(
-        read_frame(&mut reader)?.is_none(),
-        "trailing {subdir} capture frame"
-    );
     Ok((responses, disk_bytes))
 }
 
@@ -1211,8 +1349,20 @@ impl SealedSegment {
 }
 
 pub fn scan_segments(root: &Path, source: Source) -> Result<Vec<SealedSegment>> {
+    scan_segments_in_range(root, source, None, None)
+}
+
+pub fn scan_segments_in_range(
+    root: &Path,
+    source: Source,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<Vec<SealedSegment>> {
     let mut segments = Vec::new();
     for (bounds, path) in sealed_segments(root, source)? {
+        if to.is_some_and(|to| bounds.first >= to) || from.is_some_and(|from| bounds.last < from) {
+            continue;
+        }
         let index: SegmentIndex =
             codec::read(&path.with_extension("index")).or_else(|_| read_index(&path, None))?;
         segments.push(SealedSegment {
@@ -1223,6 +1373,57 @@ pub fn scan_segments(root: &Path, source: Source) -> Result<Vec<SealedSegment>> 
         });
     }
     Ok(segments)
+}
+
+/// Writes an ordered slice of records directly into a sealed, indexed `v3` segment
+/// without opening a live spool lock or background sealer thread.
+pub fn write_sealed_segment(root: &Path, source: Source, records: &[Record]) -> Result<PathBuf> {
+    let first = records
+        .first()
+        .context("cannot write empty capture segment")?
+        .event_at();
+    let last = records.last().unwrap().event_at();
+    let segments = root
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("segments");
+    create_dir_durable(&segments)?;
+    let id = Uuid::now_v7();
+    let final_path = segments.join(format!(
+        "{}_{}-{id}.cbor.zst",
+        first.format(SEGMENT_TIMESTAMP),
+        last.format(SEGMENT_TIMESTAMP),
+    ));
+    let mut index = SegmentIndex::default();
+    let mut prev: Option<DateTime<Utc>> = None;
+    replace_file(&final_path, |file| {
+        let mut encoder = zstd::Encoder::new(file, 3)?;
+        for record in records {
+            let at = record.event_at();
+            if let Some(prev_at) = prev
+                && at <= prev_at
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "capture records out of order",
+                ));
+            }
+            prev = Some(at);
+            let payload = encode(record).map_err(io::Error::other)?;
+            write_frame(&mut encoder, &payload).map_err(io::Error::other)?;
+            index.observe(record);
+        }
+        encoder.finish()?;
+        Ok(())
+    })?;
+    if let Err(error) = index.save(&final_path) {
+        tracing::warn!(
+            error = %format_args!("{error:#}"),
+            path = %final_path.display(),
+            "capture segment index unavailable; reads will scan segment"
+        );
+    }
+    Ok(final_path)
 }
 
 pub fn payload_file_path(root: &Path, source: Source, digest: &str) -> PathBuf {

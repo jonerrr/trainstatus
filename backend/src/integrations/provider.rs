@@ -211,6 +211,12 @@ impl Capture {
         }
     }
 
+    #[cfg(test)]
+    pub fn record_body(&self, input: Input<'_>, body: &Bytes) {
+        let index = self.start(input).expect("reserve capture slot");
+        self.finish_body(index, body);
+    }
+
     fn finish_error(&self, index: usize, error: &reqwest::Error) {
         let outcome = match error.status() {
             Some(status) => ResponseOutcome::Http(status.as_u16()),

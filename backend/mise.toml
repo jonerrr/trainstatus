@@ -1,5 +1,4 @@
 [env]
-VALHALLA_TILE_EXTRACT = "../geo/artifacts/valhalla_tiles.tar"
 BASEMAP_PMTILES = "../geo/artifacts/basemap.pmtiles"
 MAP_GLYPHS_DIR = "../geo/artifacts/glyphs"
 TRAINSTATUS_DATA_DIR = "data"
@@ -129,23 +128,14 @@ description = "Export the current OpenAPI contract without starting workers"
 env = { MTA_API_URL = "https://mta.invalid" }
 run = "cargo run --bin openapi"
 
-# Host deps for compiling the valhalla crate (vendored C++).
+# Host deps for native build scripts (aws-lc-sys, zstd-sys, prost-build).
 # Install with: mise bootstrap packages apply
 [bootstrap.packages]
 "apt:build-essential" = "latest"
 "apt:cmake" = "latest"
 "apt:pkg-config" = "latest"
-"apt:clang" = "latest"
-"apt:libboost-dev" = "latest"
-"apt:libprotobuf-dev" = "latest"
 "apt:protobuf-compiler" = "latest"
-"apt:zlib1g-dev" = "latest"
 
 "dnf:cmake" = "latest"
 "dnf:pkgconf-pkg-config" = "latest"
-"dnf:clang" = "latest"
-"dnf:clang-devel" = "latest"
-"dnf:boost-devel" = "latest"
-"dnf:protobuf-devel" = "latest"
 "dnf:protobuf-compiler" = "latest"
-"dnf:zlib-ng-compat-devel" = "latest"

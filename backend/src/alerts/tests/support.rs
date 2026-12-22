@@ -81,25 +81,6 @@ pub fn install_bus_route(index: &NetworkIndex, route_id: &str) {
     index.publish_bundle(vec![NetworkRevision::from_dataset(&dataset)]);
 }
 
-pub fn journal_watermark(dir: &TestDir) -> (u64, u64) {
-    test_support::journal_watermark_parts(&dir.alerts_root()).unwrap()
-}
-
-pub fn append_stale_journal_frame(dir: &TestDir, source: Source) -> anyhow::Result<()> {
-    test_support::append_stale_journal_frame(&dir.alerts_root(), source)
-}
-
-pub fn write_uncommitted_journal_only_njt(
-    dir: &TestDir,
-    alert: &crate::alerts::types::AlertDetails,
-) -> anyhow::Result<()> {
-    test_support::write_uncommitted_journal_only(
-        &dir.alerts_root(),
-        Source::NjtBus,
-        vec![alert.clone()],
-    )
-}
-
-pub fn write_manifest_without_journal(dir: &TestDir) -> anyhow::Result<()> {
-    test_support::write_manifest_without_journal(&dir.alerts_root())
+pub fn manifest_generation(dir: &TestDir) -> u64 {
+    test_support::manifest_generation(&dir.alerts_root()).unwrap()
 }

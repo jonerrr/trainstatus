@@ -140,8 +140,10 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
         len += 1;
     }
     match &parts[..len] {
-        ["operations", source, "blocks"] if source_name(source) => hex_digest(target),
-        ["alerts", "records"] => hex_digest(target),
+        ["operations", source, "blocks"] if source_name(source) => {
+            target.strip_suffix(".trsb").is_some_and(hex_digest)
+        }
+        ["alerts", "records"] => target.strip_suffix(".trsb").is_some_and(hex_digest),
         ["trajectory", source] if source_name(source) => hex_digest(target),
         ["operations", source] if source_name(source) => target == "journal",
         ["operations", source, "checkpoint" | "archive"] if source_name(source) => {
@@ -162,7 +164,7 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
         ["network", "publications", _, "sources", source] if source_name(source) => {
             target == "manifest.trst"
         }
-        ["alerts"] => matches!(target, "journal" | "manifest.cbor.zst"),
+        ["alerts"] => target == "manifest.cbor.zst",
         ["alerts", "sources", source] if source_name(source) => target
             .strip_prefix("index-g")
             .and_then(|n| n.strip_suffix(".cbor.zst"))
@@ -184,7 +186,7 @@ fn hex_digest(value: &str) -> bool {
 }
 
 fn source_name(value: &str) -> bool {
-    matches!(value, "mta_bus" | "mta_subway" | "njt_bus")
+    value.parse::<crate::source::Source>().is_ok()
 }
 
 fn alert_page(value: &str) -> bool {

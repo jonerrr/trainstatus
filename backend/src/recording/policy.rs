@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::format::{AttemptOutcome, AttemptRecord};
+use super::format::{AttemptOutcome, AttemptRecord, FailureStage};
 use crate::integrations::provider::{CapturedResponse, ResponseOutcome};
 
 pub const DEFAULT_MAX_GIB: u64 = 64;
@@ -194,7 +194,7 @@ fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
 pub fn classify_success(
     empty: bool,
     responses: &[CapturedResponse],
-) -> (AttemptOutcome, Option<String>) {
+) -> (AttemptOutcome, Option<String>, Option<FailureStage>) {
     if responses
         .iter()
         .any(|response| !matches!(response.outcome, ResponseOutcome::Body(_)))
@@ -203,16 +203,34 @@ pub fn classify_success(
             .iter()
             .map(|response| ((&response.name, &response.key), &response.outcome))
             .collect();
+        let mut fetch_failure = None;
         for ((name, _), outcome) in final_by_input {
-            if !matches!(outcome, ResponseOutcome::Body(_)) {
-                return (AttemptOutcome::Degraded, Some(name.clone()));
+            match outcome {
+                ResponseOutcome::Body(_) => {}
+                ResponseOutcome::Malformed(_) => {
+                    return (
+                        AttemptOutcome::Degraded,
+                        Some(name.clone()),
+                        Some(FailureStage::Decode),
+                    );
+                }
+                _ => {
+                    fetch_failure.get_or_insert(name);
+                }
             }
+        }
+        if let Some(name) = fetch_failure {
+            return (
+                AttemptOutcome::Degraded,
+                Some(name.clone()),
+                Some(FailureStage::Fetch),
+            );
         }
     }
     if empty {
-        (AttemptOutcome::Empty, None)
+        (AttemptOutcome::Empty, None, None)
     } else {
-        (AttemptOutcome::Success, None)
+        (AttemptOutcome::Success, None, None)
     }
 }
 
