@@ -84,7 +84,7 @@ pub async fn collect(
     revision: std::sync::Arc<crate::network::index::NetworkRevision>,
 ) -> anyhow::Result<CollectedSnapshot> {
     let response = inputs
-        .json(Input::new("trips"), || {
+        .json(Input::new("trips"), |_| {
             http::realtime().get(SUBWAY_TRIPS_URL)
         })
         .await?;

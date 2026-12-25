@@ -61,25 +61,25 @@ spec:
       env:
         - name: TRAINSTATUS_DATA_DIR
           value: "/var/lib/trainstatus"
-        - name: ADDRESS
+        - name: TRAINSTATUS_ADDRESS
           value: "0.0.0.0:3055"
-        - name: MTA_OBA_API_KEY
+        - name: TRAINSTATUS_MTA_OBA_API_KEY
           valueFrom:
             configMapKeyRef:
               name: backend-env
-              key: MTA_OBA_API_KEY
+              key: TRAINSTATUS_MTA_OBA_API_KEY
               optional: false
-        - name: NJT_USERNAME
+        - name: TRAINSTATUS_NJT_USERNAME
           valueFrom:
             configMapKeyRef:
               name: backend-env
-              key: NJT_USERNAME
+              key: TRAINSTATUS_NJT_USERNAME
               optional: false
-        - name: NJT_PASSWORD
+        - name: TRAINSTATUS_NJT_PASSWORD
           valueFrom:
             configMapKeyRef:
               name: backend-env
-              key: NJT_PASSWORD
+              key: TRAINSTATUS_NJT_PASSWORD
               optional: false
       volumeMounts:
         - name: geo-data

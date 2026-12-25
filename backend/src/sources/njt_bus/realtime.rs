@@ -2,7 +2,7 @@ use geo::Point;
 use jiff::Timestamp;
 use tracing::{debug, warn};
 
-use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, njt_post_future, token_for};
+use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, njt_post_future};
 use crate::feed::{FeedMessage, TripUpdate, VehiclePosition};
 use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
@@ -25,17 +25,16 @@ const VEHICLE_POSITIONS: &str = "njt_bus_getVehiclePositions";
 
 impl NjtBusRealtime {
     pub async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
-        let token = token_for(inputs).await?;
         gtfs_realtime::fetch_feeds(
             inputs,
             vec![
                 (
                     TRIP_UPDATES,
-                    njt_post_future(inputs, TRIP_UPDATES, NJT_TRIP_UPDATES_URL, token.clone()),
+                    njt_post_future(inputs, TRIP_UPDATES, NJT_TRIP_UPDATES_URL),
                 ),
                 (
                     VEHICLE_POSITIONS,
-                    njt_post_future(inputs, VEHICLE_POSITIONS, NJT_VEHICLE_POSITIONS_URL, token),
+                    njt_post_future(inputs, VEHICLE_POSITIONS, NJT_VEHICLE_POSITIONS_URL),
                 ),
             ],
         )

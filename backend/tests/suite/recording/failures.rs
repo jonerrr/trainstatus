@@ -313,6 +313,8 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
         Clock::Recorded(std::sync::Arc::new(std::sync::Mutex::new(
             base_time() + SignedDuration::from_secs(60),
         ))),
+        backend::config::MapAssetsConfig::default(),
+        None,
     )
     .unwrap();
     let service = reopened

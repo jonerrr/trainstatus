@@ -9,6 +9,7 @@ use super::{
     owner::StaticReferenceMissing,
     source::CollectedSnapshot,
 };
+use crate::config::ProviderConfig;
 use crate::integrations::provider::Inputs;
 use crate::network::{controller::NetworkController, index::NetworkRevision};
 use crate::recording::{
@@ -28,6 +29,7 @@ pub struct RealtimeEngine {
     static_controller: NetworkController,
     trajectories: TrajectoryService,
     capture: CaptureRuntime,
+    providers: Arc<ProviderConfig>,
 }
 
 impl RealtimeEngine {
@@ -36,12 +38,14 @@ impl RealtimeEngine {
         static_controller: NetworkController,
         trajectories: TrajectoryService,
         capture: CaptureRuntime,
+        providers: Arc<ProviderConfig>,
     ) -> Self {
         Self {
             ingestor,
             static_controller,
             trajectories,
             capture,
+            providers,
         }
     }
 
@@ -135,23 +139,22 @@ impl RealtimeEngine {
         let handle =
             self.capture
                 .begin_attempt(source_id, StreamKind::Realtime, Some(revision.revision_id));
-        let mut snapshot =
-            match collect_snapshot(source_id, collect(handle.inputs(), revision.clone())).await {
+        let snapshot =
+            match collect_snapshot(source_id, collect(handle.inputs(&self.providers), revision))
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     handle.finish_err(None);
                     return Err(error);
                 }
             };
-        snapshot.network_revision = Some(revision);
         let (result, handle) = match self.ingestor.ingest(snapshot).await {
             Err(error) if error.is::<StaticReferenceMissing>() => {
                 let missing = error
                     .downcast::<StaticReferenceMissing>()
                     .expect("checked StaticReferenceMissing");
-                let snapshot = *missing
-                    .snapshot
-                    .expect("StaticReferenceMissing retains snapshot");
+                let snapshot = missing.snapshot;
                 let recovery = handle.finish_static_recovery_initial();
                 warn!(
                     name = "trainstatus.realtime.static_recovery",

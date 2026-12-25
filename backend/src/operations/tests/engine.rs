@@ -1,7 +1,7 @@
 use crate::network::{
     controller,
     dataset::NetworkDataset,
-    index::{NetworkIndex, TripPattern},
+    index::{NetworkIndex, NetworkRevision, TripPattern},
     types::route::{Route, RouteData},
     types::stop::{NjtBusStopData, Stop, StopData},
 };
@@ -18,7 +18,7 @@ use crate::trajectory::service::TrajectoryService;
 use crate::utils::clock::Clock;
 use std::sync::Arc;
 
-fn literal_snapshot(revision: Arc<crate::network::index::NetworkRevision>) -> CollectedSnapshot {
+fn literal_snapshot(revision: Arc<NetworkRevision>) -> CollectedSnapshot {
     let now = jiff::Timestamp::now();
     let service_date = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     let key = crate::operations::identity::RunId::scheduled_bus(
@@ -83,15 +83,10 @@ fn literal_dataset() -> NetworkDataset {
     dataset
 }
 
-fn temp_storage() -> Storage {
-    let dir = std::env::temp_dir().join(format!("ops-engine-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    Storage::open(&dir).unwrap()
-}
-
 #[tokio::test]
-async fn successful_collection_publishes_snapshot() {
-    let storage = temp_storage();
+async fn collection_preserves_the_adapter_revision_and_refreshes_missing_references() {
+    let dir = crate::operations::tests::support::TempStore::new();
+    let storage = Storage::open(&dir.root).unwrap();
     let live = LiveSnapshots::default();
     let index = NetworkIndex::new();
     let network =
@@ -113,10 +108,17 @@ async fn successful_collection_publishes_snapshot() {
         live.clone(),
         controller.network_index(),
         Clock::System,
+        None,
     )
     .unwrap();
     let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
-    let engine = RealtimeEngine::new(ingestor, controller, trajectories, capture);
+    let engine = RealtimeEngine::new(
+        ingestor,
+        controller,
+        trajectories,
+        capture,
+        Arc::new(crate::config::ProviderConfig::for_test()),
+    );
     let snapshot = engine
         .collect_once_with(Source::NjtBus, |_inputs, revision| {
             Box::pin(async move { Ok(literal_snapshot(revision)) })
@@ -124,5 +126,27 @@ async fn successful_collection_publishes_snapshot() {
         .await
         .unwrap();
     assert_eq!(snapshot.trips[0].original_id, "literal-trip");
-    assert!(live.get(Source::NjtBus).is_some());
+    assert!(Arc::ptr_eq(&snapshot, &live.get(Source::NjtBus).unwrap()));
+
+    // A stale adapter revision lacks route A even though the current index already has it.
+    // Overwriting that pin would silently skip the forced refresh.
+    let recovered = engine
+        .collect_once_with(Source::NjtBus, |_inputs, _revision| {
+            Box::pin(async {
+                let stale = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
+                Ok(literal_snapshot(Arc::new(stale)))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.trips[0].original_id, "literal-trip");
+    assert_ne!(
+        recovered.network_revision.revision_id,
+        snapshot.network_revision.revision_id
+    );
+    assert_eq!(
+        recovered.network_revision.revision_id,
+        index.get(Source::NjtBus).unwrap().revision_id
+    );
+    assert!(Arc::ptr_eq(&recovered, &live.get(Source::NjtBus).unwrap()));
 }

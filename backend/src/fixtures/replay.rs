@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::workload::{self, Decoded, Workload};
 use crate::{
     app::{self, LocalApplication},
+    config::{DEFAULT_API_PREFIX, MapAssetsConfig},
     network::{
         index::{NetworkIndex, NetworkRevision},
         schedule::{SCHEDULE_RETENTION, ScheduledTripEntry},
@@ -128,7 +129,12 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
     })?;
     let time = Arc::new(Mutex::new(start.unwrap_or(first_at)));
     let clock = Clock::Recorded(time.clone());
-    let local = LocalApplication::open(Storage::open(&options.data_dir)?, clock.clone())?;
+    let local = LocalApplication::open(
+        Storage::open(&options.data_dir)?,
+        clock.clone(),
+        MapAssetsConfig::default(),
+        None,
+    )?;
 
     let mut traj_workers = Vec::new();
     let (http_stop, http_stop_rx) = watch::channel(false);
@@ -150,7 +156,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("bind replay API listener on {addr}"))?;
-        let service = app::http_service(local.state.clone());
+        let service = app::http_service(local.state.clone(), DEFAULT_API_PREFIX);
         let mut stop_rx = http_stop_rx;
         Some(tokio::spawn(async move {
             let _ = axum::serve(
@@ -247,8 +253,12 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 {
                     let scratch = ScratchDir::new("retry-rt")?;
                     let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
-                    let scratch_app =
-                        LocalApplication::open(Storage::open(&scratch.0)?, scratch_clock)?;
+                    let scratch_app = LocalApplication::open(
+                        Storage::open(&scratch.0)?,
+                        scratch_clock,
+                        MapAssetsConfig::default(),
+                        None,
+                    )?;
                     hydrate_static(&scratch_app, &options.root, source, binding).await?;
                     entry.insert((scratch, scratch_app));
                 }

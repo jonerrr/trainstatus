@@ -88,7 +88,7 @@ async fn fetch_pages(
     loop {
         let offset = count.to_string();
         let page = inputs
-            .json(Input::keyed("operating_patterns", &offset), || {
+            .json(Input::keyed("operating_patterns", &offset), |_| {
                 crate::integrations::http::static_data()
                     .get(PATTERN_URL)
                     .query(&[

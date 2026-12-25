@@ -198,14 +198,14 @@ struct ExitStrategyEgressPoint {
 
 pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
     let infra = inputs
-        .json(Input::new("infrastructure"), || {
+        .json(Input::new("infrastructure"), |_| {
             http::static_data().get(SUBWAY_INFRASTRUCTURE_URL)
         })
         .await
         .context("Failed to fetch subway infrastructure")?;
 
     let exit_data = inputs
-        .json(Input::new("exit_strategy"), || {
+        .json(Input::new("exit_strategy"), |_| {
             http::static_data().get(EXIT_STRATEGY_URL)
         })
         .await

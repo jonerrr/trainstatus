@@ -82,7 +82,8 @@ async fn setup(at: Timestamp) -> (TempDir, Network, OperationsIngestor, LiveSnap
         );
     }
     network.persist(dataset).await.unwrap();
-    let ingestor = OperationsIngestor::new(storage, live.clone(), index, clock.clone()).unwrap();
+    let ingestor =
+        OperationsIngestor::new(storage, live.clone(), index, clock.clone(), None).unwrap();
     (dir, network, ingestor, live, clock)
 }
 
@@ -159,6 +160,7 @@ async fn cancellation_after_dispatch_still_commits_and_publishes() {
         LiveSnapshots::default(),
         NetworkIndex::new(),
         clock,
+        None,
     )
     .unwrap();
     let history = reopened
@@ -252,6 +254,7 @@ async fn concurrent_same_source_commits_serialize_through_publication() {
         LiveSnapshots::default(),
         NetworkIndex::new(),
         clock,
+        None,
     )
     .unwrap();
     let history = reopened

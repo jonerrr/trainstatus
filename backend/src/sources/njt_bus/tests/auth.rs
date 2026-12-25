@@ -13,6 +13,7 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
         "/",
         post(move || async move {
             if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                *NJT_GTFS_TOKEN.get().unwrap().lock().await = Some(("new".into(), Instant::now()));
                 (StatusCode::UNAUTHORIZED, "rejected")
             } else {
                 (StatusCode::OK, "accepted")
@@ -21,14 +22,13 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cache = NJT_GTFS_TOKEN.get_or_init(|| Mutex::new(None));
-    *cache.lock().await = Some(("new".into(), Instant::now()));
+    *cache.lock().await = Some(("old".into(), Instant::now()));
     let capture = Capture::default();
     let body = download(
-        Inputs::Record(&capture),
+        Inputs::Record(&ProviderConfig::for_test(), &capture),
         "feed",
         http::realtime(),
         &url,
-        Some("old".into()),
     )
     .await
     .unwrap();
@@ -40,15 +40,9 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
     assert!(matches!(responses[0].outcome, ResponseOutcome::Http(401)));
     assert_eq!(body, "accepted");
     assert_eq!(
-        download(
-            Inputs::Replay(responses),
-            "feed",
-            http::realtime(),
-            &url,
-            None
-        )
-        .await
-        .unwrap(),
+        download(Inputs::Replay(responses), "feed", http::realtime(), &url,)
+            .await
+            .unwrap(),
         body
     );
 
@@ -59,7 +53,6 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
         "feed",
         http::realtime(),
         &url,
-        None,
     )
     .await
     .unwrap_err();

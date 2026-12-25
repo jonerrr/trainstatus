@@ -36,7 +36,7 @@ pub fn app_state_from_owners(stores: TestOwners) -> AppState {
         ),
         alerts: stores.alerts.clone(),
         trajectories: TrajectoryService::open(history, &stores.storage).unwrap(),
-        map_assets: backend::MapAssetsConfig::from_env(),
+        map_assets: backend::config::MapAssetsConfig::default(),
         history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
         history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
     }

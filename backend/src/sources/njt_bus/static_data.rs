@@ -61,10 +61,7 @@ pub async fn collect(inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<Networ
 }
 
 async fn fetch_gtfs(inputs: Inputs<'_>, reader: GtfsReader) -> anyhow::Result<Gtfs> {
-    let token = super::token_for(inputs)
-        .await
-        .context("NJT authentication failed")?;
-    let bytes = super::download(inputs, "gtfs", http::static_data(), NJT_GTFS_URL, token)
+    let bytes = super::download(inputs, "gtfs", http::static_data(), NJT_GTFS_URL)
         .await
         .context("NJT GTFS download failed")?;
     let parsed = tokio::task::spawn_blocking(move || {

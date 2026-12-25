@@ -117,7 +117,28 @@ impl BlockStore {
         Ok(references)
     }
 
-    pub fn read<T: DeserializeOwned>(&self, record: &RecordRef) -> anyhow::Result<T> {
+    pub fn write_raw(&self, records: &[Vec<u8>]) -> anyhow::Result<Vec<RecordRef>> {
+        let mut references = Vec::with_capacity(records.len());
+        let mut pending: Vec<Vec<u8>> = Vec::with_capacity(records.len().min(MAX_RECORDS));
+        let mut size = 0;
+        for bytes in records {
+            if !pending.is_empty()
+                && (size + bytes.len() > TARGET_BLOCK_BYTES || pending.len() == MAX_RECORDS)
+            {
+                self.seal(&pending, &mut references)?;
+                pending.clear();
+                size = 0;
+            }
+            size += bytes.len();
+            pending.push(bytes.clone());
+        }
+        if !pending.is_empty() {
+            self.seal(&pending, &mut references)?;
+        }
+        Ok(references)
+    }
+
+    pub fn read_raw(&self, record: &RecordRef) -> anyhow::Result<Vec<u8>> {
         let reader = self
             .readers
             .try_get_with(record.block, || {
@@ -139,6 +160,11 @@ impl BlockStore {
             .file
             .read_exact_at(&mut bytes, offset)
             .with_context(|| format!("read record {} in block {}", record.slot, record.block))?;
+        Ok(bytes)
+    }
+
+    pub fn read<T: DeserializeOwned>(&self, record: &RecordRef) -> anyhow::Result<T> {
+        let bytes = self.read_raw(record)?;
         decode_file_bytes(&bytes)
             .with_context(|| format!("decode record {} in block {}", record.slot, record.block))
     }

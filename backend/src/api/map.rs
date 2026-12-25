@@ -3,7 +3,7 @@ use http::{HeaderValue, header};
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Serves the static PMTiles basemap and pre-generated SDF font glyphs without compression.
-pub fn router(config: &crate::MapAssetsConfig) -> Router {
+pub fn router(config: &crate::config::MapAssetsConfig) -> Router {
     let basemap = Router::new()
         .route_service("/basemap.pmtiles", ServeFile::new(&config.basemap_pmtiles))
         .layer(map_response(|response| {

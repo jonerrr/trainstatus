@@ -2,7 +2,6 @@ use super::AGENCIES;
 use crate::feed::{FeedMessage, TripUpdate, VehiclePosition};
 use crate::integrations::provider::Inputs;
 use crate::integrations::{gtfs_realtime, http, oba};
-use crate::mta_oba_api_key;
 use crate::operations::{
     identity::{RunId, RunRef},
     normalize::gtfs_start,
@@ -36,10 +35,10 @@ impl MtaBusRealtime {
                 agency
             );
 
-            match oba::fetch_vehicles(inputs, agency, || {
+            match oba::fetch_vehicles(inputs, agency, |providers| {
                 http::realtime()
                     .get(url)
-                    .query(&[("key", mta_oba_api_key())])
+                    .query(&[("key", providers.mta_oba_api_key.as_str())])
                     .timeout(std::time::Duration::from_secs(5))
             })
             .await

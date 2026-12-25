@@ -4,6 +4,7 @@ use super::{BenchRoot, fixture_root, memory_kib, process_write_bytes, store_byte
 use anyhow::{Context, Result, ensure};
 use backend::{
     app::LocalApplication,
+    config::MapAssetsConfig,
     fixtures::{self, FixtureKind},
     network::{dataset::NetworkDataset, expansion::expand_gtfs},
     operations::{
@@ -147,7 +148,12 @@ pub async fn run() -> Result<Value> {
 
     let time = Arc::new(Mutex::new(t0));
     let clock = Clock::Recorded(time.clone());
-    let local = LocalApplication::open(Storage::open(bench_root.path())?, clock.clone())?;
+    let local = LocalApplication::open(
+        Storage::open(bench_root.path())?,
+        clock.clone(),
+        MapAssetsConfig::default(),
+        None,
+    )?;
     local.network.persist(mta_bus_dataset()?).await?;
     local.network.persist(njt_day0).await?;
 
@@ -208,7 +214,12 @@ pub async fn run() -> Result<Value> {
     let writes = process_write_bytes()? - initial_writes;
 
     let reopen_started = Instant::now();
-    let reopened = LocalApplication::open(Storage::open(bench_root.path())?, clock)?;
+    let reopened = LocalApplication::open(
+        Storage::open(bench_root.path())?,
+        clock,
+        MapAssetsConfig::default(),
+        None,
+    )?;
     let reopen_ms = reopen_started.elapsed().as_secs_f64() * 1000.0;
 
     let history = reopened.ingestor.history();

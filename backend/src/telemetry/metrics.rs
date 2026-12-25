@@ -48,6 +48,10 @@ pub struct Metrics {
     capture_failures: Counter<u64>,
     capture_dropped: Counter<u64>,
     capture_dropped_bytes: Counter<u64>,
+    archive_seal_duration: Histogram<f64>,
+    archive_sealed_bytes: Counter<u64>,
+    archive_pruned_partitions: Counter<u64>,
+    archive_cold_reads: Counter<u64>,
     source_attrs: [[KeyValue; 1]; 3],
     alerts: Arc<SourceSnapshot<AlertSummary>>,
     trajectories: Arc<SourceSnapshot<TrajectorySummary>>,
@@ -187,6 +191,24 @@ impl Metrics {
                 .u64_counter("trainstatus.capture.dropped_bytes")
                 .with_unit("By")
                 .build(),
+            archive_seal_duration: histogram(
+                &meter,
+                "trainstatus.archive.seal.duration",
+                "s",
+                OPERATION,
+            ),
+            archive_sealed_bytes: meter
+                .u64_counter("trainstatus.archive.sealed_bytes")
+                .with_unit("By")
+                .build(),
+            archive_pruned_partitions: meter
+                .u64_counter("trainstatus.archive.pruned_partitions")
+                .with_unit("{partition}")
+                .build(),
+            archive_cold_reads: meter
+                .u64_counter("trainstatus.archive.cold_reads")
+                .with_unit("{read}")
+                .build(),
             meter,
             source_attrs: source_attrs(),
             alerts,
@@ -222,6 +244,39 @@ impl Metrics {
         ];
         self.capture_dropped.add(1, &attrs);
         self.capture_dropped_bytes.add(bytes, &attrs);
+    }
+    pub fn record_archive_seal(
+        &self,
+        source: Source,
+        outcome: &'static str,
+        duration_secs: f64,
+        bytes: u64,
+    ) {
+        self.archive_seal_duration.record(
+            duration_secs,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.outcome", outcome),
+            ],
+        );
+        if bytes > 0 {
+            self.archive_sealed_bytes.add(bytes, self.attrs(source));
+        }
+    }
+    pub fn record_archive_pruned(&self, source: Source, count: u64) {
+        if count > 0 {
+            self.archive_pruned_partitions
+                .add(count, self.attrs(source));
+        }
+    }
+    pub fn record_archive_cold_read(&self, source: Source, outcome: &'static str) {
+        self.archive_cold_reads.add(
+            1,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.outcome", outcome),
+            ],
+        );
     }
     pub fn attrs(&self, source: Source) -> &[KeyValue; 1] {
         &self.source_attrs[source.index()]

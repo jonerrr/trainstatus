@@ -6,6 +6,7 @@ use std::{
 use super::replay::{self, Options, Report};
 use crate::{
     app::LocalApplication,
+    config::MapAssetsConfig,
     recording::{coverage::Coverage, spool},
     source::Source,
     storage::store::Storage,
@@ -88,7 +89,12 @@ impl Window {
 
     pub fn reopen(&self, data_dir: &Path) -> Result<LocalApplication> {
         let clock = Clock::Recorded(Arc::new(Mutex::new(self.to)));
-        LocalApplication::open(Storage::open(data_dir)?, clock)
+        LocalApplication::open(
+            Storage::open(data_dir)?,
+            clock,
+            MapAssetsConfig::default(),
+            None,
+        )
     }
 }
 

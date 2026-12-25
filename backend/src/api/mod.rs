@@ -36,9 +36,9 @@ pub fn router(state: AppState) -> OpenApiRouter {
     routes().with_state(state)
 }
 
-pub fn openapi() -> utoipa::openapi::OpenApi {
+pub fn openapi(api_prefix: &str) -> utoipa::openapi::OpenApi {
     OpenApiRouter::<AppState>::with_openapi(ApiDoc::openapi())
-        .nest(&crate::prefixed_path(crate::api_prefix(), "v1"), routes())
+        .nest(&crate::config::prefixed_path(api_prefix, "v1"), routes())
         .split_for_parts()
         .1
 }

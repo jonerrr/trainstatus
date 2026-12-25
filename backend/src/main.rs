@@ -1,6 +1,6 @@
 use axum::{ServiceExt, extract::Request};
 use backend::VERSION;
-use std::{env::var, process::ExitCode};
+use std::process::ExitCode;
 use tokio::signal;
 
 // Use jemalloc instead of the system allocator to curb RSS growth from glibc
@@ -30,13 +30,14 @@ async fn main() -> ExitCode {
 
 async fn run() -> anyhow::Result<()> {
     tracing::info!(name: "trainstatus.started", version = VERSION, "Starting Train Status API");
-    let application = backend::app::build().await?;
+    let config = backend::config::AppConfig::from_env()?;
+    let address = config.server.address.clone();
+    let api_prefix = config.server.api_prefix.clone();
+    let application = backend::app::build(config).await?;
 
-    let app = backend::app::http_service(application.state.clone());
+    let app = backend::app::http_service(application.state.clone(), &api_prefix);
 
-    let listener =
-        tokio::net::TcpListener::bind(var("ADDRESS").unwrap_or_else(|_| "127.0.0.1:3055".into()))
-            .await?;
+    let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!(name: "trainstatus.listening", address = %listener.local_addr()?, "Listening");
 
     let shutdown_app = std::sync::Arc::new(tokio::sync::Mutex::new(Some(application)));

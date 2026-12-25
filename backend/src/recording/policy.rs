@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    env,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -75,67 +74,11 @@ impl CaptureStateReason {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CaptureConfig {
-    pub mode: CaptureMode,
-    pub dir: Option<PathBuf>,
-    pub max_bytes: u64,
-}
-
-impl CaptureConfig {
-    pub fn disabled() -> Self {
-        Self {
-            mode: CaptureMode::Off,
-            dir: None,
-            max_bytes: DEFAULT_MAX_GIB * 1024 * 1024 * 1024,
-        }
-    }
-
-    pub fn from_env(data_dir: &Path) -> Result<Self, (CaptureStateReason, String)> {
-        let mode_raw = env::var("TRAINSTATUS_CAPTURE_MODE").unwrap_or_else(|_| "off".into());
-        let mode = CaptureMode::from_str(&mode_raw)
-            .map_err(|msg| (CaptureStateReason::InvalidConfig, msg))?;
-        if mode == CaptureMode::Off {
-            return Ok(Self::disabled());
-        }
-        let dir_raw = env::var_os("TRAINSTATUS_CAPTURE_DIR").ok_or_else(|| {
-            (
-                CaptureStateReason::InvalidConfig,
-                "TRAINSTATUS_CAPTURE_DIR must be set when capture mode is enabled".into(),
-            )
-        })?;
-        let dir = PathBuf::from(dir_raw);
-        if dir.as_os_str().is_empty() {
-            return Err((
-                CaptureStateReason::InvalidConfig,
-                "TRAINSTATUS_CAPTURE_DIR must not be empty".into(),
-            ));
-        }
-        let max_gib = match env::var("TRAINSTATUS_CAPTURE_MAX_GIB") {
-            Ok(raw) => raw.parse::<u64>().map_err(|_| {
-                (
-                    CaptureStateReason::InvalidConfig,
-                    format!("invalid TRAINSTATUS_CAPTURE_MAX_GIB `{raw}`"),
-                )
-            })?,
-            Err(_) => DEFAULT_MAX_GIB,
-        };
-        let max_bytes = max_gib
-            .checked_mul(1024 * 1024 * 1024)
-            .filter(|&bytes| bytes > 0)
-            .ok_or_else(|| {
-                (
-                    CaptureStateReason::InvalidConfig,
-                    "TRAINSTATUS_CAPTURE_MAX_GIB must be a positive integer".into(),
-                )
-            })?;
-        let dir = validate_disjoint_dir(&dir, data_dir)?;
-        Ok(Self {
-            mode,
-            dir: Some(dir),
-            max_bytes,
-        })
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureConfig {
+    Disabled,
+    Failures { dir: PathBuf, max_bytes: u64 },
+    All { dir: PathBuf, max_bytes: u64 },
 }
 
 pub fn validate_disjoint_dir(

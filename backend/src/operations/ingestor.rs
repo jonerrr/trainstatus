@@ -1,4 +1,5 @@
 use super::{
+    cold::ArchiveConfig,
     live::LiveSnapshots,
     owner::OperationsOwner,
     source::CollectedSnapshot,
@@ -58,17 +59,23 @@ impl OperationsIngestor {
         live_snapshots: LiveSnapshots,
         network_index: NetworkIndex,
         clock: Clock,
+        archive_config: Option<ArchiveConfig>,
     ) -> anyhow::Result<Self> {
-        let owner = OperationsOwner::open_with_live(
+        let owner = OperationsOwner::open(
             storage,
             network_index,
             clock,
             Some(live_snapshots.clone()),
+            archive_config,
         )?;
         Ok(Self {
             owner,
             live_snapshots,
         })
+    }
+
+    pub fn run_archive_maintenance(&self) -> anyhow::Result<usize> {
+        self.owner.run_archive_maintenance()
     }
 
     pub fn history(&self) -> super::history::History {

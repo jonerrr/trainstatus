@@ -4,7 +4,10 @@ use super::active::{ArchivedRun, RetainedDictionary};
 use super::history::{GpsSample, ObservationSample};
 use super::identity::{RunId, partition_key};
 use super::samples::{SampleRoot, SampleStore, SourceSampleSeries};
-use crate::network::types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData};
+use crate::network::{
+    assets::ShapeAssets,
+    types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData},
+};
 use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec::{read, write_atomic};
@@ -20,6 +23,7 @@ pub struct ArchiveManifest {
     pub source: Source,
     pub sequence: u64,
     pub partitions: HashMap<String, PartitionBounds>,
+    cold: BTreeMap<Date, PartitionBounds>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +209,7 @@ impl ArchiveStore {
                 source,
                 sequence: 0,
                 partitions: HashMap::new(),
+                cold: BTreeMap::new(),
             }
         };
         anyhow::ensure!(
@@ -429,6 +434,202 @@ impl ArchiveStore {
             return Ok(None);
         };
         Ok(page.runs.get(&run_id).cloned())
+    }
+
+    pub fn partition_dates(&self) -> Vec<Date> {
+        let mut dates: Vec<Date> = self
+            .manifest
+            .partitions
+            .keys()
+            .filter_map(|key| Date::strptime("%Y-%m-%d", key).ok())
+            .collect();
+        dates.sort_unstable();
+        dates
+    }
+
+    pub fn has_cold_days(&self) -> bool {
+        !self.manifest.cold.is_empty()
+    }
+
+    pub fn is_cold(&self, date: Date) -> bool {
+        self.manifest.cold.contains_key(&date)
+    }
+
+    pub fn cold_dates(&self, at: Timestamp) -> impl Iterator<Item = Date> {
+        let end = at + jiff::SignedDuration::from_hours(4);
+        self.manifest
+            .cold
+            .iter()
+            .filter_map(move |(&date, bounds)| {
+                (bounds.root.max_call >= at && bounds.root.min_call <= end).then_some(date)
+            })
+    }
+
+    pub fn partition(&self, date: Date) -> anyhow::Result<&PartitionBounds> {
+        self.manifest
+            .partitions
+            .get(&partition_key(date))
+            .ok_or_else(|| anyhow::anyhow!("missing archive partition {date}"))
+    }
+
+    pub fn check_cold_day(&self, date: Date, day: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.manifest.cold[&date].root.record == day.partition(date)?.root.record,
+            "cold archive root mismatch for {date}"
+        );
+        Ok(())
+    }
+
+    pub fn collect_export_garbage(&self) -> anyhow::Result<()> {
+        let mut live = HashSet::new();
+        for partition in self.manifest.partitions.values() {
+            self.trace_node(&partition.root, &mut live)?;
+        }
+        self.blocks.collect_garbage(&live)
+    }
+
+    pub fn verify_export(&self, date: Date, expected: usize) -> anyhow::Result<()> {
+        let page = self
+            .load_selected_heads(&self.manifest, &partition_key(date), |_| true)?
+            .ok_or_else(|| anyhow::anyhow!("missing exported partition {date}"))?;
+        anyhow::ensure!(
+            page.runs.len() == expected,
+            "incomplete exported partition {date}"
+        );
+        let mut dictionaries = HashSet::new();
+        for entry in page.runs.values() {
+            self.read_passenger(entry)?;
+            if dictionaries.insert(&entry.dictionary) {
+                self.read_dictionary(&entry.dictionary)?;
+            }
+            self.sample_store
+                .all_sealed(self.source, entry.samples.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Repacks one sealed service-date partition into a standalone `ArchiveStore` at `dest_dir`
+    /// and copies referenced shape assets into `cold_shapes_dir`.
+    pub fn export_partition(
+        &self,
+        date: Date,
+        dest_dir: &Path,
+        shapes: &ShapeAssets,
+        cold_shapes_dir: &Path,
+    ) -> anyhow::Result<usize> {
+        let date_key = partition_key(date);
+        let Some(page) = self.load_selected_heads(&self.manifest, &date_key, |_| true)? else {
+            return Ok(0);
+        };
+        if page.runs.is_empty() {
+            return Ok(0);
+        }
+        let mut entries: Vec<RunHeadEntry> = page.runs.into_values().collect();
+        entries.sort_unstable_by_key(|entry| entry.run_id);
+        let run_count = entries.len();
+
+        let dest_samples = SampleStore::open(dest_dir.join("blocks"))?;
+        let mut dest = ArchiveStore::open(dest_dir.to_path_buf(), self.source, dest_samples)?;
+        let mut copied_shapes = HashSet::new();
+        let mut remapped = Vec::with_capacity(run_count);
+        for chunk in entries.chunks(1024) {
+            let sample_roots: Vec<Option<&SampleRoot>> =
+                chunk.iter().map(|entry| entry.samples.as_deref()).collect();
+            let copied_samples = self
+                .sample_store
+                .copy_roots(&sample_roots, &dest.sample_store)?;
+
+            let mut raw_passengers = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let raw = self.blocks.read_raw(&entry.passenger.record)?;
+                let decoded: PassengerRecord = crate::storage::codec::decode_file_bytes(&raw)?;
+                let archived = decoded
+                    .run
+                    .into_archived(SourceSampleSeries::empty(self.source));
+                for binding in &archived.shapes {
+                    if copied_shapes.insert(binding.asset_id) {
+                        shapes.copy_to(binding.asset_id, cold_shapes_dir)?;
+                    }
+                }
+                raw_passengers.push(raw);
+            }
+            let new_passenger_refs = dest.blocks.write_raw(&raw_passengers)?;
+
+            let mut unique_dicts: Vec<RecordRef> = Vec::new();
+            let mut dict_indices: HashMap<RecordRef, usize> = HashMap::new();
+            let mut raw_dicts: Vec<Vec<u8>> = Vec::new();
+            let mut entry_dict_idx = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let idx = if let Some(&idx) = dict_indices.get(&entry.dictionary) {
+                    idx
+                } else {
+                    let idx = unique_dicts.len();
+                    raw_dicts.push(self.blocks.read_raw(&entry.dictionary)?);
+                    unique_dicts.push(entry.dictionary.clone());
+                    dict_indices.insert(entry.dictionary.clone(), idx);
+                    idx
+                };
+                entry_dict_idx.push(idx);
+            }
+            let new_dict_refs = dest.blocks.write_raw(&raw_dicts)?;
+
+            for (((entry, passenger_ref), dict_idx), samples) in chunk
+                .iter()
+                .zip(new_passenger_refs)
+                .zip(entry_dict_idx)
+                .zip(copied_samples)
+            {
+                remapped.push(RunHeadEntry {
+                    run_id: entry.run_id,
+                    version: 1,
+                    min_call: entry.min_call,
+                    max_call: entry.max_call,
+                    updated_at: entry.updated_at,
+                    route_id: entry.route_id.clone(),
+                    passenger: HashedRecord {
+                        hash: entry.passenger.hash,
+                        record: passenger_ref,
+                    },
+                    dictionary: new_dict_refs[dict_idx].clone(),
+                    samples,
+                });
+            }
+        }
+        let root = dest.insert_heads(
+            None,
+            remapped,
+            crate::storage::format::MAX_CODEC_UNCOMPRESSED,
+        )?;
+        let manifest = ArchiveManifest {
+            source: self.source,
+            sequence: 1,
+            cold: BTreeMap::new(),
+            partitions: HashMap::from([(date_key, PartitionBounds { root })]),
+        };
+        dest.commit_manifest(manifest, write_atomic)?;
+        Ok(run_count)
+    }
+
+    pub fn handoff(
+        &mut self,
+        date: Date,
+        expected: &PartitionBounds,
+        cold: PartitionBounds,
+    ) -> anyhow::Result<bool> {
+        self.reconcile_publication()?;
+        // A late update may have reached a new checkpoint while the copy was running.
+        if self.partition(date)?.root.record != expected.root.record {
+            return Ok(false);
+        }
+        let mut draft = (*self.manifest).clone();
+        draft.partitions.remove(&partition_key(date));
+        draft.cold.insert(date, cold);
+        draft.sequence = draft
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("archive publication sequence exhausted"))?;
+        self.commit_manifest(draft, write_atomic)?;
+        Ok(true)
     }
 
     /// Loads retained observation samples for one archived run in inclusive `[start, end]`.

@@ -16,7 +16,7 @@ pub type FeedFuture<'a> = BoxFuture<'a, anyhow::Result<bytes::Bytes>>;
 pub fn get_bytes<'a>(inputs: Inputs<'a>, name: &'static str, url: &'static str) -> FeedFuture<'a> {
     Box::pin(async move {
         inputs
-            .bytes(Input::new(name), || http::realtime().get(url))
+            .bytes(Input::new(name), |_| http::realtime().get(url))
             .await
     })
 }

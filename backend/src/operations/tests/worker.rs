@@ -19,6 +19,7 @@ fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
         crate::operations::live::LiveSnapshots::default(),
         crate::network::index::NetworkIndex::new(),
         Clock::System,
+        None,
     )
     .unwrap();
     (
@@ -143,6 +144,7 @@ async fn trajectory_worker_stops_promptly_when_stop_watch_fires_with_open_live_c
         live.clone(),
         index,
         Clock::System,
+        None,
     )
     .unwrap();
     let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();

@@ -1,6 +1,6 @@
 use super::router;
-use crate::MapAssetsConfig;
 use crate::app::{LocalApplication, http_service};
+use crate::config::{DEFAULT_API_PREFIX, MapAssetsConfig};
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
 use axum::body::{Body, to_bytes};
@@ -133,10 +133,9 @@ async fn http_service_bypasses_compression_for_map_assets() {
     let config = write_test_assets(&assets_dir);
 
     let storage = Storage::open(&storage_dir).expect("open storage");
-    let mut local = LocalApplication::open(storage, Clock::System).expect("open app");
-    local.state.map_assets = config;
+    let local = LocalApplication::open(storage, Clock::System, config, None).expect("open app");
 
-    let response = http_service(local.state)
+    let response = http_service(local.state, DEFAULT_API_PREFIX)
         .oneshot(
             Request::builder()
                 .uri("/api/map/basemap.pmtiles")

@@ -1062,6 +1062,122 @@ impl SampleStore {
         Ok(())
     }
 
+    pub fn copy_roots(
+        &self,
+        roots: &[Option<&SampleRoot>],
+        dest: &SampleStore,
+    ) -> anyhow::Result<Vec<Option<Arc<SampleRoot>>>> {
+        let mut seen_nodes: HashSet<RecordRef> = HashSet::new();
+        let mut seen_pages: HashSet<RecordRef> = HashSet::new();
+        let mut leaf_refs: Vec<RecordRef> = Vec::new();
+        let mut raw_pages: Vec<Vec<u8>> = Vec::new();
+        let mut nodes_by_height: BTreeMap<u8, Vec<(RecordRef, Arc<Node>)>> = BTreeMap::new();
+
+        for root in roots.iter().flatten() {
+            self.collect_for_copy(
+                root,
+                &mut seen_nodes,
+                &mut seen_pages,
+                &mut leaf_refs,
+                &mut raw_pages,
+                &mut nodes_by_height,
+            )?;
+        }
+
+        let new_page_refs = dest.blocks.write_raw(&raw_pages)?;
+        let page_map: HashMap<RecordRef, RecordRef> =
+            leaf_refs.into_iter().zip(new_page_refs).collect();
+
+        let mut node_map: HashMap<RecordRef, RecordRef> = HashMap::new();
+        for (_height, entries) in nodes_by_height {
+            let mut old_refs = Vec::with_capacity(entries.len());
+            let mut remapped = Vec::with_capacity(entries.len());
+            for (old_ref, node) in entries {
+                let next = match node.as_ref() {
+                    Node::Leaf(pages) => Node::Leaf(
+                        pages
+                            .iter()
+                            .map(|page| SamplePage {
+                                first_us: page.first_us,
+                                last_us: page.last_us,
+                                record: page_map[&page.record].clone(),
+                            })
+                            .collect(),
+                    ),
+                    Node::Branch(children) => Node::Branch(
+                        children
+                            .iter()
+                            .map(|child| SampleRoot {
+                                summary: child.summary,
+                                record: node_map[&child.record].clone(),
+                            })
+                            .collect(),
+                    ),
+                };
+                old_refs.push(old_ref);
+                remapped.push(next);
+            }
+            let new_refs = dest.blocks.write(&remapped)?;
+            for (old_ref, new_ref) in old_refs.into_iter().zip(new_refs) {
+                node_map.insert(old_ref, new_ref);
+            }
+        }
+
+        Ok(roots
+            .iter()
+            .map(|root| {
+                root.map(|root| {
+                    Arc::new(SampleRoot {
+                        summary: root.summary,
+                        record: node_map[&root.record].clone(),
+                    })
+                })
+            })
+            .collect())
+    }
+
+    fn collect_for_copy(
+        &self,
+        root: &SampleRoot,
+        seen_nodes: &mut HashSet<RecordRef>,
+        seen_pages: &mut HashSet<RecordRef>,
+        leaf_refs: &mut Vec<RecordRef>,
+        raw_pages: &mut Vec<Vec<u8>>,
+        nodes_by_height: &mut BTreeMap<u8, Vec<(RecordRef, Arc<Node>)>>,
+    ) -> anyhow::Result<()> {
+        if !seen_nodes.insert(root.record.clone()) {
+            return Ok(());
+        }
+        let node = self.read_node(root)?;
+        match node.as_ref() {
+            Node::Leaf(pages) => {
+                for page in pages {
+                    if seen_pages.insert(page.record.clone()) {
+                        raw_pages.push(self.blocks.read_raw(&page.record)?);
+                        leaf_refs.push(page.record.clone());
+                    }
+                }
+            }
+            Node::Branch(children) => {
+                for child in children {
+                    self.collect_for_copy(
+                        child,
+                        seen_nodes,
+                        seen_pages,
+                        leaf_refs,
+                        raw_pages,
+                        nodes_by_height,
+                    )?;
+                }
+            }
+        }
+        nodes_by_height
+            .entry(root.summary.height)
+            .or_default()
+            .push((root.record.clone(), node));
+        Ok(())
+    }
+
     fn trace(
         &self,
         root: &SampleRoot,

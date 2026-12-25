@@ -4,6 +4,7 @@ use super::{BenchRoot, fixture_root, memory_kib};
 use anyhow::{Context, Result};
 use backend::{
     app::LocalApplication,
+    config::MapAssetsConfig,
     fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
     operations::{
@@ -46,7 +47,12 @@ pub async fn run() -> Result<Value> {
 
     let anchor_at = template.0.updated_at;
     let clock = Clock::Recorded(Arc::new(Mutex::new(anchor_at)));
-    let local = LocalApplication::open(Storage::open(bench_root.path())?, clock)?;
+    let local = LocalApplication::open(
+        Storage::open(bench_root.path())?,
+        clock,
+        MapAssetsConfig::default(),
+        None,
+    )?;
     let dataset = mta_bus_dataset()?;
     let anchor_stop = dataset
         .stops

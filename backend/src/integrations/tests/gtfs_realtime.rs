@@ -16,7 +16,7 @@ fn empty_feed() -> FeedFuture<'static> {
 #[tokio::test]
 async fn complete_empty_feeds_are_successful_snapshots() {
     let feeds = fetch_feeds(
-        Inputs::Live,
+        Inputs::Replay(&[]),
         vec![("trips", empty_feed()), ("positions", empty_feed())],
     )
     .await
@@ -30,7 +30,7 @@ async fn a_failed_required_feed_rejects_the_partial_collection() {
     for failed_label in ["trips", "positions"] {
         let failed: FeedFuture = Box::pin(async { anyhow::bail!("provider unavailable") });
         let feeds = vec![(failed_label, failed), ("other", empty_feed())];
-        let error = fetch_feeds(Inputs::Live, feeds).await.unwrap_err();
+        let error = fetch_feeds(Inputs::Replay(&[]), feeds).await.unwrap_err();
         assert!(error.to_string().contains(failed_label));
         assert!(format!("{error:#}").contains("provider unavailable"));
     }
@@ -40,7 +40,7 @@ async fn a_failed_required_feed_rejects_the_partial_collection() {
 async fn an_undecodable_required_feed_rejects_the_collection() {
     let invalid: FeedFuture = Box::pin(async { Ok(vec![0xff].into()) });
     let error = fetch_feeds(
-        Inputs::Live,
+        Inputs::Replay(&[]),
         vec![("trips", empty_feed()), ("positions", invalid)],
     )
     .await

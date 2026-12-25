@@ -4,6 +4,7 @@ use super::{BenchRoot, fixture_root, memory_kib};
 use anyhow::{Context, Result, ensure};
 use backend::{
     app::LocalApplication,
+    config::MapAssetsConfig,
     network::{dataset::NetworkDataset, expansion::expand_gtfs},
     source::Source,
     sources::njt_bus::{
@@ -64,7 +65,12 @@ pub async fn run() -> Result<Value> {
         .collect();
     let bench_root = BenchRoot::new("static-restart")?;
     let storage = Storage::open(bench_root.path())?;
-    let local = LocalApplication::open(storage.clone(), Clock::System)?;
+    let local = LocalApplication::open(
+        storage.clone(),
+        Clock::System,
+        MapAssetsConfig::default(),
+        None,
+    )?;
     let retained_dataset = dataset.clone();
 
     let start = Instant::now();
@@ -103,7 +109,7 @@ pub async fn run() -> Result<Value> {
 
     let start = Instant::now();
     let storage = Storage::open(bench_root.path())?;
-    let restart = LocalApplication::open(storage, Clock::System)?;
+    let restart = LocalApplication::open(storage, Clock::System, MapAssetsConfig::default(), None)?;
     let restart_ms = start.elapsed().as_secs_f64() * 1000.0;
     let restored = restart
         .network

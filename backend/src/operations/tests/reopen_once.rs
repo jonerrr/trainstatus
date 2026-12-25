@@ -97,6 +97,8 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     owner
@@ -193,6 +195,8 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -232,6 +236,8 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     owner
@@ -314,6 +320,8 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -348,6 +356,8 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     owner
@@ -395,6 +405,8 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     let service = recovered.load_service_blocking(source, at, None).unwrap();
@@ -431,6 +443,8 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
         Storage::open(&context.root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     let input = poll(crate::utils::clock::trunc_micros(Timestamp::now()));
@@ -452,7 +466,9 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
         OperationsOwner::open(
             Storage::open(&context.root).unwrap(),
             NetworkIndex::new(),
-            Clock::System
+            Clock::System,
+            None,
+            None,
         )
         .is_err()
     );
@@ -468,6 +484,8 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
         Storage::open(&context.root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     owner
@@ -487,7 +505,9 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
         OperationsOwner::open(
             Storage::open(&context.root).unwrap(),
             NetworkIndex::new(),
-            Clock::System
+            Clock::System,
+            None,
+            None,
         )
         .is_err()
     );
@@ -506,6 +526,8 @@ fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
         Storage::open(&context.root).unwrap(),
         NetworkIndex::new(),
         clock,
+        None,
+        None,
     )
     .unwrap();
     let at = now - jiff::SignedDuration::from_hours(4);

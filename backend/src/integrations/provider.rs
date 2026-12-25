@@ -12,6 +12,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::http;
+use crate::config::ProviderConfig;
 
 #[cfg(test)]
 #[path = "tests/provider.rs"]
@@ -245,43 +246,42 @@ impl From<reqwest::Error> for FetchError {
 /// Access to the provider inputs for one adapter call. Replay never builds requests.
 #[derive(Clone, Copy)]
 pub enum Inputs<'a> {
-    Live,
-    Record(&'a Capture),
+    Live(&'a ProviderConfig),
+    Record(&'a ProviderConfig, &'a Capture),
     Replay(&'a [CapturedResponse]),
 }
 
-impl Inputs<'_> {
-    pub fn is_replay(self) -> bool {
-        matches!(self, Self::Replay(_))
+pub fn replay_bytes(responses: &[CapturedResponse], input: Input<'_>) -> Result<Bytes> {
+    // An authentication retry retains both attempts in capture order.
+    let captured = responses
+        .iter()
+        .rfind(|response| matches_input(response, input))
+        .with_context(|| format!("capture is missing {} {:?}", input.name, input.key))?;
+    match &captured.outcome {
+        ResponseOutcome::Body(bytes) | ResponseOutcome::Malformed(bytes) => Ok(bytes.clone()),
+        ResponseOutcome::Http(status) => Err(anyhow::Error::new(RecordedHttpStatus {
+            name: input.name.to_owned(),
+            status: *status,
+        })),
+        _ => anyhow::bail!("recorded {} request failed", input.name),
     }
+}
 
+impl<'a> Inputs<'a> {
     pub async fn bytes(
         self,
         input: Input<'_>,
-        request: impl FnOnce() -> reqwest::RequestBuilder,
+        request: impl FnOnce(&'a ProviderConfig) -> reqwest::RequestBuilder,
     ) -> Result<Bytes> {
-        if let Self::Replay(responses) = self {
-            // An authentication retry retains both attempts in capture order.
-            let captured = responses
-                .iter()
-                .rfind(|response| matches_input(response, input))
-                .with_context(|| format!("capture is missing {} {:?}", input.name, input.key))?;
-            return match &captured.outcome {
-                ResponseOutcome::Body(bytes) | ResponseOutcome::Malformed(bytes) => {
-                    Ok(bytes.clone())
-                }
-                ResponseOutcome::Http(status) => Err(anyhow::Error::new(RecordedHttpStatus {
-                    name: input.name.to_owned(),
-                    status: *status,
-                })),
-                _ => anyhow::bail!("recorded {} request failed", input.name),
-            };
-        }
-        let recording = match self {
-            Self::Record(capture) => capture.start(input).map(|index| (capture, index)),
-            _ => None,
+        let (providers, recording) = match self {
+            Self::Live(providers) => (providers, None),
+            Self::Record(providers, capture) => (
+                providers,
+                capture.start(input).map(|index| (capture, index)),
+            ),
+            Self::Replay(responses) => return replay_bytes(responses, input),
         };
-        let result = http::fetch(request(), |response| async move {
+        let result = http::fetch(request(providers), |response| async move {
             response.error_for_status()?.bytes().await
         })
         .await;
@@ -297,18 +297,20 @@ impl Inputs<'_> {
     pub async fn json<T: DeserializeOwned>(
         self,
         input: Input<'_>,
-        request: impl FnOnce() -> reqwest::RequestBuilder,
+        request: impl FnOnce(&'a ProviderConfig) -> reqwest::RequestBuilder,
     ) -> Result<T> {
-        if let Self::Replay(responses) = self {
-            let bytes = Self::Replay(responses).bytes(input, request).await?;
-            return Ok(serde_json::from_slice(&bytes)?);
-        }
-        let recording = match self {
-            Self::Record(capture) => capture.start(input).map(|index| (capture, index)),
-            _ => None,
+        let (providers, recording) = match self {
+            Self::Live(providers) => (providers, None),
+            Self::Record(providers, capture) => (
+                providers,
+                capture.start(input).map(|index| (capture, index)),
+            ),
+            Self::Replay(responses) => {
+                return Ok(serde_json::from_slice(&replay_bytes(responses, input)?)?);
+            }
         };
         let result = http::fetch_with(
-            request(),
+            request(providers),
             |response| async move {
                 let bytes = response
                     .error_for_status()
@@ -343,7 +345,7 @@ impl Inputs<'_> {
     }
 
     pub fn mark_malformed(self, input: Input<'_>) {
-        if let Self::Record(capture) = self
+        if let Self::Record(_, capture) = self
             && let Ok(captured) = capture.0.lock().unwrap().as_mut()
             && let Some(response) = captured
                 .responses

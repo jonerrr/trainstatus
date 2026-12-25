@@ -17,11 +17,10 @@ use axum::{ServiceExt, extract::Request};
 use backend::{
     alerts::gtfs::GtfsAlertSource,
     api::dto::{shapes::ShapesResponse, trajectories::Trajectories},
-    api_prefix,
     app::{LocalApplication, http_service},
+    config::{DEFAULT_API_PREFIX, MapAssetsConfig, prefixed_path},
     fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
-    prefixed_path,
     source::Source,
     sources::{
         mta_bus::{
@@ -402,14 +401,14 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
         current_alert_ids.insert(source.as_str().to_owned(), ids);
     }
 
-    let app = http_service(local.state);
+    let app = http_service(local.state, DEFAULT_API_PREFIX);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, ServiceExt::<Request>::into_make_service(app)).await;
     });
 
-    let prefix = prefixed_path(api_prefix(), "v1");
+    let prefix = prefixed_path(DEFAULT_API_PREFIX, "v1");
     let base = format!("http://{addr}{prefix}");
     let client = reqwest::Client::new();
     client
@@ -815,7 +814,7 @@ async fn alert_marker(local: &LocalApplication, source: Source) -> anyhow::Resul
 
 fn open_application(storage: Storage) -> anyhow::Result<LocalApplication> {
     let started = Instant::now();
-    let local = LocalApplication::open(storage, Clock::System)?;
+    let local = LocalApplication::open(storage, Clock::System, MapAssetsConfig::default(), None)?;
     eprintln!(
         "storage-smoke: owner_open_ms={}",
         started.elapsed().as_millis()

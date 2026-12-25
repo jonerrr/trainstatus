@@ -232,8 +232,12 @@ impl CaptureRuntime {
     }
 
     pub fn start(config_result: Result<CaptureConfig, (CaptureStateReason, String)>) -> Self {
-        let config = match config_result {
-            Ok(config) => config,
+        let (mode, dir, max_bytes) = match config_result {
+            Ok(CaptureConfig::Disabled) => return Self::disabled(),
+            Ok(CaptureConfig::Failures { dir, max_bytes }) => {
+                (CaptureMode::Failures, dir, max_bytes)
+            }
+            Ok(CaptureConfig::All { dir, max_bytes }) => (CaptureMode::All, dir, max_bytes),
             Err((reason, message)) => {
                 tracing::error!(
                     name: "trainstatus.capture.disabled",
@@ -247,14 +251,7 @@ impl CaptureRuntime {
                 };
             }
         };
-        if config.mode == CaptureMode::Off {
-            return Self::disabled();
-        }
-        let dir = config
-            .dir
-            .clone()
-            .expect("enabled capture config requires a directory");
-        let mut spool = match Spool::open(&dir, config.max_bytes) {
+        let mut spool = match Spool::open(&dir, max_bytes) {
             Ok(spool) => spool,
             Err(error) => {
                 let reason = if error.downcast_ref::<SpoolLockConflict>().is_some() {
@@ -264,14 +261,14 @@ impl CaptureRuntime {
                 };
                 tracing::error!(
                     name: "trainstatus.capture.disabled",
-                    mode = config.mode.as_str(),
+                    mode = mode.as_str(),
                     reason = reason.as_str(),
                     error = %format_args!("{error:#}"),
                     "capture disabled because spool could not be opened"
                 );
                 return Self {
                     active: None,
-                    telemetry: Arc::new(CaptureTelemetry::new(config.mode, reason)),
+                    telemetry: Arc::new(CaptureTelemetry::new(mode, reason)),
                 };
             }
         };
@@ -292,7 +289,7 @@ impl CaptureRuntime {
                 Record::SessionStarted {
                     id: session_id,
                     at: next_capture_at(spool.last_at(source), started_at),
-                    mode: config.mode,
+                    mode,
                     unclean_previous,
                 },
             ) {
@@ -303,22 +300,19 @@ impl CaptureRuntime {
                 };
                 tracing::error!(
                     name: "trainstatus.capture.disabled",
-                    mode = config.mode.as_str(),
+                    mode = mode.as_str(),
                     reason = reason.as_str(),
                     error = %format_args!("{error:#}"),
                     "capture disabled while starting session"
                 );
                 return Self {
                     active: None,
-                    telemetry: Arc::new(CaptureTelemetry::new(config.mode, reason)),
+                    telemetry: Arc::new(CaptureTelemetry::new(mode, reason)),
                 };
             }
         }
 
-        let telemetry = Arc::new(CaptureTelemetry::new(
-            config.mode,
-            CaptureStateReason::Active,
-        ));
+        let telemetry = Arc::new(CaptureTelemetry::new(mode, CaptureStateReason::Active));
         telemetry
             .disk_remaining_bytes
             .store(spool.remaining_bytes(), Ordering::Relaxed);
@@ -388,7 +382,7 @@ impl CaptureRuntime {
             Ok(_) => {
                 tracing::info!(
                     name: "trainstatus.capture.started",
-                    mode = config.mode.as_str(),
+                    mode = mode.as_str(),
                     dir = %dir.display(),
                     "integrated provider capture active"
                 );
@@ -400,7 +394,7 @@ impl CaptureRuntime {
             Err(error) => {
                 tracing::error!(
                     name: "trainstatus.capture.disabled",
-                    mode = config.mode.as_str(),
+                    mode = mode.as_str(),
                     reason = CaptureStateReason::WriterFault.as_str(),
                     error = %error,
                     "failed to spawn capture writer thread"
@@ -557,10 +551,10 @@ struct Attempt {
 }
 
 impl AttemptHandle {
-    pub fn inputs(&self) -> Inputs<'_> {
+    pub fn inputs<'a>(&'a self, providers: &'a crate::config::ProviderConfig) -> Inputs<'a> {
         match self.0.as_ref().map(|attempt| &attempt.payload) {
-            Some(AttemptPayload::Provider(capture)) => Inputs::Record(capture),
-            _ => Inputs::Live,
+            Some(AttemptPayload::Provider(capture)) => Inputs::Record(providers, capture),
+            _ => Inputs::Live(providers),
         }
     }
 

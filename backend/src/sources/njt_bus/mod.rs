@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+use crate::config::ProviderConfig;
 use crate::integrations::gtfs_realtime::FeedFuture;
 use crate::integrations::{
     http,
@@ -30,33 +31,27 @@ struct AuthResponse {
 static NJT_GTFS_TOKEN: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 
 /// Only live requests need an NJT token. Refresh the cached token when it expires.
-pub async fn token_for(inputs: Inputs<'_>) -> anyhow::Result<Option<String>> {
-    if inputs.is_replay() {
-        return Ok(None);
-    }
+async fn token_for(providers: &ProviderConfig) -> anyhow::Result<String> {
     let mutex = NJT_GTFS_TOKEN.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().await;
 
     if let Some((ref token, acquired_at)) = *guard
         && acquired_at.elapsed() < Duration::from_secs(23 * 60 * 60)
     {
-        return Ok(Some(token.clone()));
+        return Ok(token.clone());
     }
 
-    let token = authenticate()
+    let token = authenticate(providers)
         .await
         .context("NJT re-authentication failed")?;
     *guard = Some((token.clone(), Instant::now()));
-    Ok(Some(token))
+    Ok(token)
 }
 
-async fn authenticate() -> anyhow::Result<String> {
-    let username = std::env::var("NJT_USERNAME").context("NJT_USERNAME env var not set")?;
-    let password = std::env::var("NJT_PASSWORD").context("NJT_PASSWORD env var not set")?;
-
+async fn authenticate(providers: &ProviderConfig) -> anyhow::Result<String> {
     let form = reqwest::multipart::Form::new()
-        .text("username", username)
-        .text("password", password);
+        .text("username", providers.njt_username.clone())
+        .text("password", providers.njt_password.clone());
 
     let resp: AuthResponse = crate::integrations::http::fetch(
         crate::integrations::http::realtime()
@@ -74,9 +69,8 @@ pub fn njt_post_future<'a>(
     inputs: Inputs<'a>,
     name: &'static str,
     url: &'static str,
-    token: Option<String>,
 ) -> FeedFuture<'a> {
-    Box::pin(download(inputs, name, http::realtime(), url, token))
+    Box::pin(download(inputs, name, http::realtime(), url))
 }
 
 pub async fn download(
@@ -84,14 +78,19 @@ pub async fn download(
     name: &'static str,
     client: &reqwest::Client,
     url: &str,
-    token: Option<String>,
 ) -> anyhow::Result<bytes::Bytes> {
     let input = Input::new(name);
+    let providers = match inputs {
+        Inputs::Replay(responses) => {
+            return crate::integrations::provider::replay_bytes(responses, input);
+        }
+        Inputs::Live(providers) | Inputs::Record(providers, _) => providers,
+    };
+    let token = token_for(providers).await?;
     let result = inputs
-        .bytes(input, || post(client, url, token.clone()))
+        .bytes(input, |_| post(client, url, token.clone()))
         .await;
-    if !inputs.is_replay()
-        && let Err(error) = &result
+    if let Err(error) = &result
         && let Some(status) = error
             .downcast_ref::<reqwest::Error>()
             .and_then(reqwest::Error::status)
@@ -103,19 +102,18 @@ pub async fn download(
             .expect("authenticated request")
             .lock()
             .await;
-        if cached.as_ref().map(|(value, _)| value) == token.as_ref() {
+        if cached.as_ref().map(|(value, _)| value) == Some(&token) {
             *cached = None;
         }
         drop(cached);
-        let fresh = token_for(inputs).await?;
-        return inputs.bytes(input, || post(client, url, fresh)).await;
+        let fresh = token_for(providers).await?;
+        return inputs.bytes(input, |_| post(client, url, fresh)).await;
     }
     result
 }
 
-fn post(client: &reqwest::Client, url: &str, token: Option<String>) -> reqwest::RequestBuilder {
-    let form = reqwest::multipart::Form::new()
-        .text("token", token.expect("live NJT request requires a token"));
+fn post(client: &reqwest::Client, url: &str, token: String) -> reqwest::RequestBuilder {
+    let form = reqwest::multipart::Form::new().text("token", token);
     client.post(url).multipart(form)
 }
 

@@ -1,7 +1,7 @@
 use crate::operations::engine::RealtimeEngine;
 use crate::operations::ingestor::OperationsIngestor;
 use crate::operations::live::LiveSnapshots;
-use crate::recording::{policy::CaptureConfig, runtime::CaptureRuntime};
+use crate::recording::runtime::CaptureRuntime;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
 use crate::{AppState, alerts, network};
@@ -16,7 +16,6 @@ use axum::{
 use http::StatusCode;
 use std::{
     convert::Infallible,
-    env::var,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -30,12 +29,11 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_scalar::{Scalar, Servable};
 
 /// Production HTTP assembly, shared by the binary and wire verification.
-pub fn http_service(state: AppState) -> NormalizePath<axum::Router> {
-    let api_prefix = crate::api_prefix();
-    let api_v1_prefix = crate::prefixed_path(api_prefix, "v1");
-    let map_prefix = crate::prefixed_path(api_prefix, "map");
-    let docs_path = crate::prefixed_path(api_prefix, "docs");
-    let openapi_path = crate::prefixed_path(api_prefix, "openapi.json");
+pub fn http_service(state: AppState, api_prefix: &str) -> NormalizePath<axum::Router> {
+    let api_v1_prefix = crate::config::prefixed_path(api_prefix, "v1");
+    let map_prefix = crate::config::prefixed_path(api_prefix, "map");
+    let docs_path = crate::config::prefixed_path(api_prefix, "docs");
+    let openapi_path = crate::config::prefixed_path(api_prefix, "openapi.json");
     let map_assets = state.map_assets.clone();
     let (router, api) = OpenApiRouter::with_openapi(crate::api::ApiDoc::openapi())
         .nest(&api_v1_prefix, crate::api::router(state))
@@ -169,12 +167,22 @@ pub struct LocalApplication {
 }
 
 impl LocalApplication {
-    pub fn open(storage: Storage, clock: Clock) -> anyhow::Result<Self> {
+    pub fn open(
+        storage: Storage,
+        clock: Clock,
+        map_assets: crate::config::MapAssetsConfig,
+        archive: Option<crate::operations::cold::ArchiveConfig>,
+    ) -> anyhow::Result<Self> {
         let live = LiveSnapshots::default();
         let index = network::index::NetworkIndex::new();
         let network = network::store::Network::new(storage.clone(), index.clone(), clock.clone())?;
-        let ingestor =
-            OperationsIngestor::new(storage.clone(), live.clone(), index.clone(), clock.clone())?;
+        let ingestor = OperationsIngestor::new(
+            storage.clone(),
+            live.clone(),
+            index.clone(),
+            clock.clone(),
+            archive,
+        )?;
         let history = ingestor.history();
         let alerts = alerts::store::Alerts::new(storage.clone(), index.clone(), clock)?;
         let trajectories =
@@ -193,7 +201,7 @@ impl LocalApplication {
                 network: network::catalog::CatalogReader::new(index),
                 operations,
                 trajectories,
-                map_assets: crate::MapAssetsConfig::from_env(),
+                map_assets,
                 history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
                 history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
             },
@@ -203,19 +211,28 @@ impl LocalApplication {
     }
 }
 
-pub async fn build() -> anyhow::Result<Application> {
-    let directory = var("TRAINSTATUS_DATA_DIR").unwrap_or_else(|_| "data".into());
-    let capture = CaptureRuntime::start(CaptureConfig::from_env(std::path::Path::new(&directory)));
+pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Application> {
+    let capture = CaptureRuntime::start(config.capture);
     crate::telemetry::metrics::register_capture(capture.telemetry());
+    let providers = Arc::new(config.providers);
     let clock = Clock::System;
+    let has_archive = config.archive.is_some();
     let local = LocalApplication::open(
-        Storage::open(&directory).context("Failed to open local transit storage")?,
+        Storage::open(&config.data_dir).context("Failed to open local transit storage")?,
         clock.clone(),
+        config.map_assets,
+        config.archive,
     )?;
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let network_index = local.network.network_index();
-    let static_controller =
-        network::controller::run(&local.network, &clock, &capture, stop_rx.clone()).await;
+    let static_controller = network::controller::run(
+        &local.network,
+        &clock,
+        &capture,
+        providers.clone(),
+        stop_rx.clone(),
+    )
+    .await;
     let mut workers = Vec::new();
     if capture.is_active() {
         for source in crate::source::Source::ALL {
@@ -247,12 +264,55 @@ pub async fn build() -> anyhow::Result<Application> {
             }
         }
     }
+    if has_archive {
+        let ingestor = local.ingestor.clone();
+        let mut stop = stop_rx.clone();
+        workers.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|v| *v) => break,
+                    _ = interval.tick() => {}
+                }
+                let ingestor = ingestor.clone();
+                match tokio::task::spawn_blocking(move || ingestor.run_archive_maintenance()).await
+                {
+                    Ok(Ok(moved)) => {
+                        if moved > 0 {
+                            tracing::info!(
+                                name = "trainstatus.archive.maintenance",
+                                moved,
+                                "cold archive maintenance finished"
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            name = "trainstatus.archive.maintenance_failed",
+                            error = %format_args!("{error:#}"),
+                            "cold archive maintenance failed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            name = "trainstatus.archive.maintenance_failed",
+                            error = %error,
+                            "cold archive maintenance task failed"
+                        );
+                    }
+                }
+            }
+        }));
+    }
     workers.extend(
         RealtimeEngine::new(
             local.ingestor,
             static_controller.clone(),
             local.state.trajectories.clone(),
             capture.clone(),
+            providers.clone(),
         )
         .run(stop_rx.clone())
         .await,
@@ -263,6 +323,7 @@ pub async fn build() -> anyhow::Result<Application> {
             &clock,
             &network_index,
             &capture,
+            providers,
             stop_rx,
         )
         .await,

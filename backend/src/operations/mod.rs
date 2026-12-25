@@ -1,6 +1,7 @@
 pub mod active;
 pub mod archive;
 pub mod checkpoint;
+pub mod cold;
 pub mod compact;
 pub mod engine;
 pub mod history;

@@ -16,37 +16,44 @@ async fn capture_retains_raw_and_malformed_input_and_excludes_http_error_body() 
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let capture = Capture::default();
-    let inputs = Inputs::Record(&capture);
+    let providers = ProviderConfig::for_test();
+    let inputs = Inputs::Record(&providers, &capture);
     let request = |path| http::realtime().get(format!("http://{addr}/{path}"));
     let parsed: serde_json::Value = inputs
-        .json(Input::new("trips"), || request("raw"))
+        .json(Input::new("trips"), |config| {
+            assert!(std::ptr::eq(config, &providers));
+            request("raw")
+        })
         .await
         .unwrap();
     assert_eq!(parsed["trips"], serde_json::json!([]));
     assert_eq!(
-        Inputs::Live
-            .json::<serde_json::Value>(Input::new("trips"), || request("raw"))
+        Inputs::Live(&providers)
+            .json::<serde_json::Value>(Input::new("trips"), |config| {
+                assert!(std::ptr::eq(config, &providers));
+                request("raw")
+            })
             .await
             .unwrap(),
         parsed
     );
     assert!(
         inputs
-            .json::<serde_json::Value>(Input::keyed("bad", "agency"), || request("bad"))
+            .json::<serde_json::Value>(Input::keyed("bad", "agency"), |_| request("bad"))
             .await
             .unwrap_err()
             .is::<serde_json::Error>()
     );
     assert!(
         inputs
-            .bytes(Input::new("alerts"), || request("unavailable"))
+            .bytes(Input::new("alerts"), |_| request("unavailable"))
             .await
             .is_err()
     );
     // JSON path enforces error_for_status unconditionally and never buffers HTTP error pages.
     assert!(
         inputs
-            .json::<serde_json::Value>(Input::new("infra_err"), || request("unavailable"))
+            .json::<serde_json::Value>(Input::new("infra_err"), |_| request("unavailable"))
             .await
             .is_err()
     );
@@ -66,7 +73,7 @@ async fn capture_retains_raw_and_malformed_input_and_excludes_http_error_body() 
     assert!(matches!(&responses[3].outcome, ResponseOutcome::Http(503)));
 
     let replay = Inputs::Replay(responses);
-    let no_request = || panic!("replay resolved a live request");
+    let no_request = |_: &ProviderConfig| panic!("replay resolved a live request");
     assert_eq!(
         replay
             .json::<serde_json::Value>(Input::new("trips"), no_request)

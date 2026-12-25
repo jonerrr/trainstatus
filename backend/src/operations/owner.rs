@@ -5,11 +5,12 @@ use super::active::{
     materialize_run, prepare_poll, prune_stale_positions, runs_for_window, stop_times_for,
 };
 use super::archive::{
-    ArchiveBatch, ArchiveProjection, ArchiveStore, archived_path, build_dictionary,
+    ArchiveBatch, ArchiveProjection, ArchiveStore, PartitionBounds, archived_path, build_dictionary,
 };
 use super::checkpoint;
+use super::cold::{ArchiveConfig, ColdArchiveStore, native_shapes_dir};
 use super::history::{ObservationSample, RetainedGeometry, RetainedService, RetainedTrajectories};
-use super::identity::{RunId, partition_key};
+use super::identity::{RunId, partition_key, service_date};
 use super::ingestor::SourceSnapshot;
 use super::live::LiveSnapshots;
 use super::samples::SampleStore;
@@ -33,7 +34,7 @@ use std::thread::JoinHandle;
 pub struct StaticReferenceMissing {
     pub source: Source,
     pub detail: String,
-    pub snapshot: Option<Box<CollectedSnapshot>>,
+    pub snapshot: CollectedSnapshot,
 }
 
 impl std::fmt::Debug for StaticReferenceMissing {
@@ -120,9 +121,30 @@ impl SourceWriter {
         revision: Arc<NetworkRevision>,
     ) -> anyhow::Result<Arc<SourceSnapshot>> {
         let source = self.source;
+        self.archive.reconcile_publication()?;
+        let mut snapshot = snapshot;
+        if self.archive.has_cold_days() {
+            let before = snapshot.trips.len() + snapshot.positions.len();
+            snapshot
+                .trips
+                .retain(|(trip, _)| !self.archive.is_cold(trip.partition_date));
+            snapshot.positions.retain(|position| {
+                position
+                    .trip_id
+                    .is_none_or(|run| !self.archive.is_cold(run.partition_date))
+            });
+            let discarded = before - snapshot.trips.len() - snapshot.positions.len();
+            if discarded > 0 {
+                tracing::warn!(
+                    trainstatus.source = source.as_str(),
+                    discarded,
+                    "ignored updates for immutable cold partitions"
+                );
+            }
+        }
         let CollectedSnapshot {
             trips, positions, ..
-        } = snapshot;
+        } = ensure_static_references(source, snapshot, &revision)?;
         if (self.maintenance_blocked
             || self.frames_since_checkpoint >= MAX_JOURNAL_FRAMES_WITHOUT_CHECKPOINT)
             && let Err(error) = maintain(self, hot, &revision, true)
@@ -249,6 +271,12 @@ enum WriterRequest {
         span: tracing::Span,
         reply: CommitReply,
     },
+    Handoff {
+        date: Date,
+        expected: PartitionBounds,
+        cold: PartitionBounds,
+        reply: mpsc::SyncSender<anyhow::Result<bool>>,
+    },
     #[cfg(test)]
     Inspect(InspectFn),
 }
@@ -269,25 +297,15 @@ impl Drop for SourceHandle {
     }
 }
 
+#[derive(Clone)]
 pub struct OperationsOwner {
     clock: Clock,
     network_index: NetworkIndex,
+    cold: Option<ColdArchiveStore>,
     // Declared before `_storage` so writer threads exit before the root lock is released.
     sources: Arc<[SourceHandle; Source::ALL.len()]>,
     unhealthy: Arc<[AtomicBool; Source::ALL.len()]>,
     _storage: Storage,
-}
-
-impl Clone for OperationsOwner {
-    fn clone(&self) -> Self {
-        Self {
-            clock: self.clock.clone(),
-            network_index: self.network_index.clone(),
-            sources: Arc::clone(&self.sources),
-            unhealthy: Arc::clone(&self.unhealthy),
-            _storage: self._storage.clone(),
-        }
-    }
 }
 
 impl OperationsOwner {
@@ -295,23 +313,24 @@ impl OperationsOwner {
         storage: Storage,
         network_index: NetworkIndex,
         clock: Clock,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_live(storage, network_index, clock, None)
-    }
-
-    pub fn open_with_live(
-        storage: Storage,
-        network_index: NetworkIndex,
-        clock: Clock,
         live_snapshots: Option<LiveSnapshots>,
+        archive_config: Option<ArchiveConfig>,
     ) -> anyhow::Result<Arc<Self>> {
         let root = storage.directory("operations")?;
+        let cold = archive_config.map(ColdArchiveStore::open).transpose()?;
         let unhealthy: Arc<[AtomicBool; Source::ALL.len()]> =
             Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
         let mut handles = Vec::with_capacity(Source::ALL.len());
         for source in Source::ALL {
-            let assets = ShapeAssets::open(&storage, source)?;
+            let mut assets = ShapeAssets::open(&storage, source)?;
+            if let Some(cold) = &cold {
+                assets = assets.with_fallback(native_shapes_dir(cold.root(), source));
+            }
             let (active, mut writer) = open_source_writer(source, &root, assets.clone(), &clock)?;
+            anyhow::ensure!(
+                cold.is_some() || !writer.archive.has_cold_days(),
+                "TRAINSTATUS_ARCHIVE_DIR required for {source} history"
+            );
             writer.live_snapshots = live_snapshots.clone();
             writer.unhealthy = Arc::clone(&unhealthy);
             let hot = Arc::new(RwLock::new(HotReadState {
@@ -335,6 +354,32 @@ impl OperationsOwner {
                                 let result = writer.handle_commit(&thread_hot, snapshot, revision);
                                 reply.send(result);
                             }
+                            WriterRequest::Handoff {
+                                date,
+                                expected,
+                                cold,
+                                reply,
+                            } => {
+                                let active = thread_hot
+                                    .read()
+                                    .expect("operations hot read lock")
+                                    .active
+                                    .run_summaries()
+                                    .any(|run| run.partition_date == date);
+                                // Failed checkpoints may still replay the partition into active state.
+                                let result = if active || writer.maintenance_failures != 0 {
+                                    Ok(false)
+                                } else {
+                                    writer.archive.handoff(date, &expected, cold)
+                                };
+                                if result.is_ok() {
+                                    thread_hot
+                                        .write()
+                                        .expect("operations hot write lock")
+                                        .archive = writer.archive.clone();
+                                }
+                                let _ = reply.send(result);
+                            }
                             #[cfg(test)]
                             WriterRequest::Inspect(func) => {
                                 func(&mut writer, &thread_hot);
@@ -354,10 +399,63 @@ impl OperationsOwner {
         Ok(Arc::new(Self {
             clock,
             network_index,
+            cold,
             sources,
             unhealthy,
             _storage: storage,
         }))
+    }
+
+    pub fn run_archive_maintenance(&self) -> anyhow::Result<usize> {
+        let Some(cold) = &self.cold else {
+            return Ok(0);
+        };
+        let _maintenance = cold.maintenance.lock().unwrap();
+        let mut moved = 0;
+        for source in Source::ALL {
+            let cutoff = service_date(source, self.clock.now())
+                .checked_sub(jiff::ToSpan::days(i64::from(cold.hot_retention_days)))?;
+            let handle = &self.sources[source.index()];
+            let (archive, active) = {
+                let guard = handle.hot.read().expect("operations hot read lock");
+                let active: HashSet<Date> = guard
+                    .active
+                    .run_summaries()
+                    .map(|run| run.partition_date)
+                    .collect();
+                (guard.archive.clone(), active)
+            };
+            for date in archive.partition_dates() {
+                if date > cutoff || active.contains(&date) {
+                    continue;
+                }
+                let bounds = cold.seal_day(&archive, source, date, &handle.assets)?;
+                let (reply, result) = mpsc::sync_channel(1);
+                handle
+                    .tx
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .context("operations writer closed")?
+                    .send(WriterRequest::Handoff {
+                        date,
+                        expected: archive.partition(date)?.clone(),
+                        cold: bounds,
+                        reply,
+                    })
+                    .map_err(|_| anyhow::anyhow!("operations writer stopped for {source}"))?;
+                if result
+                    .recv()
+                    .context("operations writer dropped handoff reply")??
+                {
+                    moved += 1;
+                    if let Some(metrics) = crate::telemetry::metrics::metrics() {
+                        metrics.record_archive_pruned(source, 1);
+                    }
+                }
+            }
+        }
+        Ok(moved)
     }
 
     pub fn unhealthy_flags(&self) -> Arc<[AtomicBool; Source::ALL.len()]> {
@@ -389,7 +487,6 @@ impl OperationsOwner {
             revision.source == source,
             "Pinned network belongs to another source"
         );
-        let snapshot = ensure_static_references(source, snapshot, &revision)?;
         Ok((source, revision, snapshot))
     }
 
@@ -510,11 +607,22 @@ impl OperationsOwner {
                 anchors.insert(id, sample);
             }
         }
-        let (archived_trips, archived_stops, _) =
+        let (mut archived_trips, mut archived_stops, _) =
             archive.query_service(at, routes, &hot_run_ids, ArchiveProjection::Passenger)?;
         let archived_anchors = archive.observation_anchors(at, &archived_trips)?;
         for (id, sample) in archived_anchors {
             anchors.entry(id).or_insert(sample);
+        }
+        if let Some(cold) = &self.cold {
+            for date in archive.cold_dates(at) {
+                let day = cold.day(&archive, source, date)?;
+                let (cold_trips, cold_stops, _) =
+                    day.query_service(at, routes, &HashSet::new(), ArchiveProjection::Passenger)?;
+                let cold_anchors = day.observation_anchors(at, &cold_trips)?;
+                anchors.extend(cold_anchors);
+                archived_trips.extend(cold_trips);
+                archived_stops.extend(cold_stops);
+            }
         }
         merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
         Ok(RetainedService {
@@ -564,9 +672,26 @@ impl OperationsOwner {
                 anchors.insert(id, sample);
             }
         }
-        let (archived_trips, archived_stops, dictionary) =
+        let (mut archived_trips, mut archived_stops, mut dictionary) =
             archive.query_service(at, None, &hot_run_ids, ArchiveProjection::Trajectory)?;
-        let archived_anchors = archive.gps_anchors(at, &archived_trips)?;
+        let mut archived_anchors = archive.gps_anchors(at, &archived_trips)?;
+        if let Some(cold) = &self.cold {
+            for date in archive.cold_dates(at) {
+                let day = cold.day(&archive, source, date)?;
+                let (cold_trips, cold_stops, cold_dict) =
+                    day.query_service(at, None, &HashSet::new(), ArchiveProjection::Trajectory)?;
+                let cold_anchors = day.gps_anchors(at, &cold_trips)?;
+                archived_anchors.extend(cold_anchors);
+                for (id, color) in cold_dict.routes {
+                    dictionary.routes.entry(id).or_insert(color);
+                }
+                for (id, stop) in cold_dict.stops {
+                    dictionary.stops.entry(id).or_insert(stop);
+                }
+                archived_trips.extend(cold_trips);
+                archived_stops.extend(cold_stops);
+            }
+        }
         merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
         let service = RetainedService {
             trips,
@@ -657,9 +782,20 @@ impl OperationsOwner {
         if hot_run.is_some() {
             return Ok(Vec::new());
         }
+        let day;
+        let store = if archive.is_cold(partition_date) {
+            day = self.cold.as_ref().context("cold archive disabled")?.day(
+                &archive,
+                source,
+                partition_date,
+            )?;
+            day.as_ref()
+        } else {
+            &archive
+        };
         match window {
-            Some((start, end)) => archive.load_run_samples(run_id, partition_date, start, end),
-            None => archive.load_all_run_samples(run_id, partition_date),
+            Some((start, end)) => store.load_run_samples(run_id, partition_date, start, end),
+            None => store.load_all_run_samples(run_id, partition_date),
         }
     }
 }
@@ -698,7 +834,7 @@ fn ensure_static_references(
         return Err(anyhow::Error::new(StaticReferenceMissing {
             source,
             detail,
-            snapshot: Some(Box::new(snapshot)),
+            snapshot,
         }));
     }
     Ok(snapshot)
@@ -1002,23 +1138,9 @@ fn merge_service(
     archived_trips: Vec<TripRun>,
     archived_stops: Vec<StopVisit>,
 ) {
-    let active_ids: std::collections::HashSet<_> = trips.iter().map(|t| t.id).collect();
-    for trip in archived_trips {
-        if !active_ids.contains(&trip.id) {
-            trips.push(trip);
-        }
-    }
+    trips.extend(archived_trips);
     trips.sort_by_key(|t| t.id);
-    let stop_ids: std::collections::HashSet<_> = stop_times
-        .iter()
-        .map(|s| (s.trip_id, s.stop_sequence))
-        .collect();
-    for stop in archived_stops {
-        let key = (stop.trip_id, stop.stop_sequence);
-        if !stop_ids.contains(&key) {
-            stop_times.push(stop);
-        }
-    }
+    stop_times.extend(archived_stops);
     stop_times.sort_by_key(|v| (v.trip_id, v.stop_sequence));
 }
 
@@ -1088,3 +1210,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/reopen_once.rs"]
 mod reopen_once;
+
+#[cfg(test)]
+#[path = "tests/cold_archive.rs"]
+mod cold_archive;

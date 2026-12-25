@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub async fn fetch_vehicles(
     inputs: Inputs<'_>,
     agency: &str,
-    request: impl FnOnce() -> reqwest::RequestBuilder,
+    request: impl FnOnce(&crate::config::ProviderConfig) -> reqwest::RequestBuilder,
 ) -> anyhow::Result<Vec<VehicleStatus>> {
     let res: Response = inputs
         .json(Input::keyed("oba_vehicles", agency), request)

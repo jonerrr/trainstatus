@@ -174,14 +174,12 @@ impl RecordedPoll {
             }
             StreamKind::Realtime => {
                 let revision = revision.context("static import did not publish a revision")?;
-                let snapshot =
-                    sources::collect_realtime(self.source, provider, revision.clone()).await;
-                let mut snapshot = match snapshot {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => return Ok(Decoded::Rejected(error)),
-                };
-                snapshot.network_revision = Some(revision);
-                Ok(Decoded::Realtime(snapshot))
+                Ok(
+                    match sources::collect_realtime(self.source, provider, revision).await {
+                        Ok(snapshot) => Decoded::Realtime(snapshot),
+                        Err(error) => Decoded::Rejected(error),
+                    },
+                )
             }
         }
     }

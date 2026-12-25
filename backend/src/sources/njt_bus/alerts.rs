@@ -1,4 +1,4 @@
-use super::{NJT_ALERTS_URL, njt_post_future, token_for};
+use super::{NJT_ALERTS_URL, njt_post_future};
 use crate::alerts::{
     gtfs::{GtfsAlertSource, active_periods},
     types::{
@@ -26,14 +26,9 @@ impl GtfsAlertSource for NjtBusAlerts {
     }
 
     async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
-        let token = token_for(inputs).await?;
-
         gtfs_realtime::fetch_feeds(
             inputs,
-            vec![(
-                ALERTS,
-                njt_post_future(inputs, ALERTS, NJT_ALERTS_URL, token),
-            )],
+            vec![(ALERTS, njt_post_future(inputs, ALERTS, NJT_ALERTS_URL))],
         )
         .await
     }

@@ -1,5 +1,6 @@
 use backend::alerts::store::Alerts;
 use backend::app::LocalApplication;
+use backend::config::MapAssetsConfig;
 use backend::network::{catalog::CatalogReader, index::NetworkIndex, store::Network};
 use backend::operations::{ingestor::OperationsIngestor, live::LiveSnapshots};
 use backend::storage::store::Storage;
@@ -26,6 +27,7 @@ pub fn test_owners(storage: Storage, clock: Clock) -> TestOwners {
         live_snapshots.clone(),
         index.clone(),
         clock.clone(),
+        None,
     )
     .expect("operations ingestor");
     let alerts = Alerts::new(storage.clone(), index, clock).expect("alerts owner");
@@ -40,5 +42,6 @@ pub fn test_owners(storage: Storage, clock: Clock) -> TestOwners {
 }
 
 pub fn local_application(storage: Storage) -> LocalApplication {
-    LocalApplication::open(storage, Clock::System).expect("local application")
+    LocalApplication::open(storage, Clock::System, MapAssetsConfig::default(), None)
+        .expect("local application")
 }

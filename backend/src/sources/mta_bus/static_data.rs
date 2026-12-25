@@ -11,7 +11,6 @@ use crate::integrations::{
     http,
     provider::{Input, Inputs},
 };
-use crate::mta_oba_api_key;
 use crate::network::types::route::MtaBusDirection;
 use crate::network::types::route::MtaBusRouteData;
 use crate::network::types::route::Route;
@@ -519,9 +518,9 @@ async fn fetch_oba<T: DeserializeOwned>(
         .push(method)
         .push(&format!("{id}.json"));
     let response: ObaResponse<T> = inputs
-        .json(Input::keyed(method, id), || {
+        .json(Input::keyed(method, id), |providers| {
             http::static_data().get(url).query(&[
-                ("key", mta_oba_api_key()),
+                ("key", providers.mta_oba_api_key.as_str()),
                 ("version", "2"),
                 ("includePolylines", "false"),
             ])
@@ -557,7 +556,7 @@ async fn fetch_oba_static(inputs: Inputs<'_>) -> anyhow::Result<ObaStaticData> {
 
 async fn fetch_infrastructure(inputs: Inputs<'_>) -> anyhow::Result<HeliumBusInfrastructure> {
     inputs
-        .json(Input::new("infrastructure"), || {
+        .json(Input::new("infrastructure"), |_| {
             http::static_data().get(BUS_INFRASTRUCTURE_URL)
         })
         .await

@@ -14,6 +14,8 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     let source = Source::NjtBus;
@@ -83,6 +85,8 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         Storage::open(&root).unwrap(),
         NetworkIndex::new(),
         Clock::System,
+        None,
+        None,
     )
     .unwrap();
     reopened.with_writer(source, |_writer, hot| {

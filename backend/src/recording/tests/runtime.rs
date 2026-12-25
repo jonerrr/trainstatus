@@ -129,16 +129,15 @@ fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
 fn off_mode_creates_no_spool_and_lock_conflict_disables_capture_only() {
     let base = super::super::tests::TempDir::new("lock");
     let missing = base.0.join("should-not-exist");
-    let off = CaptureRuntime::start(Ok(CaptureConfig::disabled()));
+    let off = CaptureRuntime::start(Ok(CaptureConfig::Disabled));
     assert!(!off.is_active());
     assert_eq!(off.telemetry().reason(), CaptureStateReason::Off);
     assert!(!missing.exists());
 
     let spool_dir = base.0.join("spool");
     let _holder = Spool::open(&spool_dir, 64 * 1024 * 1024).unwrap();
-    let conflicted = CaptureRuntime::start(Ok(CaptureConfig {
-        mode: CaptureMode::All,
-        dir: Some(spool_dir),
+    let conflicted = CaptureRuntime::start(Ok(CaptureConfig::All {
+        dir: spool_dir,
         max_bytes: 64 * 1024 * 1024,
     }));
     assert!(!conflicted.is_active());
@@ -151,15 +150,13 @@ fn off_mode_creates_no_spool_and_lock_conflict_disables_capture_only() {
 #[test]
 fn budget_exhaustion_disables_capture_without_panicking() {
     let dir = super::super::tests::TempDir::new("budget");
-    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
-        mode: CaptureMode::All,
-        dir: Some(dir.0.clone()),
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig::All {
+        dir: dir.0.clone(),
         max_bytes: 700,
     }));
     // Trigger writes exceeding the effective budget (90% of 700 bytes).
     for _ in 0..4 {
         let handle = runtime.begin_attempt(Source::MtaSubway, StreamKind::Realtime, None);
-        let _ = handle.inputs();
         handle.finish_err(Some(FailureStage::Persist));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -175,9 +172,8 @@ fn budget_exhaustion_disables_capture_without_panicking() {
 #[tokio::test]
 async fn writer_fault_releases_queued_binding_check() {
     let dir = super::super::tests::TempDir::new("binding-check-fault");
-    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
-        mode: CaptureMode::All,
-        dir: Some(dir.0.clone()),
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig::All {
+        dir: dir.0.clone(),
         max_bytes: 700,
     }));
     assert!(runtime.is_active());
@@ -231,9 +227,8 @@ async fn writer_fault_releases_queued_binding_check() {
 #[tokio::test]
 async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
     let dir = super::super::tests::TempDir::new("static-staging");
-    let runtime = CaptureRuntime::start(Ok(CaptureConfig {
-        mode: CaptureMode::All,
-        dir: Some(dir.0.clone()),
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig::All {
+        dir: dir.0.clone(),
         max_bytes: 64 * 1024 * 1024,
     }));
     assert!(runtime.is_active());
@@ -249,20 +244,25 @@ async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
         state ^= state << 17;
         big.extend_from_slice(&state.to_le_bytes());
     }
+    let providers = crate::config::ProviderConfig::for_test();
     let record_body = |inputs: Inputs<'_>, name: &'static str, body: bytes::Bytes| {
-        let Inputs::Record(capture) = inputs else {
+        let Inputs::Record(_, capture) = inputs else {
             panic!("expected recording inputs");
         };
         capture.record_body(crate::integrations::provider::Input::new(name), &body);
     };
 
     let static_handle = runtime.begin_attempt(Source::MtaBus, StreamKind::Static, None);
-    record_body(static_handle.inputs(), "gtfs", bytes::Bytes::from(big));
+    record_body(
+        static_handle.inputs(&providers),
+        "gtfs",
+        bytes::Bytes::from(big),
+    );
     static_handle.finish_static_success(rev_id, imported_at, imported_at);
 
     let bus_rt = runtime.begin_attempt(Source::MtaBus, StreamKind::Realtime, Some(rev_id));
     record_body(
-        bus_rt.inputs(),
+        bus_rt.inputs(&providers),
         "mta_bus-trips",
         bytes::Bytes::from_static(b"bus"),
     );
@@ -270,7 +270,7 @@ async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
 
     let subway_rt = runtime.begin_attempt(Source::MtaSubway, StreamKind::Realtime, None);
     record_body(
-        subway_rt.inputs(),
+        subway_rt.inputs(&providers),
         "subway",
         bytes::Bytes::from_static(b"sub"),
     );

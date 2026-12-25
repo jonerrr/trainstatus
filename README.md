@@ -86,9 +86,9 @@ Local mise tasks use [fnox](https://fnox.jdx.dev/) through [mise's secrets integ
 ```toml
 [secrets]
 MTA_API_URL = { default = "https://your-mta-api-host" }
-MTA_OBA_API_KEY = { default = "your-bustime-api-key" }
-NJT_USERNAME = { default = "your-njt-username" }
-NJT_PASSWORD = { default = "your-njt-password" }
+TRAINSTATUS_MTA_OBA_API_KEY = { default = "your-bustime-api-key" }
+TRAINSTATUS_NJT_USERNAME = { default = "your-njt-username" }
+TRAINSTATUS_NJT_PASSWORD = { default = "your-njt-password" }
 ```
 
 These `default` values are stored in plaintext. You can instead configure an [fnox provider](https://fnox.jdx.dev/) in the same local file for encrypted values or password-manager references.

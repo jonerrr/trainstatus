@@ -3,10 +3,10 @@ use super::{
     index::NetworkIndex,
     store::{Network, StaticValidationFailed},
 };
-use crate::integrations::provider::Inputs;
+use crate::config::ProviderConfig;
 use crate::recording::{
     format::{FailureStage, StreamKind},
-    runtime::CaptureRuntime,
+    runtime::{AttemptHandle, CaptureRuntime},
 };
 use crate::source::Source;
 use crate::telemetry::{Operation, operation, operation_error_type};
@@ -18,7 +18,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 pub type StaticCollectFn = Arc<
-    dyn for<'a> Fn(Inputs<'a>, &'a Clock) -> BoxFuture<'a, anyhow::Result<NetworkDataset>>
+    dyn for<'a> Fn(&'a AttemptHandle, &'a Clock) -> BoxFuture<'a, anyhow::Result<NetworkDataset>>
         + Send
         + Sync,
 >;
@@ -116,13 +116,18 @@ pub async fn run(
     network: &Network,
     clock: &Clock,
     capture: &CaptureRuntime,
+    providers: Arc<ProviderConfig>,
     stop: watch::Receiver<bool>,
 ) -> NetworkController {
     let collectors = Source::ALL
         .into_iter()
         .map(|source| {
-            let collect: StaticCollectFn = Arc::new(move |inputs, clock| {
-                Box::pin(crate::sources::collect_static(source, inputs, clock))
+            let providers = providers.clone();
+            let collect: StaticCollectFn = Arc::new(move |handle, clock| {
+                let providers = providers.clone();
+                Box::pin(async move {
+                    crate::sources::collect_static(source, handle.inputs(&providers), clock).await
+                })
             });
             (source, collect)
         })
@@ -170,7 +175,7 @@ async fn import_with_capture(
     capture: &CaptureRuntime,
 ) -> anyhow::Result<()> {
     let handle = capture.begin_attempt(source, StreamKind::Static, None);
-    let dataset = match collect(handle.inputs(), clock).await {
+    let dataset = match collect(&handle, clock).await {
         Ok(dataset) => dataset,
         Err(error) => {
             handle.finish_err(None);
