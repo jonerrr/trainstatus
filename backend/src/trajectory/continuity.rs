@@ -1,4 +1,7 @@
-use super::types::TrajectoryConfig;
+use super::{
+    interpolation::{evaluate_motion, hermite, validate_motion},
+    types::TrajectoryConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuityDiscardReason {
@@ -112,7 +115,6 @@ pub fn reconcile(
     config: &TrajectoryConfig,
     now: f64,
 ) -> (Vec<super::types::MotionInterval>, ContinuityStats) {
-    use super::interpolation::{evaluate_motion, hermite, validate_motion};
     let mut stats = ContinuityStats::default();
     let old = evaluate_motion(&previous.motion, now);
     let new = evaluate_motion(&motion, now);

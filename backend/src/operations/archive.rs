@@ -4,6 +4,7 @@ use super::active::{ArchivedRun, RetainedDictionary};
 use super::history::{GpsSample, ObservationSample};
 use super::identity::{RunId, partition_key};
 use super::samples::{SampleRoot, SampleStore, SourceSampleSeries};
+use crate::network::types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData};
 use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec::{read, write_atomic};
@@ -597,7 +598,6 @@ impl ArchiveStore {
         runs: &[ArchivedRun],
         dictionary: &RetainedDictionary,
     ) -> anyhow::Result<Vec<RecordRef>> {
-        use crate::network::types::stop::StopData;
         match self.source {
             Source::MtaBus => self.write_typed_dictionaries(runs, dictionary, |data| match data {
                 StopData::MtaBus(value) => Some(value),
@@ -643,9 +643,6 @@ impl ArchiveStore {
     }
 
     fn read_dictionary(&self, record: &RecordRef) -> anyhow::Result<RetainedDictionary> {
-        use crate::network::types::stop::{
-            MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData,
-        };
         fn decode<T: serde::de::DeserializeOwned>(
             blocks: &BlockStore,
             record: &RecordRef,

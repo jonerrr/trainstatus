@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use moka::sync::Cache;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::SerializeSeq};
 
 use super::{
     history::{GpsSample, ObservationSample},
@@ -254,7 +254,6 @@ struct ResolvedChildren<'a> {
 
 impl Serialize for ResolvedChildren<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.children.len()))?;
         for child in self.children {
             let root = self

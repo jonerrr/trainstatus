@@ -1,10 +1,16 @@
-use super::chunks::{read_blob_union, write_chunk_blobs};
-use super::index::TripPattern;
-use super::schedule::ScheduledTrip;
-use crate::network::types::route::Route;
-use crate::network::types::shape::Shape;
-use crate::network::types::stop::RouteStop;
-use crate::network::types::stop::Stop;
+use super::{
+    chunks::{read_blob_union, write_chunk_blobs},
+    index::TripPattern,
+    schedule::ScheduledTrip,
+    types::{
+        route::{MtaBusRouteData, Route, RouteData},
+        shape::Shape,
+        stop::{
+            MtaBusStopData, MtaSubwayStopData, NjtBusStopData, NjtBusStopDirection, RouteStop,
+            RouteStopData, Stop, StopData, StopType,
+        },
+    },
+};
 use crate::source::Source;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -182,7 +188,6 @@ fn decode_routes<D: serde::de::DeserializeOwned>(
 }
 
 pub fn read_routes(root: &Path, manifest: &NetworkManifest) -> anyhow::Result<Vec<Route>> {
-    use super::types::route::{MtaBusRouteData, RouteData};
     match manifest.source {
         Source::MtaBus => {
             decode_routes::<MtaBusRouteData>(root, &manifest.routes, RouteData::MtaBus)
@@ -211,7 +216,6 @@ fn decode_stops<D: serde::de::DeserializeOwned>(
 }
 
 pub fn read_stops(root: &Path, manifest: &NetworkManifest) -> anyhow::Result<Vec<Stop>> {
-    use super::types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData};
     match manifest.source {
         Source::MtaBus => decode_stops::<MtaBusStopData>(root, &manifest.stops, StopData::MtaBus),
         Source::MtaSubway => {
@@ -238,7 +242,6 @@ fn decode_memberships<D: serde::de::DeserializeOwned>(
 }
 
 pub fn read_route_stops(root: &Path, manifest: &NetworkManifest) -> anyhow::Result<Vec<RouteStop>> {
-    use super::types::stop::{NjtBusStopDirection, RouteStopData, StopType};
     match manifest.source {
         Source::MtaBus => decode_memberships::<(Vec<i16>, Vec<String>)>(
             root,
@@ -262,7 +265,6 @@ pub fn read_route_stops(root: &Path, manifest: &NetworkManifest) -> anyhow::Resu
 }
 
 pub fn write_routes(root: &Path, source: Source, routes: &[Route]) -> anyhow::Result<Vec<String>> {
-    use super::types::route::RouteData;
     macro_rules! write {
         ($pattern:pat => $data:expr) => {{
             let records = routes
@@ -292,7 +294,6 @@ pub fn write_routes(root: &Path, source: Source, routes: &[Route]) -> anyhow::Re
 }
 
 pub fn write_stops(root: &Path, source: Source, stops: &[Stop]) -> anyhow::Result<Vec<String>> {
-    use super::types::stop::StopData;
     macro_rules! write {
         ($pattern:pat => $data:expr) => {{
             let records = stops
@@ -319,7 +320,6 @@ pub fn write_route_stops(
     source: Source,
     memberships: &[RouteStop],
 ) -> anyhow::Result<Vec<String>> {
-    use super::types::stop::RouteStopData;
     macro_rules! write {
         ($pattern:pat => $data:expr) => {{
             let records = memberships

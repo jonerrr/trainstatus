@@ -1,4 +1,9 @@
-use super::retired::{RetiredShape, RetiredStop};
+use super::{
+    artifact::{MANIFEST_NAME, NetworkManifest},
+    publication::{NetworkPublication, PUBLICATION_MANIFEST, PUBLICATIONS_DIR},
+    retired::{RetiredShape, RetiredStop},
+    types::stop::StopData,
+};
 use crate::source::Source;
 use crate::storage::format::MAX_CODEC_UNCOMPRESSED;
 use serde::{Deserialize, Serialize};
@@ -63,7 +68,6 @@ enum RetiredStopWire {
 }
 
 fn write_retired_stops(root: &Path, records: &[RetiredStopRecord]) -> anyhow::Result<Vec<String>> {
-    use super::types::stop::StopData;
     let wire = records
         .iter()
         .map(|record| {
@@ -88,7 +92,6 @@ fn write_retired_stops(root: &Path, records: &[RetiredStopRecord]) -> anyhow::Re
 }
 
 pub fn read_retired_stops(root: &Path, ids: &[String]) -> anyhow::Result<Vec<RetiredStopRecord>> {
-    use super::types::stop::StopData;
     Ok(read_blob_union::<RetiredStopWire>(root, ids)?
         .into_iter()
         .map(|record| {
@@ -359,9 +362,6 @@ pub fn collect_publication_blob_refs(
     storage_root: &Path,
     publication_id: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
-    use super::artifact::{MANIFEST_NAME, NetworkManifest};
-    use super::publication::{NetworkPublication, PUBLICATION_MANIFEST, PUBLICATIONS_DIR};
-
     let pub_dir = storage_root.join(PUBLICATIONS_DIR).join(publication_id);
     let publication: NetworkPublication =
         crate::storage::codec::read(&pub_dir.join(PUBLICATION_MANIFEST))?;
@@ -413,7 +413,6 @@ pub fn gc_unreferenced_blobs(storage_root: &Path, publication_id: &str) -> anyho
 }
 
 pub fn gc_stale_publications(storage_root: &Path, active_id: &str) -> anyhow::Result<()> {
-    use super::publication::PUBLICATIONS_DIR;
     let dir = storage_root.join(PUBLICATIONS_DIR);
     if !dir.is_dir() {
         return Ok(());

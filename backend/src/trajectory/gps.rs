@@ -3,6 +3,7 @@ use super::{
     geometry::{
         ShapeGeometry, project_point_wgs84_to_epsg, projection_candidates, wgs84_to_epsg_projectors,
     },
+    interpolation::{PchipMethod, bounded_prediction_motion, evaluate_motion},
     types::{GpsFix, TrajectoryKnot, TripSnapshot},
 };
 use crate::operations::types::position::VehicleObservation;
@@ -240,7 +241,6 @@ pub fn compensate(
     if !used_history {
         // With no speed history, use predictions only for a short bounded
         // interval. A sole fix with no predictions remains stationary.
-        use super::interpolation::{PchipMethod, bounded_prediction_motion, evaluate_motion};
         knots.sort_by(|a, b| {
             a.t_event
                 .total_cmp(&b.t_event)

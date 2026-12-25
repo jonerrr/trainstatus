@@ -22,7 +22,8 @@ use opentelemetry_sdk::{
     resource::{EnvResourceDetector, Resource, TelemetryResourceDetector},
     trace::SdkTracerProvider,
 };
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing::Instrument;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, filter_fn},
@@ -348,8 +349,6 @@ pub async fn operation<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    use tracing::Instrument;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
     let name = operation.as_str();
     let root = matches!(
         operation,

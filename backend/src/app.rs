@@ -14,7 +14,12 @@ use axum::{
     routing::get,
 };
 use http::StatusCode;
-use std::{convert::Infallible, env::var, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    env::var,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tower::{BoxError, Layer, ServiceBuilder, buffer::BufferLayer, limit::RateLimitLayer};
 use tower_http::{
     compression::CompressionLayer,
@@ -95,7 +100,6 @@ impl Readiness {
         }
     }
     pub async fn check(&self) -> anyhow::Result<()> {
-        use std::sync::atomic::Ordering;
         anyhow::ensure!(
             self.storage.root().is_dir(),
             "Storage directory is unavailable"
