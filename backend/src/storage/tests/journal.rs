@@ -1,4 +1,12 @@
+#[cfg(unix)]
+use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +16,7 @@ use crate::storage::format::{
 };
 use crate::storage::journal::{
     Journal, JournalOpenOptions, JournalPoisoned, JournalRecordId, JournalWatermark,
+    write_frame_header,
 };
 use crate::storage::tests::support::TempDir;
 
@@ -357,11 +366,6 @@ fn journal_poisoned_after_append_write_failure() {
 #[test]
 #[cfg(unix)]
 fn journal_poisoned_after_append_sync_failure() {
-    use std::io::Read;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
     let dir = TempDir::new();
     let path = dir.path().join("events.tsjl");
     let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
@@ -620,4 +624,68 @@ fn reset_poisons_when_journal_path_is_a_directory() {
             .is_some()
     );
     assert!(path.is_dir());
+}
+
+#[test]
+fn journal_compresses_repetitive_payloads_on_disk() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+    let event = Event {
+        n: 42,
+        text: "mta_bus_trip_update_payload_".repeat(2500),
+    };
+    let raw_len = event.text.len() as u64;
+
+    let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
+    journal.append(&event).unwrap();
+    drop(journal);
+
+    let on_disk = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        on_disk < 8 * 1024,
+        "expected compressed journal under 8 KiB for {raw_len} byte payload, got {on_disk} bytes"
+    );
+
+    let (_, records) = Journal::<Event>::open(&path).unwrap();
+    assert_eq!(records, vec![event]);
+}
+
+#[test]
+fn journal_rejects_decompressed_payload_exceeding_bound() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+
+    let oversized = Event {
+        n: 0,
+        text: "a".repeat(crate::storage::format::MAX_FRAME_PAYLOAD),
+    };
+    let (mut journal, _) = Journal::<Event>::open(&dir.path().join("append.tsjl")).unwrap();
+    assert!(journal.append(&oversized).is_err());
+    drop(journal);
+
+    let mut frame = vec![0u8; FRAME_HEADER_LEN];
+    let mut encoder = zstd::Encoder::new(frame, 1).unwrap();
+    ciborium::ser::into_writer(&oversized, &mut encoder).unwrap();
+    frame = encoder.finish().unwrap();
+    let payload_len = frame.len() - FRAME_HEADER_LEN;
+    assert!(payload_len <= crate::storage::format::MAX_FRAME_PAYLOAD);
+    write_frame_header(&mut frame, 0, 0);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&JOURNAL_MAGIC);
+    bytes.extend_from_slice(&JOURNAL_FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&frame);
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(Journal::<Event>::open(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(
+        Journal::<Event>::replay_records(&path, |_, reader| {
+            std::io::copy(reader, &mut std::io::sink())?;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

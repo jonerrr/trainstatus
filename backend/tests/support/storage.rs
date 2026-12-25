@@ -1,4 +1,5 @@
 use backend::storage::store::Storage;
+use backend::utils::clock::Clock;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -52,6 +53,6 @@ impl TestContext {
     }
 
     pub fn owners(&self) -> TestOwners {
-        test_owners(self.storage())
+        test_owners(self.storage(), Clock::System)
     }
 }

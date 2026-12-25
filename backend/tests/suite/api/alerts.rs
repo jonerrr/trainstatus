@@ -6,6 +6,7 @@ use backend::alerts::types::{
 };
 use backend::operations::identity::AlertId;
 use backend::source::Source;
+use backend::utils::clock::Clock;
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 async fn alerts_project_owned_collections_with_unix_seconds() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let owners = test_owners(storage.clone());
+    let owners = test_owners(storage.clone(), Clock::System);
     let dataset = crate::support::mta_bus_dataset();
     let route_id = dataset.routes[0].id.clone();
     let stop_id = dataset.stops[0].id.clone();

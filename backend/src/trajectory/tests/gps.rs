@@ -1,7 +1,10 @@
 use super::super::{
+    builders::{mta_bus::MtaBusBuilder, njt_bus::NjtBusBuilder},
+    calculator::{TrajectoryCalculator, compute_trajectory},
     geometry::{build_shape_geometry, ordered_stop_distances, project_wgs84_point_to_epsg},
+    interpolation::{PchipMethod, evaluate_motion, validate_motion},
     tests::distance_to_coord,
-    types::TrajectoryStop,
+    types::{TrajectoryConfig, TrajectoryStop},
 };
 use super::*;
 use crate::{
@@ -224,12 +227,6 @@ fn ambiguous_traversals_are_omitted_and_colocated_stops_may_share_distance() {
 
 #[test]
 fn published_plan_stops_without_another_feed_commit_and_preserves_present_estimate() {
-    use super::super::{
-        builders::mta_bus::MtaBusBuilder,
-        calculator::compute_trajectory,
-        interpolation::{PchipMethod, evaluate_motion},
-        types::TrajectoryConfig,
-    };
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
     trip.positions = vec![
@@ -259,10 +256,6 @@ fn published_plan_stops_without_another_feed_commit_and_preserves_present_estima
 
 #[test]
 fn late_stop_inside_cruise_window_does_not_reverse_synthetic_motion() {
-    use super::super::{
-        builders::mta_bus::MtaBusBuilder, calculator::compute_trajectory,
-        interpolation::PchipMethod, types::TrajectoryConfig,
-    };
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
     trip.positions = vec![
@@ -284,11 +277,6 @@ fn late_stop_inside_cruise_window_does_not_reverse_synthetic_motion() {
 
 #[test]
 fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
-    use super::super::{
-        calculator::{TrajectoryCalculator, compute_trajectory},
-        interpolation::{PchipMethod, evaluate_motion, validate_motion},
-        types::TrajectoryConfig,
-    };
     let calculator = TrajectoryCalculator::new();
     for source in [Source::MtaBus, Source::NjtBus] {
         for history in [false, true] {
@@ -371,12 +359,6 @@ fn adjacent_corner_segments_form_one_branch_but_a_loop_return_remains_distinct()
 
 #[test]
 fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
-    use super::super::{
-        builders::njt_bus::NjtBusBuilder,
-        calculator::compute_trajectory,
-        interpolation::{PchipMethod, evaluate_motion},
-        types::TrajectoryConfig,
-    };
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/trajectory/long-replays.json"
     ))

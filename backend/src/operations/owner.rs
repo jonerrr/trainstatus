@@ -447,7 +447,7 @@ impl OperationsOwner {
     fn with_writer<R: Send + 'static>(
         &self,
         source: Source,
-        f: impl FnOnce(&mut SourceWriter, &mut HotReadState) -> R + Send + 'static,
+        f: impl FnOnce(&mut SourceWriter, &RwLock<HotReadState>) -> R + Send + 'static,
     ) -> R {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let sender = self.sources[source.index()]
@@ -458,9 +458,8 @@ impl OperationsOwner {
             .expect("operations writer open");
         sender
             .send(WriterRequest::Inspect(Box::new(move |writer, hot| {
-                let mut guard = hot.write().expect("operations hot write lock");
-                let result = f(writer, &mut guard);
-                guard.archive = writer.archive.clone();
+                let result = f(writer, hot);
+                hot.write().expect("operations hot write lock").archive = writer.archive.clone();
                 let _ = done_tx.send(result);
             })))
             .expect("send writer inspect");
@@ -838,8 +837,8 @@ fn maintain(
     force_checkpoint: bool,
 ) -> anyhow::Result<()> {
     let now = writer.clock.now();
-    maybe_archive(writer, hot, revision, now)?;
     if force_checkpoint || should_checkpoint(writer, now) {
+        maybe_archive(writer, hot, revision, now)?;
         let watermark = writer
             .last_appended
             .context("maintenance requires an accepted watermark")?;

@@ -1,9 +1,8 @@
 use super::*;
+use axum::{Router, http::StatusCode, routing::get};
 
 #[tokio::test]
 async fn capture_retains_raw_and_malformed_input_and_excludes_http_error_body() {
-    use axum::{Router, http::StatusCode, routing::get};
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let raw = "{ \"trips\" : [], \"unknown\" : 42 }\n";

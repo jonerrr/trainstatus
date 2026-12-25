@@ -10,7 +10,7 @@ pub const FRAME_MAGIC: [u8; 4] = *b"TSFR";
 pub const LOCK_FILE_NAME: &str = ".storage.lock";
 
 /// Bump on incompatible journal envelope or accepted-record schema changes.
-pub const JOURNAL_FORMAT_VERSION: u32 = 5;
+pub const JOURNAL_FORMAT_VERSION: u32 = 6;
 
 /// `TSJL` + `JOURNAL_FORMAT_VERSION` + monotonic `generation` (`u64`).
 pub const JOURNAL_HEADER_LEN: usize = 16;
@@ -24,7 +24,7 @@ pub const FRAME_HEADER_LEN: usize = 32;
 /// into multiple codec files under this limit; do not rely on raising this cap for whole imports.
 pub const MAX_CODEC_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 
-/// Upper bound on a single journal record's typed CBOR payload.
+/// Upper bound on a single journal record's uncompressed CBOR and compressed on-disk payload.
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 
 /// Truncated BLAKE3 digest (first four bytes, little-endian) of `payload`.
@@ -42,7 +42,7 @@ pub fn frame_header_seal(generation: u64, sequence: u64, payload_len: u32) -> u3
     payload_checksum(&commitment)
 }
 
-/// Checksum covering frame metadata and CBOR payload (detects torn/corrupt bodies).
+/// Checksum covering frame metadata and compressed on-disk payload (detects torn/corrupt bodies).
 pub fn frame_body_checksum(
     generation: u64,
     sequence: u64,

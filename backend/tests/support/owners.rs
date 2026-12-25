@@ -15,20 +15,20 @@ pub struct TestOwners {
     pub catalog: CatalogReader,
 }
 
-pub fn test_owners(storage: Storage) -> TestOwners {
+pub fn test_owners(storage: Storage, clock: Clock) -> TestOwners {
     let index = NetworkIndex::new();
     let live_snapshots = LiveSnapshots::default();
     let catalog = CatalogReader::new(index.clone());
     let network =
-        Network::new(storage.clone(), index.clone(), Clock::System).expect("network owner");
+        Network::new(storage.clone(), index.clone(), clock.clone()).expect("network owner");
     let ingestor = OperationsIngestor::new(
         storage.clone(),
         live_snapshots.clone(),
         index.clone(),
-        Clock::System,
+        clock.clone(),
     )
     .expect("operations ingestor");
-    let alerts = Alerts::new(storage.clone(), index, Clock::System).expect("alerts owner");
+    let alerts = Alerts::new(storage.clone(), index, clock).expect("alerts owner");
     TestOwners {
         storage,
         ingestor,

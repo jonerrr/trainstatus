@@ -1,14 +1,18 @@
 use crate::geometry::Geom;
 use crate::network::dataset::NetworkDataset;
-use crate::network::index::NetworkIndex;
+use crate::network::index::{NetworkIndex, TripPattern};
+use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
 use crate::network::store::Network;
 use crate::network::types::route::{Route, RouteData};
-use crate::network::types::stop::CompassDirection;
-use crate::network::types::stop::{MtaBusStopData, RouteStop, RouteStopData, Stop, StopData};
+use crate::network::types::stop::{
+    CompassDirection, MtaBusStopData, MtaSubwayStopData, NjtBusStopData, RouteStop, RouteStopData,
+    Stop, StopData, StopType,
+};
 use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
 use geo::Point;
+use std::sync::Arc;
 
 fn sample_dataset() -> NetworkDataset {
     let mut dataset = NetworkDataset::new(Source::MtaBus);
@@ -174,8 +178,6 @@ fn shared_shape_assets_are_source_scoped_and_validate_identity() {
 
 #[tokio::test]
 async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
-    use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
-    use std::sync::Arc;
     let dir =
         std::env::temp_dir().join(format!("network-schedule-template-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -320,9 +322,6 @@ fn accepted_binding_view_shares_the_durable_shape_cache() {
 
 #[tokio::test]
 async fn importing_another_source_reuses_unrelated_sections_without_decoding_them() {
-    use crate::network::schedule::{ScheduledTrip, TripTemplate};
-    use crate::network::types::stop::{MtaSubwayStopData, StopType};
-    use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("network-selective-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
@@ -409,8 +408,6 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
 
 #[tokio::test]
 async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
-    use crate::network::index::TripPattern;
-    use crate::network::types::stop::NjtBusStopData;
     let dir = std::env::temp_dir().join(format!("network-njt-wire-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
@@ -461,8 +458,6 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
 
 #[tokio::test]
 async fn same_timestamp_and_catalog_persist_publishes_new_revision_and_schedules() {
-    use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
-    use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("network-pub-collision-{}", uuid::Uuid::now_v7()));
     let storage = Storage::open(&dir).unwrap();
     let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();

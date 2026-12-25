@@ -10,7 +10,7 @@ use backend::{network::controller, source::Source, utils::clock::Clock};
 async fn static_controller_initializes_empty_index_from_storage() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     let imports = Arc::new(AtomicUsize::new(0));
     let (_stop, stop_rx) = tokio::sync::watch::channel(false);
     let collect_imports = imports.clone();
@@ -78,13 +78,13 @@ fn restart_schedule() -> backend::network::schedule::ScheduledTrip {
 async fn njt_restart_restores_without_collection() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = njt_bus_dataset();
     dataset.scheduled_trips.push(restart_schedule());
     stores.network.persist(dataset).await.unwrap();
     let imports = Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
-        let restarted = test_owners(storage.clone());
+        let restarted = test_owners(storage.clone(), Clock::System);
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
         let collect_imports = imports.clone();
         let collect: controller::StaticCollectFn = Arc::new(move |_inputs, _clock| {
@@ -122,7 +122,7 @@ async fn njt_restart_restores_without_collection() {
 async fn fresh_and_restored_revisions_share_canonical_keys_and_colors() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = mta_bus_dataset();
     for route in &mut dataset.routes {
         route.id = route.id.to_lowercase();
@@ -137,7 +137,7 @@ async fn fresh_and_restored_revisions_share_canonical_keys_and_colors() {
     }
     stores.network.persist(dataset).await.unwrap();
     let fresh = stores.network.network_index().get(Source::MtaBus).unwrap();
-    let restarted = test_owners(storage);
+    let restarted = test_owners(storage, Clock::System);
     let restored = restarted
         .network
         .network_index()

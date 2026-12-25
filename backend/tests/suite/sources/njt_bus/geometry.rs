@@ -11,6 +11,7 @@ use backend::{
         static_data::build_static_dataset_from_patterns,
     },
     trajectory::service::TrajectoryService,
+    utils::clock::Clock,
 };
 
 struct Scenario {
@@ -26,7 +27,7 @@ struct Scenario {
 async fn scenario() -> Scenario {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     let gtfs = gtfs_structures::Gtfs::from_path(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/njt_bus/static/basic/raw/patterns_gtfs.zip"

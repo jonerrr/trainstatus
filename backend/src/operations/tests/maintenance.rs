@@ -57,7 +57,9 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
     owner.with_writer(source, move |writer, hot| {
         assert_eq!(writer.journal.next_record_id(), before);
         assert_eq!(
-            hot.active
+            hot.read()
+                .unwrap()
+                .active
                 .positions()
                 .into_iter()
                 .find(|p| p.vehicle_id == "bus")
@@ -85,7 +87,9 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
     .unwrap();
     reopened.with_writer(source, |_writer, hot| {
         assert_eq!(
-            hot.active
+            hot.read()
+                .unwrap()
+                .active
                 .positions()
                 .into_iter()
                 .find(|p| p.vehicle_id == "bus")

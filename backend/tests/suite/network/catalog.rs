@@ -1,11 +1,14 @@
 use crate::support::{TestContext, mta_bus_dataset, njt_bus_dataset, test_owners};
+use backend::network::types::stop::{
+    CompassDirection, NjtBusStopDirection, RouteStopData, StopData,
+};
+use backend::utils::clock::Clock;
 
 #[tokio::test]
 async fn njt_shared_stop_direction_labels_survive_catalog_restore() {
-    use backend::network::types::stop::{NjtBusStopDirection, RouteStopData};
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = njt_bus_dataset();
     let membership = &mut dataset.route_stops[0];
     let stop_id = membership.stop_id.clone();
@@ -25,7 +28,7 @@ async fn njt_shared_stop_direction_labels_survive_catalog_restore() {
     let source = dataset.source;
     stores.network.persist(dataset).await.unwrap();
     let warm = stores.catalog.response(source).await.unwrap();
-    let cold = test_owners(storage);
+    let cold = test_owners(storage, Clock::System);
     cold.network.network_index().get(source).unwrap();
     let restored = cold.catalog.response(source).await.unwrap();
     assert_eq!(warm.body, restored.body);
@@ -53,7 +56,6 @@ async fn njt_shared_stop_direction_labels_survive_catalog_restore() {
 
 #[tokio::test]
 async fn nearby_stops_preserve_routes_and_directions_but_require_boardable_targets() {
-    use backend::network::types::stop::{CompassDirection, StopData};
     let ctx = TestContext::new();
     let stores = ctx.owners();
     let mut dataset = mta_bus_dataset();
@@ -113,7 +115,7 @@ async fn nearby_stops_preserve_routes_and_directions_but_require_boardable_targe
 async fn static_response_pairs_exact_bytes_with_etag_and_refreshes_after_import() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = mta_bus_dataset();
     stores.network.persist(dataset.clone()).await.unwrap();
     let before = stores.catalog.response(dataset.source).await.unwrap();
@@ -146,7 +148,7 @@ async fn static_response_pairs_exact_bytes_with_etag_and_refreshes_after_import(
             .unwrap()["long_name"],
         "Updated terminal"
     );
-    let cold = test_owners(storage);
+    let cold = test_owners(storage, Clock::System);
     assert!(cold.network.network_index().get(source).is_some());
     let response = cold.catalog.response(source).await.unwrap();
     assert_eq!(response.body, after.body);

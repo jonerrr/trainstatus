@@ -1,4 +1,5 @@
 use super::*;
+use crate::integrations::provider::{CapturedResponse, ResponseOutcome};
 fn fixture() -> (gtfs_structures::Gtfs, Vec<PatternFeature>) {
     // TODO: why are these imported in 2 different ways
     let gtfs = gtfs_structures::Gtfs::from_path(concat!(
@@ -112,8 +113,6 @@ fn pagination_rejects_errors_duplicates_and_nonprogress() {
 
 #[tokio::test]
 async fn recorded_patterns_follow_provider_pagination() {
-    use crate::integrations::provider::{CapturedResponse, ResponseOutcome};
-
     let page = |offset: &str, object_id, more| CapturedResponse {
         name: "operating_patterns".into(),
         key: Some(offset.into()),

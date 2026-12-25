@@ -1,5 +1,6 @@
 use crate::support::{TestContext, app_state, unavailable_app_state};
 use axum_test::TestServer;
+use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn liveness_route_returns_ok() {
@@ -36,8 +37,6 @@ async fn readiness_route_returns_unavailable_when_storage_is_unavailable() {
 
 #[tokio::test]
 async fn readiness_route_returns_unavailable_when_owner_is_uncertain_or_unhealthy() {
-    use std::sync::atomic::Ordering;
-
     let ctx = TestContext::new();
     let local = crate::support::local_application(ctx.storage());
     let (router, _) = backend::api::router(local.state.clone()).split_for_parts();

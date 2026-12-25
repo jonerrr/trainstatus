@@ -1,6 +1,7 @@
 use crate::support::{TestContext, fixtures::fixed_time, njt_bus_dataset, test_owners};
 use backend::network::schedule::{ScheduledTrip, TripTemplate};
 use backend::source::Source;
+use backend::utils::clock::Clock;
 
 fn scheduled_trip() -> ScheduledTrip {
     ScheduledTrip {
@@ -29,11 +30,11 @@ fn scheduled_trip() -> ScheduledTrip {
 async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = njt_bus_dataset();
     dataset.scheduled_trips = vec![scheduled_trip()];
     stores.network.persist(dataset.clone()).await.unwrap();
-    let restarted = test_owners(storage.clone());
+    let restarted = test_owners(storage.clone(), Clock::System);
     let revision = restarted
         .network
         .network_index()
@@ -63,7 +64,7 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
     );
     dataset.scheduled_trips.clear();
     stores.network.persist(dataset).await.unwrap();
-    let empty = test_owners(storage)
+    let empty = test_owners(storage, Clock::System)
         .network
         .network_index()
         .get(Source::NjtBus)
@@ -84,7 +85,7 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
 async fn rollover_retains_previous_service_day_while_importing_new_dates() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage.clone());
+    let stores = test_owners(storage.clone(), Clock::System);
     let mut dataset = njt_bus_dataset();
     let trip = scheduled_trip();
     let mut tomorrow = trip.clone();
@@ -113,7 +114,7 @@ async fn rollover_retains_previous_service_day_while_importing_new_dates() {
             .headsign,
         "Updated next day"
     );
-    let restored = test_owners(storage)
+    let restored = test_owners(storage, Clock::System)
         .network
         .network_index()
         .get(Source::NjtBus)

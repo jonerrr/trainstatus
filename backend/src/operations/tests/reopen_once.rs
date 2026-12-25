@@ -106,7 +106,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         let visits = input.trips[0].1.clone();
         owner.with_writer(source, move |writer, hot| {
             let samples = crate::operations::tests::support::njt_series(
-                &hot.active.sample_store,
+                &hot.read().unwrap().active.sample_store,
                 [GpsSample {
                     observed_at: at,
                     point: geo::Point::new(-74.0, 40.7),
@@ -241,7 +241,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         let visits = input.trips[0].1.clone();
         owner.with_writer(source, move |writer, hot| {
             let samples = crate::operations::tests::support::njt_series(
-                &hot.active.sample_store,
+                &hot.read().unwrap().active.sample_store,
                 [GpsSample {
                     observed_at: at,
                     point: geo::Point::new(-74.0, 40.7),
@@ -338,6 +338,7 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
     let source = Source::NjtBus;
     let at = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
     let mut input = poll(at);
+    let revision = input.network_revision.clone().unwrap();
     let id = input.trips[0].0.id;
     let owner = OperationsOwner::open(
         Storage::open(&root).unwrap(),
@@ -373,10 +374,17 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
             ))),
         }];
         owner.commit(input.clone()).unwrap();
+        let rev = Arc::clone(&revision);
+        owner
+            .with_writer(source, move |writer, hot| {
+                let now = writer.clock.now();
+                maybe_archive(writer, hot, &rev, now)
+            })
+            .unwrap();
     }
     // Every old provider run retires after its poll; the journal still contains all three acceptances.
     owner.with_writer(source, move |_writer, hot| {
-        assert!(hot.active.get_trip(&id).is_none());
+        assert!(hot.read().unwrap().active.get_trip(&id).is_none());
     });
     drop(owner);
     let recovered = OperationsOwner::open(
@@ -481,4 +489,59 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
     );
     assert_eq!(std::fs::read(checkpoint).unwrap(), checkpoint_before);
     assert_eq!(std::fs::read(journal).unwrap(), journal_before);
+}
+
+#[test]
+fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
+    let context = crate::operations::tests::support::TempStore::new();
+    let source = Source::NjtBus;
+    let now = chrono::DateTime::from_timestamp(1_780_315_200, 0).unwrap();
+    let clock_state = Arc::new(Mutex::new(now));
+    let clock = Clock::Recorded(Arc::clone(&clock_state));
+    let owner = OperationsOwner::open(
+        Storage::open(&context.root).unwrap(),
+        NetworkIndex::new(),
+        clock,
+    )
+    .unwrap();
+    let at = now - chrono::Duration::hours(4);
+    let input = poll(at);
+    let id = input.trips[0].0.id;
+
+    // Initial empty poll establishes last_checkpoint_at = Some(now).
+    owner
+        .commit(CollectedSnapshot {
+            trips: vec![],
+            positions: vec![],
+            ..input.clone()
+        })
+        .unwrap();
+
+    // Non-checkpoint poll with an aged run must keep it hot and defer cold archive writes.
+    owner.commit(input.clone()).unwrap();
+    owner.with_writer(source, move |_writer, hot| {
+        assert!(hot.read().unwrap().active.get_trip(&id).is_some());
+    });
+    let operations = context.root.join("operations");
+    assert!(
+        !archived_path(&operations, source)
+            .join("manifest.trst")
+            .exists()
+    );
+
+    // Advancing past CHECKPOINT_MAX_AGE triggers archival and eviction before checkpointing.
+    *clock_state.lock().unwrap() = now + chrono::Duration::hours(2);
+    owner
+        .commit(CollectedSnapshot {
+            trips: vec![],
+            positions: vec![],
+            ..input
+        })
+        .unwrap();
+    owner.with_writer(source, move |_writer, hot| {
+        assert!(hot.read().unwrap().active.get_trip(&id).is_none());
+    });
+    let service = owner.load_service_blocking(source, at, None).unwrap();
+    assert_eq!(service.trips.len(), 1);
+    assert_eq!(service.trips[0].id, id);
 }

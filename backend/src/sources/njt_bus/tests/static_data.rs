@@ -1,6 +1,9 @@
 use super::*;
 use crate::network::types::stop::StopData;
-use gtfs_structures::{Gtfs, LocationType, Stop as GtfsStop};
+use gtfs_structures::{
+    DirectionType::{Inbound, Outbound},
+    Gtfs, LocationType, Stop as GtfsStop,
+};
 use std::sync::Arc;
 
 fn make_stop(id: &str, code: &str, location_type: LocationType, parent: Option<&str>) -> GtfsStop {
@@ -113,7 +116,6 @@ fn single_id_stop_is_untouched_and_absent_from_remap() {
 
 #[test]
 fn shared_route_stops_keep_both_directions_unknowns_and_deterministic_labels() {
-    use gtfs_structures::DirectionType::{Inbound, Outbound};
     let mut gtfs = Gtfs::from_path(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/njt_bus/static/basic/raw/patterns_gtfs.zip"

@@ -17,7 +17,7 @@ use backend::{
 };
 
 pub async fn ingest_case(ctx: &super::TestContext, source: Source) -> super::TestOwners {
-    let stores = super::test_owners(ctx.storage());
+    let stores = super::test_owners(ctx.storage(), backend::utils::clock::Clock::System);
     let (dataset, input) = input(source);
     stores.network.persist(dataset).await.unwrap();
     stores.ingestor.ingest(input).await.unwrap();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::geometry::Geom;
+use crate::network::types::stop::{NjtBusStopData, StopData};
 use crate::operations::{
     active::ShapeBinding,
     native_types::NjtBus,
@@ -462,7 +463,6 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
 
 #[test]
 fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
-    use crate::network::types::stop::{NjtBusStopData, StopData};
     let dir = std::env::temp_dir().join(format!("archive-dictionary-{}", uuid::Uuid::new_v4()));
     let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
     let mut store = open(&dir);

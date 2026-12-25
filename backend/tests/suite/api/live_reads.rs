@@ -19,10 +19,14 @@ use backend::{
         },
     },
     source::Source,
+    utils::clock::Clock,
 };
 use chrono::{Duration, Utc};
 use http::StatusCode;
 use serde_json::Value;
+use std::sync::Arc;
+use std::task::{Context, Waker};
+use tokio::sync::{Semaphore, oneshot};
 
 #[tokio::test]
 async fn historical_endpoints_reject_invalid_timestamps_before_accessing_stores() {
@@ -268,7 +272,7 @@ async fn seed(stores: &support::TestOwners, source: Source) {
 async fn membership_case() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = support::test_owners(storage);
+    let stores = support::test_owners(storage, Clock::System);
     let server = server(&stores);
     for source in [Source::MtaSubway, Source::MtaBus, Source::NjtBus] {
         seed(&stores, source).await;
@@ -341,12 +345,8 @@ async fn live_service_follows_committed_membership() {
 
 #[tokio::test]
 async fn historical_admission_bounds_waiters_and_cancellation_without_blocking_live_reads() {
-    use std::sync::Arc;
-    use std::task::{Context, Waker};
-    use tokio::sync::{Semaphore, oneshot};
-
     let ctx = TestContext::new();
-    let stores = support::test_owners(ctx.storage());
+    let stores = support::test_owners(ctx.storage(), Clock::System);
     seed(&stores, Source::MtaSubway).await;
     stores
         .ingestor
@@ -403,10 +403,6 @@ async fn historical_admission_bounds_waiters_and_cancellation_without_blocking_l
 
 #[tokio::test]
 async fn cancelled_historical_request_retains_capacity_until_blocking_and_response_work_finish() {
-    use std::sync::Arc;
-    use std::task::{Context, Waker};
-    use tokio::sync::{Semaphore, oneshot};
-
     let (mut state, _ctx) = support::empty_app_state();
     state.history_budget = Arc::new(Semaphore::new(1));
     state.history_admission = Arc::new(Semaphore::new(2));

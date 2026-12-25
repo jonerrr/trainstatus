@@ -11,6 +11,7 @@ use backend::{
     },
     source::Source,
     trajectory::service::TrajectoryService,
+    utils::clock::Clock,
 };
 
 const B94_STOP_IDS: [&str; 5] = ["904218", "904979", "504409", "901701", "904219"];
@@ -59,7 +60,7 @@ fn collected_trip(route_id: &str, stop_ids: &[&str]) -> CollectedSnapshot {
 async fn concurrent_historical_requests_share_snapshot() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     stores
         .ingestor
@@ -86,7 +87,7 @@ async fn concurrent_historical_requests_share_snapshot() {
 async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     let at = fixed_time();
     let later = at + chrono::Duration::seconds(1);
@@ -154,7 +155,7 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
 async fn historical_inputs_use_final_departure_and_past_history_points() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     let at = fixed_time() - chrono::Duration::hours(1);
     let mut input = collected_trip("B94", &B94_STOP_IDS);

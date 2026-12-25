@@ -78,7 +78,8 @@ impl JournalOpenOptions {
     }
 }
 
-/// Append-only typed journal with generation-scoped sequences, durable tail recovery, and poisoned state.
+/// Append-only typed journal with zstd-compressed CBOR frames, generation-scoped sequences,
+/// durable tail recovery, and poisoned state.
 ///
 /// **Operations / Alerts:** persist `JournalWatermark` in checkpoints; on startup call
 /// [`Journal::open_with_watermark`] (recovery may truncate tails); skip frames with `id <= watermark`.
@@ -164,12 +165,8 @@ where
             ScanMode::Recover,
             floor,
             initial,
-            &mut |id, reader| {
-                if watermark.is_some_and(|mark| id <= JournalRecordId::from(mark)) {
-                    return Ok(());
-                }
-                replay(id, reader)
-            },
+            watermark,
+            &mut replay,
         )?;
 
         let mut file = OpenOptions::new()
@@ -206,7 +203,7 @@ where
     where
         F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
     {
-        scan_journal(path, ScanMode::ReadOnly, 0, 0, &mut replay)
+        scan_journal(path, ScanMode::ReadOnly, 0, 0, None, &mut replay)
     }
 
     pub fn append(&mut self, record: &T) -> anyhow::Result<()> {
@@ -217,19 +214,25 @@ where
             }));
         }
 
-        let mut payload = Vec::new();
-        ciborium::ser::into_writer(record, &mut payload)
-            .context("encode journal record as CBOR")?;
-        if payload.len() > MAX_FRAME_PAYLOAD {
-            bail!(
-                "journal record size {} exceeds bound {}",
-                payload.len(),
-                MAX_FRAME_PAYLOAD
-            );
+        let frame = vec![0u8; FRAME_HEADER_LEN];
+        let mut encoder = BoundedWriter {
+            inner: zstd::Encoder::new(frame, 1).context("open zstd journal encoder")?,
+            written: 0,
+            limit: MAX_FRAME_PAYLOAD,
+        };
+        ciborium::ser::into_writer(record, &mut encoder)
+            .context("encode and compress journal record")?;
+        let mut frame = encoder
+            .inner
+            .finish()
+            .context("finish zstd journal frame")?;
+        let payload_len = frame.len() - FRAME_HEADER_LEN;
+        if payload_len > MAX_FRAME_PAYLOAD {
+            bail!("compressed journal record size {payload_len} exceeds bound {MAX_FRAME_PAYLOAD}");
         }
 
         let seq = self.next_seq;
-        let frame = encode_frame(self.generation, seq, &payload)?;
+        write_frame_header(&mut frame, self.generation, seq);
         let start = self.durable_end;
 
         if let Err(err) = self.write_frame(&frame) {
@@ -327,6 +330,7 @@ fn scan_journal<F>(
     mode: ScanMode,
     generation_floor: u64,
     initial_generation: u64,
+    watermark: Option<JournalWatermark>,
     replay: &mut F,
 ) -> anyhow::Result<JournalReplaySummary>
 where
@@ -374,6 +378,7 @@ where
     let mut offset = JOURNAL_HEADER_LEN as u64;
     let mut next_seq = 0u64;
     let mut frames_replayed = 0u64;
+    let mut payload = Vec::new();
 
     while offset < file_len {
         file.seek(SeekFrom::Start(offset))?;
@@ -451,7 +456,7 @@ where
             break;
         }
 
-        let mut payload = vec![0u8; header.payload_len];
+        payload.resize(header.payload_len, 0);
         file.read_exact(&mut payload)
             .context("read journal frame payload")?;
 
@@ -473,8 +478,21 @@ where
             generation: header.generation,
             sequence: header.sequence,
         };
-        let mut cursor = Cursor::new(&payload);
-        replay(id, &mut cursor)?;
+        if !watermark.is_some_and(|mark| id <= JournalRecordId::from(mark)) {
+            let decoder =
+                zstd::Decoder::new(Cursor::new(payload.as_slice())).with_context(|| {
+                    format!(
+                        "open zstd decoder for journal frame at generation {} sequence {}",
+                        header.generation, header.sequence
+                    )
+                })?;
+            let mut reader = BoundedReader {
+                inner: decoder,
+                read: 0,
+                limit: MAX_FRAME_PAYLOAD,
+            };
+            replay(id, &mut reader)?;
+        }
 
         offset += FRAME_HEADER_LEN as u64 + header.payload_len as u64;
         next_seq = next_seq.saturating_add(1);
@@ -579,19 +597,73 @@ fn read_frame_header(file: &mut File, remaining: u64) -> HeaderRead {
     })
 }
 
-fn encode_frame(generation: u64, sequence: u64, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let payload_len = payload.len() as u32;
+struct BoundedWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.written) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("journal record exceeds {} byte bound", self.limit),
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    read: usize,
+    limit: usize,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        let probe = buf.len().min(remaining.saturating_add(1));
+        let n = self.inner.read(&mut buf[..probe])?;
+        if n > remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed journal frame exceeds {} byte bound",
+                    self.limit
+                ),
+            ));
+        }
+        self.read += n;
+        Ok(n)
+    }
+}
+
+fn write_frame_header(frame: &mut [u8], generation: u64, sequence: u64) {
+    let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
     let header_seal = frame_header_seal(generation, sequence, payload_len);
-    let body_checksum = frame_body_checksum(generation, sequence, payload_len, payload);
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&FRAME_MAGIC);
-    frame.extend_from_slice(&generation.to_le_bytes());
-    frame.extend_from_slice(&sequence.to_le_bytes());
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(&body_checksum.to_le_bytes());
-    frame.extend_from_slice(&header_seal.to_le_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
+    let body_checksum = frame_body_checksum(
+        generation,
+        sequence,
+        payload_len,
+        &frame[FRAME_HEADER_LEN..],
+    );
+    frame[0..4].copy_from_slice(&FRAME_MAGIC);
+    frame[4..12].copy_from_slice(&generation.to_le_bytes());
+    frame[12..20].copy_from_slice(&sequence.to_le_bytes());
+    frame[20..24].copy_from_slice(&payload_len.to_le_bytes());
+    frame[24..28].copy_from_slice(&body_checksum.to_le_bytes());
+    frame[28..32].copy_from_slice(&header_seal.to_le_bytes());
 }
 
 #[cfg(test)]

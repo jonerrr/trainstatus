@@ -1,4 +1,5 @@
 use chrono::{Duration, SubsecRound, Utc};
+use std::sync::{Arc, Mutex};
 
 use crate::support::{self, TestContext, eastern_service_date, mta_bus_dataset};
 use backend::{
@@ -11,8 +12,9 @@ use backend::{
         source::CollectedSnapshot,
         types::{
             position::{
-                MtaBusPositionData, MtaSubwayPositionData, NjtBusPositionData, OccupancyStatus,
-                PositionData, VehicleObservation,
+                MtaBusPositionData, MtaBusSampleData, MtaSubwayPositionData, MtaSubwaySampleData,
+                NjtBusPositionData, NjtBusSampleData, OccupancyStatus, PositionData, SampleData,
+                VehicleObservation,
             },
             trip::{
                 BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
@@ -21,11 +23,12 @@ use backend::{
         },
     },
     source::Source,
+    utils::clock::Clock,
 };
 
 async fn ingestor() -> (TestContext, OperationsIngestor, LiveSnapshots) {
     let ctx = TestContext::new();
-    let stores = support::test_owners(ctx.storage());
+    let stores = support::test_owners(ctx.storage(), Clock::System);
     stores
         .network
         .persist(support::mta_subway_dataset())
@@ -304,7 +307,7 @@ async fn position_failure_rolls_back_existing_trip_and_stop_changes() {
 async fn resolves_shapes_by_membership_then_geometry_and_pins_revision() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = support::test_owners(storage);
+    let stores = support::test_owners(storage, Clock::System);
     let dataset = support::mta_subway_dataset();
     let mut revision = NetworkRevision::from_dataset(&dataset);
     stores.network.persist(dataset).await.unwrap();
@@ -438,7 +441,7 @@ async fn gps_samples_are_atomic_deduplicated_stationary_and_time_scoped() {
 async fn equal_time_oba_recovery_updates_status_without_replacing_gps() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let owners = support::test_owners(storage);
+    let owners = support::test_owners(storage, Clock::System);
     let dataset = mta_bus_dataset();
     let route_id = dataset.routes[0].id.clone();
     let stop_id = dataset.stops[0].id.clone();
@@ -585,7 +588,7 @@ async fn conflicting_visit_sequence_rejects_collection_without_publication() {
 async fn removed_static_membership_preserves_runs_and_original_shape_assets() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = support::test_owners(storage);
+    let stores = support::test_owners(storage, Clock::System);
     let mut dataset = support::mta_subway_dataset();
     stores.network.persist(dataset.clone()).await.unwrap();
     let mut input = snapshot();
@@ -647,7 +650,7 @@ async fn removed_static_membership_preserves_runs_and_original_shape_assets() {
 async fn unknown_replacement_shape_drops_previous_retained_geometry() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = support::test_owners(storage);
+    let stores = support::test_owners(storage, Clock::System);
     let dataset = support::mta_subway_dataset();
     let shape_id = dataset.shapes[0].id.clone();
     stores.network.persist(dataset).await.unwrap();
@@ -740,7 +743,7 @@ async fn mixed_source_payloads_reject_before_writes_and_keep_previous_publicatio
 #[tokio::test]
 async fn reused_provider_shape_names_do_not_reinterpret_accepted_live_or_historical_runs() {
     let ctx = TestContext::new();
-    let stores = support::test_owners(ctx.storage());
+    let stores = support::test_owners(ctx.storage(), Clock::System);
     let source = Source::MtaSubway;
     let mut dataset = support::mta_subway_dataset();
     let provider = dataset.shapes[0].id.clone();
@@ -817,8 +820,11 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
     let t2 = base + Duration::minutes(1);
     let t3 = base + Duration::minutes(2);
     let source = Source::MtaBus;
+    let start = base + Duration::hours(4);
+    let clock_state = Arc::new(Mutex::new(start));
+    let clock = Clock::Recorded(Arc::clone(&clock_state));
 
-    let stores = support::test_owners(ctx.storage());
+    let stores = support::test_owners(ctx.storage(), clock.clone());
     let dataset = mta_bus_dataset();
     let route_id = dataset.routes[0].id.clone();
     let stop1 = dataset.stops[0].id.clone();
@@ -874,12 +880,13 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
         .ingest(make_snapshot(t1, true))
         .await
         .unwrap();
+    // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives the aged run.
+    *clock_state.lock().unwrap() = start + Duration::hours(2);
     stores
         .ingestor
         .ingest(make_snapshot(t2, false))
         .await
         .unwrap();
-    // An aged run (updated_at > 2h ago and max_departure <= now) retires into ArchiveStore on commit.
     let loaded_before = stores
         .ingestor
         .history()
@@ -892,7 +899,7 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
     drop(stores);
 
     // Reopen storage and verify frozen visit timestamp survives archive/reopen and can unfreeze.
-    let reopened = support::test_owners(ctx.storage());
+    let reopened = support::test_owners(ctx.storage(), clock);
     let loaded_after = reopened
         .ingestor
         .history()
@@ -919,12 +926,10 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
 
 #[tokio::test]
 async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state() {
-    use backend::operations::types::position::{
-        MtaBusSampleData, MtaSubwaySampleData, NjtBusSampleData, SampleData,
-    };
-
     let ctx = TestContext::new();
-    let stores = support::test_owners(ctx.storage());
+    let now = snapshot_now();
+    let clock_state = Arc::new(Mutex::new(now));
+    let stores = support::test_owners(ctx.storage(), Clock::Recorded(Arc::clone(&clock_state)));
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     stores
         .network
@@ -937,8 +942,8 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         .await
         .unwrap();
 
-    // 1. MTA Bus: aged run so it retires to archive after ingest, testing crowding/deviation/swaps.
-    let bus_t0 = Utc::now().trunc_subsecs(0) - Duration::hours(5);
+    // 1. MTA Bus: aged run so it retires to archive at checkpoint, testing crowding/deviation/swaps.
+    let bus_t0 = now - Duration::hours(5);
     let bus_t1 = bus_t0 + Duration::seconds(30);
     let bus_dataset = mta_bus_dataset();
     let bus_route = bus_dataset.routes[0].id.clone();
@@ -972,6 +977,9 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         updated_at: bus_t0,
         data: StopTimeData::MtaBus(BusStopTimeData::default()),
     };
+    // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
+    let advanced_now = now + Duration::hours(2);
+    *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
         .ingest(CollectedSnapshot {
@@ -1003,6 +1011,9 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
     bus_trip.data = TripData::MtaBus(MtaBusData {
         deviation: Some(180),
     });
+    // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
+    let advanced_now = now + Duration::hours(2);
+    *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
         .ingest(CollectedSnapshot {
@@ -1062,7 +1073,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
     );
 
     // 2. NJT Bus (hot): occupancy_status and deviation over time.
-    let njt_t0 = Utc::now().trunc_subsecs(0);
+    let njt_t0 = advanced_now;
     let njt_t1 = njt_t0 + Duration::seconds(20);
     let njt_dataset = support::njt_bus_dataset();
     let njt_route = njt_dataset.routes[0].id.clone();
@@ -1096,6 +1107,9 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         updated_at: njt_t0,
         data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
+    // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
+    let advanced_now = now + Duration::hours(2);
+    *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
         .ingest(CollectedSnapshot {
@@ -1121,6 +1135,9 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         deviation: Some(95),
         headsign: "Terminus".into(),
     });
+    // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
+    let advanced_now = now + Duration::hours(2);
+    *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
         .ingest(CollectedSnapshot {

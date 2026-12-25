@@ -35,7 +35,7 @@ pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores
     let stops = catalog["stops"].as_array().unwrap();
     assert_eq!(routes.len(), dataset.routes.len());
     assert_eq!(stops.len(), dataset.stops.len());
-    let cold = super::test_owners(stores.storage.clone());
+    let cold = super::test_owners(stores.storage.clone(), backend::utils::clock::Clock::System);
     let revision = cold.network.network_index().get(dataset.source).unwrap();
     assert_eq!(
         serde_json::to_value(revision.trip_patterns.as_ref()).unwrap(),

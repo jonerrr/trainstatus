@@ -1,8 +1,10 @@
 use super::*;
+use crate::feed::trip_update::{StopTimeEvent, StopTimeUpdate};
 use crate::network::dataset::NetworkDataset;
 use crate::network::schedule::{
     ScheduledStopTime, ScheduledTrip, ScheduledTripEntry, TripTemplate,
 };
+use crate::operations::types::trip::{BusStopTimeData, StopScheduleRelationship, StopTimeData};
 
 fn time(value: &str) -> DateTime<Utc> {
     value.parse().unwrap()
@@ -170,9 +172,6 @@ fn missing_observation_and_date_never_invent_a_polling_identity() {
 
 #[test]
 fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
-    use crate::feed::trip_update::{StopTimeEvent, StopTimeUpdate};
-    use crate::operations::types::trip::{BusStopTimeData, StopScheduleRelationship, StopTimeData};
-
     let revision = revision(vec![scheduled(
         "20261013",
         "2026-10-14T03:50:00Z",

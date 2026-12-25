@@ -1,13 +1,10 @@
 use super::*;
+use crate::network::schedule::{ScheduledTrip, TripTemplate};
 use crate::network::types::route::Route;
-use crate::network::types::stop::NjtBusStopData;
-use crate::network::types::stop::RouteStop;
-use crate::network::types::stop::RouteStopData;
-use crate::network::types::stop::Stop;
+use crate::network::types::stop::{NjtBusStopData, RouteStop, RouteStopData, Stop};
 
 #[test]
 fn schedule_index_shares_equivalent_imported_templates() {
-    use crate::network::schedule::{ScheduledTrip, TripTemplate};
     let template = TripTemplate {
         trip_id: "trip".into(),
         route_id: "route".into(),
@@ -120,8 +117,6 @@ fn dataset_revision_uses_the_same_canonical_keys_and_colors_as_persistence() {
 
 #[test]
 fn schedules_expire_at_the_explicit_observation_clock() {
-    use crate::network::schedule::{ScheduledTrip, TripTemplate};
-
     let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
     let expires_at = chrono::DateTime::parse_from_rfc3339("2026-05-28T12:00:00Z")
         .unwrap()

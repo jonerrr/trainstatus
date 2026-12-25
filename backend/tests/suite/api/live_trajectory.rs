@@ -1,7 +1,24 @@
 use crate::support::{TestContext, app_state};
-use backend::api::dto::shapes::ShapesResponse;
-use backend::api::dto::trajectories::Trajectories;
+use backend::{
+    api::dto::{shapes::ShapesResponse, trajectories::Trajectories},
+    geometry::Geom,
+    network::{dataset::NetworkDataset, index::NetworkRevision},
+    operations::{
+        identity::RunId,
+        ingestor::{IngestionChanges, SourceSnapshot},
+        types::{
+            position::{MtaBusPositionData, PositionData, VehicleObservation},
+            trip::{
+                BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, StopVisit,
+                TripData, TripRun,
+            },
+        },
+    },
+    source::Source,
+};
+use chrono::TimeZone;
 use http::StatusCode;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn trajectory_live_hot_miss_returns_503_without_ingested_data() {
@@ -18,11 +35,6 @@ async fn trajectory_live_hot_miss_returns_503_without_ingested_data() {
 
 #[tokio::test]
 async fn trajectory_responses_keep_commit_time_and_support_etag_revalidation() {
-    use backend::network::{dataset::NetworkDataset, index::NetworkRevision};
-    use backend::operations::ingestor::{IngestionChanges, SourceSnapshot};
-    use backend::source::Source;
-    use std::sync::Arc;
-
     let ctx = TestContext::new();
     let state = app_state(ctx.storage());
     let committed_at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
@@ -66,21 +78,6 @@ async fn trajectory_responses_keep_commit_time_and_support_etag_revalidation() {
 
 #[tokio::test]
 async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
-    use backend::geometry::Geom;
-    use backend::network::{dataset::NetworkDataset, index::NetworkRevision};
-    use backend::operations::identity::RunId;
-    use backend::operations::ingestor::{IngestionChanges, SourceSnapshot};
-    use backend::operations::types::position::{
-        MtaBusPositionData, PositionData, VehicleObservation,
-    };
-    use backend::operations::types::trip::{
-        BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, StopVisit, TripData,
-        TripRun,
-    };
-    use backend::source::Source;
-    use chrono::TimeZone;
-    use std::sync::Arc;
-
     let ctx = TestContext::new();
     let state = app_state(ctx.storage());
     let mut dataset = NetworkDataset::new(Source::MtaBus);

@@ -4,8 +4,8 @@ use super::super::{
     types::{
         position::{MtaBusPositionData, PositionData},
         trip::{
-            BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, SubwayStopStatus,
-            TripData,
+            BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+            StopScheduleRelationship, StopTimeData, SubwayStopStatus, TripData,
         },
     },
 };
@@ -271,7 +271,6 @@ fn calls_omit_zero_dwell_and_emit_frozen_freshness_or_non_scheduled_bus_flags() 
 
 #[test]
 fn subway_platform_assignments_follow_each_ordered_visit_including_repeated_stops() {
-    use crate::operations::types::trip::{MtaSubwayStopTimeData, MtaSubwayTripData};
     let mut train = trip("A", "train-1");
     train.data = TripData::MtaSubway(MtaSubwayTripData {
         consist: None,

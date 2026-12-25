@@ -17,9 +17,11 @@ use axum::{ServiceExt, extract::Request};
 use backend::{
     alerts::gtfs::GtfsAlertSource,
     api::dto::{shapes::ShapesResponse, trajectories::Trajectories},
+    api_prefix,
     app::{LocalApplication, http_service},
     fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
+    prefixed_path,
     source::Source,
     sources::{
         mta_bus::{
@@ -380,8 +382,6 @@ async fn run_verify(root: &Path, started: Instant) -> anyhow::Result<()> {
 }
 
 async fn run_http(root: &Path) -> anyhow::Result<()> {
-    use backend::{api_prefix, prefixed_path};
-
     let ack = load_ack(root)?;
     let storage = Storage::open(root)?;
     let local = open_application(storage)?;

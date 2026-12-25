@@ -1,3 +1,7 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 use super::support::TempDir;
 use crate::storage::format::LOCK_FILE_NAME;
 use crate::storage::store::Storage;
@@ -25,9 +29,6 @@ fn storage_rejects_unsafe_owner_names() {
 
 #[test]
 fn reopen_removes_only_recognized_abandoned_publications() {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
     let root = TempDir::new();
     let external = TempDir::new();
     let storage = Storage::open(root.path()).unwrap();

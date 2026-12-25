@@ -3,11 +3,12 @@ use crate::support::{
     TestContext, mta_bus_dataset, mta_subway_dataset, njt_bus_dataset, test_owners,
 };
 use backend::network::types::stop::RouteStop;
+use backend::utils::clock::Clock;
 
 async fn persists(dataset: backend::network::dataset::NetworkDataset) {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     contracts::assert_static_persistence_contract(&dataset, &stores).await;
 }
 
@@ -30,7 +31,7 @@ async fn njt_bus_static_import_is_idempotent() {
 async fn failed_static_import_keeps_published_revision() {
     let ctx = TestContext::new();
     let storage = ctx.storage();
-    let stores = test_owners(storage);
+    let stores = test_owners(storage, Clock::System);
     let mut dataset = mta_bus_dataset();
     stores.network.persist(dataset.clone()).await.unwrap();
     let index = stores.network.network_index();
