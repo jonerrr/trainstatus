@@ -1,34 +1,21 @@
-use super::{NJT_ALERTS_URL, get_token, njt_post_future};
+use super::{NJT_ALERTS_URL, njt_post_future};
 use crate::alerts::{
-    gtfs::{GtfsAlertSource, active_periods, run_pipeline},
-    store::Alerts,
+    gtfs::{GtfsAlertSource, active_periods},
     types::{
         AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection, AlertTranslation,
     },
 };
 use crate::feed::{Alert, FeedMessage};
 use crate::integrations::gtfs_realtime;
+use crate::integrations::provider::Inputs;
+use crate::operations::identity::AlertId;
 use crate::source::Source;
-use crate::sources::AlertsAdapter;
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
-use uuid::Uuid;
+use jiff::Timestamp;
 
 pub struct NjtBusAlerts;
 
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let token = get_token().await?;
-    let bytes = njt_post_future(NJT_ALERTS_URL, token).await?;
+const ALERTS: &str = "njt_bus_alerts";
 
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert("alerts.pb".to_string(), bytes.to_vec());
-    Ok(fixtures)
-}
-
-#[async_trait]
 impl GtfsAlertSource for NjtBusAlerts {
     type Alert = AlertDetails;
     fn source(&self) -> Source {
@@ -38,28 +25,26 @@ impl GtfsAlertSource for NjtBusAlerts {
         AlertCollection::NjtBus(alerts)
     }
 
-    async fn fetch_feeds(&self) -> anyhow::Result<Vec<FeedMessage>> {
-        let token = get_token().await?;
-
-        gtfs_realtime::fetch_feeds(vec![(
-            "njt_bus_alerts".into(),
-            njt_post_future(NJT_ALERTS_URL, token),
-        )])
+    async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
+        gtfs_realtime::fetch_feeds(
+            inputs,
+            vec![(ALERTS, njt_post_future(inputs, ALERTS, NJT_ALERTS_URL))],
+        )
         .await
     }
 
-    fn process_alert(&self, entity_id: String, alert: Alert) -> Option<Self::Alert> {
+    fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert> {
         // Derive a stable created_at from the first active period start time so repeated
         // runs upsert to the same row on (created_at, original_id, source).
         let first_period_start = alert
             .active_period
             .first()
             .and_then(|ap| ap.start)
-            .and_then(|s| DateTime::from_timestamp(s as i64, 0));
+            .and_then(|s| Timestamp::from_second(s as i64).ok());
 
         let created_at = first_period_start?;
 
-        let alert_id = Uuid::now_v7();
+        let alert_id = AlertId::new(Source::NjtBus, &entity_id, created_at);
 
         let mut translations = Vec::new();
 
@@ -120,26 +105,11 @@ impl GtfsAlertSource for NjtBusAlerts {
             id: alert_id,
             original_id: entity_id,
             created_at,
-            updated_at: Utc::now(),
-            recorded_at: Utc::now(),
+            updated_at: at,
+            recorded_at: at,
             translations,
             active_periods,
             entities: affected_entities,
         })
-    }
-}
-
-#[async_trait]
-impl AlertsAdapter for NjtBusAlerts {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
-
-    fn refresh_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(60)
-    }
-
-    async fn run(&self, alerts: &Alerts) -> anyhow::Result<()> {
-        run_pipeline(self, alerts).await
     }
 }

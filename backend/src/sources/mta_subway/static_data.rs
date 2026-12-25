@@ -1,8 +1,11 @@
 use crate::network::dataset::NetworkDataset;
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
+use crate::integrations::{
+    http,
+    provider::{Input, Inputs},
+};
 use anyhow::Context;
-use async_trait::async_trait;
 use geo::{LineString, Point};
 use serde::{Deserialize, Serialize};
 
@@ -22,10 +25,6 @@ use crate::network::types::stop::StopData;
 use crate::network::types::stop::StopType;
 use crate::network::types::stop::VerticalDirection;
 use crate::source::Source;
-use crate::sources::StaticAdapter;
-
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
 
 const SUBWAY_INFRASTRUCTURE_URL: &str = concat!(env!("MTA_API_URL"), "/v1/infrastructure/subway");
 
@@ -197,45 +196,21 @@ struct ExitStrategyEgressPoint {
 
 // --- Static adapter ---
 
-pub struct MtaSubwayStatic;
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
+    let infra = inputs
+        .json(Input::new("infrastructure"), |_| {
+            http::static_data().get(SUBWAY_INFRASTRUCTURE_URL)
+        })
+        .await
+        .context("Failed to fetch subway infrastructure")?;
 
-#[async_trait]
-impl StaticAdapter for MtaSubwayStatic {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(60 * 60 * 24 * 3) // 3 days
-    }
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
-        let client = crate::integrations::http::static_data();
-        let infra = fetch_infrastructure(client).await?;
-
-        let exit_data = fetch_exit_strategy(client).await?;
-        let dataset = build_static_dataset(infra, exit_data);
-        Ok(dataset)
-    }
-}
-
-async fn fetch_infrastructure(
-    client: &reqwest::Client,
-) -> anyhow::Result<HeliumSubwayInfrastructure> {
-    crate::integrations::http::fetch(
-        client.get(SUBWAY_INFRASTRUCTURE_URL),
-        |response| async move { response.json().await },
-    )
-    .await
-    .context("Failed to fetch subway infrastructure")
-}
-
-async fn fetch_exit_strategy(client: &reqwest::Client) -> anyhow::Result<ExitStrategyResponse> {
-    crate::integrations::http::fetch(client.get(EXIT_STRATEGY_URL), |response| async move {
-        response.json().await
-    })
-    .await
-    .context("Failed to fetch exit strategy data")
+    let exit_data = inputs
+        .json(Input::new("exit_strategy"), |_| {
+            http::static_data().get(EXIT_STRATEGY_URL)
+        })
+        .await
+        .context("Failed to fetch exit strategy data")?;
+    Ok(build_static_dataset(infra, exit_data))
 }
 
 fn build_static_dataset(
@@ -451,7 +426,6 @@ fn build_static_dataset(
                 id: id.clone(),
                 source: Source::MtaSubway,
                 geom: LineString::new(points).into(),
-                data: serde_json::Value::Null,
             })
         })
         .collect();
@@ -462,6 +436,7 @@ fn build_static_dataset(
         stops,
         route_stops,
         shapes,
+        schedule_expanded_at: None,
         scheduled_trips: vec![],
         trip_patterns: HashMap::new(),
         stop_remap: HashMap::new(),
@@ -476,23 +451,4 @@ pub fn build_static_dataset_from_fixtures(
         serde_json::from_value(infrastructure)?,
         serde_json::from_value(exit_strategy)?,
     ))
-}
-
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let client = crate::integrations::http::static_data();
-    let infrastructure = fetch_infrastructure(client).await?;
-    let exit_strategy = fetch_exit_strategy(client).await?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert(
-        "infrastructure.json".to_string(),
-        serde_json::to_value(infrastructure)?,
-    );
-    fixtures.insert(
-        "exit_strategy.json".to_string(),
-        serde_json::to_value(exit_strategy)?,
-    );
-
-    Ok(fixtures)
 }

@@ -69,7 +69,6 @@
 	style:--panel-top={`${top}px`}
 	role="dialog"
 	aria-label="Choose a map feature"
-	data-map-control
 >
 	<header class="flex items-center justify-between border-b border-border-subtle px-3 py-2">
 		<h2 class="text-xs font-medium text-muted">Choose a feature</h2>

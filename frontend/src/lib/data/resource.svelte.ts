@@ -31,6 +31,7 @@ export class Entry<T> {
 	inFlight = false;
 	fetchedAt: number | null = null;
 	sourceUpdatedAt: number | null = null;
+	etag: string | null = null;
 	attemptedAt: number | null = null;
 	failures = 0;
 	usedAt = 0;
@@ -70,6 +71,13 @@ export class Entry<T> {
 	}
 	markMissing(now: number) {
 		this.#publish({ state: 'missing' }, now);
+	}
+	touch(now: number) {
+		this.fetchedAt = now;
+		this.failures = 0;
+		if (this.state.error || this.state.fatal) {
+			this.state = { snapshot: this.snapshot, error: null, fatal: false };
+		}
 	}
 	#publish(snapshot: Snapshot<T>, now: number) {
 		this.revision++;

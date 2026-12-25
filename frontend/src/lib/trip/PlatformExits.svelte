@@ -117,7 +117,6 @@
 					{/each}
 					{#each labels as exit (exit.id)}
 						<path
-							data-exit-shaft
 							d={`M${exit.x} 25V33H${exit.left + labelWidth / 2}V${exit.y - 2}`}
 							fill="none"
 							stroke={transfer ? 'var(--accent)' : 'currentColor'}

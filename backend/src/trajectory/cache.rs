@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use moka::future::Cache;
 
 use crate::operations::history::HistoryOverloaded;
@@ -64,12 +64,12 @@ impl TrajectoryCache {
     pub async fn get_historical_with(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
         init: impl std::future::Future<Output = anyhow::Result<Arc<HotSnapshot>>>,
     ) -> anyhow::Result<Arc<HotSnapshot>> {
         let key = HistKey {
             source,
-            at_unix: at.timestamp(),
+            at_unix: at.as_second(),
         };
         self.historical
             .try_get_with(key, init)
@@ -82,6 +82,18 @@ impl TrajectoryCache {
                     anyhow::anyhow!(error)
                 }
             })
+    }
+
+    pub async fn get_shape_by_key(
+        &self,
+        source: Source,
+        shape_key: &str,
+    ) -> Option<Arc<ShapeGeometry>> {
+        let key = ShapeKey {
+            source,
+            shape_key: shape_key.to_owned(),
+        };
+        self.shape_geom.get(&key).await
     }
 
     pub async fn get_shape_geometry(

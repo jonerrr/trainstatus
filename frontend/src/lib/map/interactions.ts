@@ -54,7 +54,7 @@ export class MapInteractionController {
 	}
 }
 
-export function resolveMapTargets(targets: readonly MapTarget[]): MapTarget[] {
+function resolveMapTargets(targets: readonly MapTarget[]): MapTarget[] {
 	const uniqueTargets = new Map<string, MapTarget>();
 
 	for (const target of targets) {

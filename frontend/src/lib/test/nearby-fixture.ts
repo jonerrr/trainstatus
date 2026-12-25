@@ -68,11 +68,12 @@ export function nearbyFixture() {
 			})),
 			stops: visits.map(([stopId]) => stopId),
 			calls: {
-				trip: visits.map((_, i) => i),
+				call_offsets: Array.from({ length: visits.length + 1 }, (_, i) => i),
+				base_time: 0,
 				stop: visits.map((_, i) => i),
 				sequence: visits.map(() => 0),
 				arrival: visits.map(([, m]) => chartNow / 1000 + m * 60 - 10),
-				departure: visits.map(([, m]) => chartNow / 1000 + m * 60)
+				dwell: visits.map(() => 10)
 			}
 		};
 	}

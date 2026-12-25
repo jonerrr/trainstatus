@@ -62,8 +62,8 @@ test('map remains pannable across filters, layers, modal dismissal and navigatio
 }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (error) => errors.push(error.message));
-	const style = await page.request.get('/martin/style/dark-matter.json');
-	expect(style.ok(), 'Martin must serve the map style').toBe(true);
+	const basemap = await page.request.head('/api/map/basemap.pmtiles');
+	expect(basemap.ok(), 'Backend must serve the PMTiles basemap').toBe(true);
 	await page.goto('/map');
 	await waitForMapReady(page);
 	await pan(page, isMobile);

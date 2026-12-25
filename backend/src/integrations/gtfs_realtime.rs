@@ -1,4 +1,7 @@
-use crate::debug_rt_data;
+use super::{
+    http,
+    provider::{Input, Inputs},
+};
 use crate::feed::FeedMessage;
 use crate::network::index::NetworkRevision;
 use crate::operations::types::position::VehicleObservation;
@@ -6,30 +9,24 @@ use crate::operations::types::trip::{StopVisit, TripRun};
 use anyhow::Context;
 use futures::future::BoxFuture;
 use prost::{Message, bytes};
-use tokio::fs::{create_dir_all, write};
-use tracing::error;
 /// A future that fetches a GTFS-RT feed and returns the raw protobuf bytes.
-pub type FeedFuture = BoxFuture<'static, anyhow::Result<bytes::Bytes>>;
+pub type FeedFuture<'a> = BoxFuture<'a, anyhow::Result<bytes::Bytes>>;
 
 /// Returns a [`FeedFuture`] that issues a simple HTTP GET and returns the response body.
-pub fn get_bytes(url: impl Into<String>) -> FeedFuture {
-    let url = url.into();
+pub fn get_bytes<'a>(inputs: Inputs<'a>, name: &'static str, url: &'static str) -> FeedFuture<'a> {
     Box::pin(async move {
-        Ok(
-            super::http::fetch(super::http::realtime().get(&url), |response| async move {
-                response.error_for_status()?.bytes().await
-            })
-            .await?,
-        )
+        inputs
+            .bytes(Input::new(name), |_| http::realtime().get(url))
+            .await
     })
 }
 
 /// Fetches and decodes GTFS-RT feeds from the provided labeled futures.
 /// Each entry is a `(label, future)` pair where the future returns raw protobuf bytes.
 /// Every supplied feed is required: a fetch or decode failure rejects the entire collection.
-/// If DEBUG_RT_DATA env var is set, saves raw protobuf and decoded data to ./debug_data/gtfs/.
 pub async fn fetch_feeds(
-    labeled_futures: Vec<(String, FeedFuture)>,
+    inputs: Inputs<'_>,
+    labeled_futures: Vec<(&'static str, FeedFuture<'_>)>,
 ) -> anyhow::Result<Vec<FeedMessage>> {
     let futures: Vec<_> = labeled_futures
         .into_iter()
@@ -37,28 +34,12 @@ pub async fn fetch_feeds(
             let bytes = fut
                 .await
                 .with_context(|| format!("Failed to fetch feed {name}"))?;
-            let bytes_for_debug = if *debug_rt_data() {
-                Some(bytes.clone())
-            } else {
-                None
-            };
 
-            let msg = FeedMessage::decode(bytes)
-                .with_context(|| format!("Failed to decode feed {name}"))?;
-            if let Some(raw) = bytes_for_debug {
-                create_dir_all("./debug_data/gtfs").await.ok();
-
-                let pb_path = format!("./debug_data/gtfs/{}.pb", name);
-                if let Err(e) = write(&pb_path, &raw).await {
-                    error!(pb_path, error.message = %e, "Failed to write protobuf");
-                }
-
-                let txt_path = format!("./debug_data/gtfs/{}.txt", name);
-                let debug_str = format!("{:#?}", msg);
-                if let Err(e) = write(&txt_path, debug_str).await {
-                    error!(txt_path, error.message = %e, "Failed to write debug output");
-                }
+            let decoded = FeedMessage::decode(bytes);
+            if decoded.is_err() {
+                inputs.mark_malformed(Input::new(name));
             }
+            let msg = decoded.with_context(|| format!("Failed to decode feed {name}"))?;
             Ok(msg)
         })
         .collect();
@@ -73,7 +54,7 @@ pub async fn fetch_feeds(
 pub fn stop_event_times(
     arrival: Option<crate::feed::trip_update::StopTimeEvent>,
     departure: Option<crate::feed::trip_update::StopTimeEvent>,
-) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
     let arrival_time = match &arrival {
         Some(event) => event.time?,
         None => departure.as_ref()?.time?,
@@ -83,8 +64,8 @@ pub fn stop_event_times(
         None => arrival.as_ref()?.time?,
     };
     Some((
-        chrono::DateTime::from_timestamp(arrival_time, 0)?,
-        chrono::DateTime::from_timestamp(departure_time, 0)?,
+        jiff::Timestamp::from_second(arrival_time).ok()?,
+        jiff::Timestamp::from_second(departure_time).ok()?,
     ))
 }
 
@@ -99,10 +80,10 @@ mod tests;
 /// source resolves to identity at no cost. This keeps the
 /// `stop_id -> static.stop` foreign keys satisfied when child stops have been
 /// collapsed away.
-pub fn remap_realtime_stop_ids<I>(
+pub fn remap_realtime_stop_ids<I, P>(
     revision: &NetworkRevision,
     data: &mut [(TripRun<I>, Vec<StopVisit<I>>)],
-    positions: &mut [VehicleObservation<I>],
+    positions: &mut [VehicleObservation<P>],
 ) {
     for (_trip, stop_times) in data.iter_mut() {
         for st in stop_times.iter_mut() {

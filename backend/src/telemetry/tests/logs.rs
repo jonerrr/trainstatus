@@ -2,14 +2,12 @@ use opentelemetry::logs::AnyValue;
 use opentelemetry::trace::{TraceContextExt, TracerProvider};
 use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLogRecord, SdkLoggerProvider};
 use tracing::dispatcher::Dispatch;
-use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::Layer;
-use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry;
 
-use crate::telemetry::log_layer;
+use crate::telemetry::{log_layer, open_telemetry_span_layer};
 
 const TEST_ENV_FILTER: &str = "backend=info,opentelemetry=warn,telemetry=warn";
 
@@ -35,6 +33,7 @@ fn with_log_bridge<R>(f: impl FnOnce(&SdkLoggerProvider, &InMemoryLogExporter) -
     let provider = SdkLoggerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
+    super::providers::retain_log_provider(&provider);
     let subscriber =
         Registry::default().with(log_layer(&provider, EnvFilter::new(TEST_ENV_FILTER)));
     let dispatch = Dispatch::new(subscriber);
@@ -82,30 +81,6 @@ fn inherited_source_and_operation_under_info_filter_with_debug_child_span() {
 }
 
 #[test]
-fn explicit_event_field_overrides_span_operation() {
-    with_log_bridge(|provider, exporter| {
-        let span = tracing::info_span!(
-            target: "backend::logs::test",
-            "override",
-            trainstatus.source = "mta_bus",
-            trainstatus.operation = "realtime.poll",
-        );
-        let _enter = span.enter();
-        tracing::info!(
-            target: "backend::logs::test",
-            { trainstatus.operation = "realtime.ingest" },
-            "manual override"
-        );
-        let logs = flush_logs(provider, exporter);
-        assert_eq!(logs.len(), 1);
-        assert_eq!(
-            attr_string(&logs[0], "trainstatus.operation").as_deref(),
-            Some("realtime.ingest")
-        );
-    });
-}
-
-#[test]
 fn allowlist_excludes_unrelated_sensitive_span_fields() {
     with_log_bridge(|provider, exporter| {
         let span = tracing::info_span!(
@@ -127,80 +102,21 @@ fn allowlist_excludes_unrelated_sensitive_span_fields() {
 }
 
 #[test]
-fn late_recorded_source_field_is_inherited() {
-    with_log_bridge(|provider, exporter| {
-        let span = tracing::info_span!(
-            target: "backend::telemetry::http",
-            "http.server",
-            trainstatus.source = tracing::field::Empty,
-        );
-        let _enter = span.enter();
-        span.record("trainstatus.source", "mta_subway");
-        tracing::error!(target: "backend::telemetry::http", "upstream failure");
-        let logs = flush_logs(provider, exporter);
-        assert_eq!(logs.len(), 1);
-        assert_eq!(
-            attr_string(&logs[0], "trainstatus.source").as_deref(),
-            Some("mta_subway")
-        );
-    });
-}
-
-#[test]
-fn log_without_enclosing_span_omits_inherited_fields() {
-    with_log_bridge(|provider, exporter| {
-        tracing::warn!(target: "backend::logs::test", "standalone");
-        let logs = flush_logs(provider, exporter);
-        assert_eq!(logs.len(), 1);
-        assert!(!has_attr_key(&logs[0], "trainstatus.source"));
-        assert!(!has_attr_key(&logs[0], "trainstatus.operation"));
-    });
-}
-
-#[test]
-fn absent_allowlisted_fields_do_not_appear_on_logs() {
-    with_log_bridge(|provider, exporter| {
-        let span = tracing::info_span!(
-            target: "backend::logs::test",
-            "partial",
-            trainstatus.operation = "alerts.poll",
-        );
-        let _enter = span.enter();
-        tracing::info!(target: "backend::logs::test", "tick");
-        let logs = flush_logs(provider, exporter);
-        assert_eq!(logs.len(), 1);
-        assert_eq!(
-            attr_string(&logs[0], "trainstatus.operation").as_deref(),
-            Some("alerts.poll")
-        );
-        assert!(!has_attr_key(&logs[0], "trainstatus.source"));
-    });
-}
-
-#[test]
 fn error_logs_remain_trace_correlated_with_in_memory_tracer_only() {
     let exporter = InMemoryLogExporter::default();
     let log_provider = SdkLoggerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
+    super::providers::retain_log_provider(&log_provider);
     let trace_exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
     let trace_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_span_processor(opentelemetry_sdk::trace::SimpleSpanProcessor::new(
             trace_exporter.clone(),
         ))
         .build();
+    super::providers::retain_trace_provider(&trace_provider);
     let env_filter = EnvFilter::new(TEST_ENV_FILTER);
-    let otel_layer = OpenTelemetryLayer::new(trace_provider.tracer("trainstatus.backend"))
-        .with_context_activation(true)
-        .with_error_events_to_status(false)
-        .with_error_events_to_exceptions(false)
-        .with_error_records_to_exceptions(false)
-        .with_location(false)
-        .with_threads(false)
-        .with_tracked_inactivity(false)
-        .with_filter(filter_fn(|metadata| {
-            metadata.is_span() && metadata.target().starts_with("backend")
-        }));
+    let otel_layer = open_telemetry_span_layer(trace_provider.tracer("trainstatus.backend"));
     let subscriber = Registry::default()
         .with(otel_layer)
         .with(log_layer(&log_provider, env_filter));

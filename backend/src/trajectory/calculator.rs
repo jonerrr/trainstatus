@@ -65,7 +65,7 @@ pub fn compute_trajectory(
 ) -> anyhow::Result<ComputedTrajectory> {
     let generated = builder.generate_knots(trip, shape_geom)?;
     let raw_knots = generated.knots;
-    let t_now = trip.as_of.timestamp_micros() as f64 / 1e6;
+    let t_now = trip.as_of.as_microsecond() as f64 / 1e6;
     let mut knots = raw_knots;
     let source = builder.source();
     let gps_fix = if source != Source::MtaSubway {

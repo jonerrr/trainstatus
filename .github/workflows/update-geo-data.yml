@@ -2,6 +2,12 @@ name: Update Geo Data
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - geo/Dockerfile
+      - geo/config.properties
+      - .github/workflows/update-geo-data.yml
   schedule:
     - cron: "0 0 * * 0" # Every Sunday at midnight
 
@@ -31,9 +37,10 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
+          # TODO: use latest again
           images: ghcr.io/${{ github.repository_owner }}/trainstatus-geo-data
           tags: |
-            latest
+            type=raw,value=pmtiles-v1
 
       - name: Build and push Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

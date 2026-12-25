@@ -50,6 +50,15 @@ fn mta_translation_language_and_format_are_shared_across_sections() {
 }
 
 #[test]
+fn empty_gtfs_active_period_yields_no_declared_windows() {
+    let alert = Alert {
+        active_period: vec![],
+        ..Default::default()
+    };
+    assert!(active_periods(&alert).is_empty());
+}
+
+#[test]
 fn periods_require_a_valid_start_and_preserve_open_ends() {
     let alert = Alert {
         active_period: vec![
@@ -74,8 +83,8 @@ fn periods_require_a_valid_start_and_preserve_open_ends() {
     };
     let periods = active_periods(&alert);
     assert_eq!(periods.len(), 2);
-    assert_eq!(periods[0].start_time.timestamp(), 100);
+    assert_eq!(periods[0].start_time.as_second(), 100);
     assert!(periods[0].end_time.is_none());
-    assert_eq!(periods[1].start_time.timestamp(), 200);
-    assert_eq!(periods[1].end_time.unwrap().timestamp(), 300);
+    assert_eq!(periods[1].start_time.as_second(), 200);
+    assert_eq!(periods[1].end_time.unwrap().as_second(), 300);
 }

@@ -3,7 +3,10 @@ import { tick } from 'svelte';
 import { chartFixture } from '#lib/charts/fixtures.js';
 import type { RouteService, Service, Source } from '#lib/client/index.js';
 import { watchTrajectories } from '#lib/map/trajectories.svelte.js';
-import { trajectoryFixture } from '#lib/map/trajectory-fixture.js';
+import {
+	trajectoryFetcher,
+	trajectoryResponseFixture
+} from '#lib/map/trajectory-fixture.js';
 import TransitDataHarness from '#lib/test/TransitDataHarness.svelte';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -15,6 +18,7 @@ function routeService(tripIds: string[]): RouteService {
 	return {
 		trips: tripIds.map((id) => ({
 			id,
+			partition_date: '2026-10-05',
 			vehicle_id: `vehicle-${id}`,
 			direction: 0,
 			data: { source: 'mta_bus' },
@@ -22,17 +26,19 @@ function routeService(tripIds: string[]): RouteService {
 		})),
 		stops: ['S1'],
 		calls: {
-			trip: tripIds.map((_, i) => i),
+			call_offsets: Array.from({ length: tripIds.length + 1 }, (_, i) => i),
+			base_time: 1_780_000_000,
 			stop: tripIds.map(() => 0),
 			sequence: tripIds.map(() => 1),
-			arrival: tripIds.map(() => 1_780_000_000),
-			departure: tripIds.map(() => 1_780_000_030)
+			arrival: tripIds.map(() => 0),
+			dwell: tripIds.map(() => 30)
 		}
 	};
 }
 
 interface Call {
 	url: URL;
+	headers: Headers;
 	signal: AbortSignal;
 	respond: (response: Response) => void;
 }
@@ -40,8 +46,11 @@ interface Call {
 /** Fetcher whose responses the test supplies explicitly, in request order. */
 function transport() {
 	const calls: Call[] = [];
-	const json = (body: unknown, status = 200) =>
-		new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+	const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+		new Response(JSON.stringify(body), {
+			status,
+			headers: { 'content-type': 'application/json', ...headers }
+		});
 	const fetcher = ((input: RequestInfo | URL, init?: RequestInit) =>
 		new Promise<Response>((resolve, reject) => {
 			const url = new URL(String(input), location.origin);
@@ -52,7 +61,7 @@ function transport() {
 			}
 			const signal = init!.signal!;
 			signal.addEventListener('abort', () => reject(signal.reason));
-			calls.push({ url, signal, respond: resolve });
+			calls.push({ url, headers: new Headers(init?.headers), signal, respond: resolve });
 		})) as typeof fetch;
 	const routes = (call: Call) => call.url.searchParams.get('route_ids')?.split(',') ?? [];
 	const service = (source: Source, routes: Record<string, string[]>): Service => ({
@@ -73,23 +82,6 @@ function store(fetcher: typeof fetch, sources: Source[] = ['mta_bus'], historyLi
 	return data;
 }
 
-test('each app mount loads catalogs', async () => {
-	const catalog = chartFixture('mta_bus').catalog;
-	const fetcher: typeof fetch = async (input) => {
-		if (String(input).includes('/catalog/')) {
-			return new Response(JSON.stringify(catalog));
-		}
-		return new Response('[]');
-	};
-	const first = store(fetcher);
-	await settle();
-	expect(first.peekCatalog('mta_bus')?.stops).toEqual(catalog.stops);
-	first.destroy();
-	const second = store(fetcher);
-	await settle();
-	expect(second.peekCatalog('mta_bus')?.stops).toEqual(catalog.stops);
-});
-
 test('successful map polls retain source age in the shared warning until a new commit', async () => {
 	const http = transport();
 	const data = store(http.fetcher);
@@ -97,27 +89,32 @@ test('successful map polls retain source age in the shared warning until a new c
 	const stop = watchTrajectories(
 		{ sources: ['mta_bus'], at: undefined },
 		() => {},
-		async () =>
-			new Response(trajectoryFixture(), {
-				headers: { 'x-source-updated-at': String(committedAt / 1000) }
-			}),
+		trajectoryFetcher(async () =>
+			trajectoryResponseFixture(200, {
+				source: 'mta_bus',
+				updatedAt: committedAt / 1000
+			})
+		),
 		(update) => data.track(update)
 	);
 	try {
-		await stop.refresh();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(true);
 		committedAt = clock;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(false);
 		clock += 91_000;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		await settle();
 		expect(data.status.warning).toBe(true);
 		committedAt = clock;
-		await stop.refresh();
+		data.retry();
+		await settle();
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(data.status.warning).toBe(false);
 		expect(http.calls).toHaveLength(0);
@@ -501,7 +498,7 @@ test('historical failures warn while mounted and successful history never ages',
 	await view.unmount();
 });
 
-test('missing routes resolve without an error and the rest of the batch is requested again', async () => {
+test('omitted unknown routes resolve missing in a single batch response alongside known routes', async () => {
 	const http = transport();
 	const data = store(http.fetcher);
 	await render(TransitDataHarness, {
@@ -513,14 +510,12 @@ test('missing routes resolve without an error and the rest of the batch is reque
 		]
 	});
 	await settle();
-	http.calls[0].respond(http.json({ unknown_route_ids: ['Z'] }, 404));
+	http.calls[0].respond(http.json(http.service('mta_bus', Object.fromEntries([['A', ['a1']]]))));
 	await settle();
 	expect(document.querySelector('[data-missing="Z"]')).not.toBeNull();
 	expect(document.querySelector('[data-failed="Z"]')).toBeNull();
 	expect(data.status.warning).toBe(false);
-	expect(http.routes(http.calls[1])).toEqual(['A']);
-	http.calls[1].respond(http.json(http.service('mta_bus', Object.fromEntries([['A', ['a1']]]))));
-	await settle();
+	expect(http.calls).toHaveLength(1);
 	expect(text('A')).toEqual(['a1']);
 });
 
@@ -533,7 +528,7 @@ test('confirmed route absence does not age into a warning, but a failed recheck 
 		readers: [{ id: 'missing', route: 'Z' }]
 	});
 	await settle();
-	http.calls[0].respond(http.json({ unknown_route_ids: ['Z'] }, 404));
+	http.calls[0].respond(http.json(http.service('mta_bus', {})));
 	await settle();
 	expect(document.querySelector('[data-missing="Z"]')).not.toBeNull();
 	expect(data.status.warning).toBe(false);
@@ -547,7 +542,7 @@ test('confirmed route absence does not age into a warning, but a failed recheck 
 	expect(data.status.warning).toBe(true);
 	data.retry();
 	await settle();
-	http.calls[2].respond(http.json({ unknown_route_ids: ['Z'] }, 404));
+	http.calls[2].respond(http.json(http.service('mta_bus', {})));
 	await settle();
 	expect(document.querySelector('[data-failed="Z"]')).toBeNull();
 	expect(document.querySelector('[data-missing="Z"]')).not.toBeNull();
@@ -641,7 +636,6 @@ test('map-only owners and loaded peeks defer passenger requests until an itinera
 	created.push(data);
 	await settle();
 	expect(data.loadedTrip('mta_subway', '4', 't1')).toBeUndefined();
-	expect(data.loadedStopArrivals('mta_subway', 'S1').calls).toEqual([]);
 	expect(http.calls).toHaveLength(0);
 	const view = await render(TransitDataHarness, {
 		data,
@@ -768,7 +762,7 @@ test('a replacement catalog retries an active route previously reported unknown'
 	const data = store(http.fetcher);
 	await render(TransitDataHarness, { data, source: 'mta_bus', readers: [{ id: '1', route: '4' }] });
 	await settle();
-	http.calls[0].respond(http.json({ unknown_route_ids: ['4'] }, 404));
+	http.calls[0].respond(http.json(http.service('mta_bus', {})));
 	await settle();
 	expect(document.querySelector('[data-missing="4"]')).not.toBeNull();
 	expect(document.querySelector('[data-failed="4"]')).toBeNull();
@@ -781,4 +775,71 @@ test('a replacement catalog retries an active route previously reported unknown'
 	await settle();
 	expect(text('4')).toEqual(['recovered']);
 	expect(document.querySelector('[data-missing="4"]')).toBeNull();
+});
+
+test('live service and alerts send If-None-Match and handle 304 without discarding data', async () => {
+	const serviceHeaders: Headers[] = [];
+	const alertHeaders: Headers[] = [];
+	let alertStatus = 200;
+	let serviceStatus = 200;
+	const serviceBody = {
+		source: 'mta_bus' as const,
+		updated_at: clock / 1000,
+		routes: Object.fromEntries([['A', routeService(['a1'])]])
+	};
+	const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = new URL(String(input), location.origin);
+		if (url.pathname.startsWith('/api/v1/catalog/')) {
+			return new Response(JSON.stringify({ source: 'mta_bus', routes: [], stops: [] }));
+		}
+		if (url.pathname.startsWith('/api/v1/alerts/')) {
+			alertHeaders.push(new Headers(init?.headers));
+			if (alertStatus === 304) {
+				return new Response(null, { status: 304, headers: { etag: '"alerts-v1"' } });
+			}
+			return new Response('[]', {
+				status: 200,
+				headers: { 'content-type': 'application/json', etag: '"alerts-v1"' }
+			});
+		}
+		serviceHeaders.push(new Headers(init?.headers));
+		if (serviceStatus === 304) {
+			return new Response(null, { status: 304, headers: { etag: '"svc-v1"' } });
+		}
+		return new Response(JSON.stringify(serviceBody), {
+			status: 200,
+			headers: { 'content-type': 'application/json', etag: '"svc-v1"' }
+		});
+	}) as typeof fetch;
+
+	const data = store(fetcher, ['mta_bus']);
+	await render(TransitDataHarness, { data, source: 'mta_bus', readers: [{ id: '1', route: 'A' }] });
+	await settle();
+	expect(text('A')).toEqual(['a1']);
+	expect(serviceHeaders[0].get('if-none-match')).toBeNull();
+	expect(alertHeaders[0].get('if-none-match')).toBeNull();
+
+	// Next service poll revalidates with If-None-Match (alerts wait for their 60s interval).
+	alertStatus = 304;
+	serviceStatus = 304;
+	clock += 31_000;
+	document.dispatchEvent(new Event('visibilitychange'));
+	await settle();
+	expect(serviceHeaders[1].get('if-none-match')).toBe('"svc-v1"');
+	expect(alertHeaders).toHaveLength(1);
+	expect(text('A')).toEqual(['a1']);
+	expect(data.status.warning).toBe(false);
+
+	// After 60s, alerts revalidate with If-None-Match too.
+	clock += 30_000;
+	document.dispatchEvent(new Event('visibilitychange'));
+	await settle();
+	expect(alertHeaders[1].get('if-none-match')).toBe('"alerts-v1"');
+	expect(data.status.warning).toBe(false);
+
+	// 304 does not mask source commit staleness once >90s elapse since updated_at.
+	clock += 31_000;
+	document.dispatchEvent(new Event('visibilitychange'));
+	await settle();
+	expect(data.status.warning).toBe(true);
 });

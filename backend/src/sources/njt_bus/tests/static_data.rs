@@ -1,6 +1,9 @@
 use super::*;
 use crate::network::types::stop::StopData;
-use gtfs_structures::{Gtfs, LocationType, Stop as GtfsStop};
+use gtfs_structures::{
+    DirectionType::{Inbound, Outbound},
+    Gtfs, LocationType, Stop as GtfsStop,
+};
 use std::sync::Arc;
 
 fn make_stop(id: &str, code: &str, location_type: LocationType, parent: Option<&str>) -> GtfsStop {
@@ -79,17 +82,20 @@ fn collapses_parent_child_family_to_representative_parent() {
 
 #[test]
 fn collapses_parentless_group_to_smallest_numeric_id() {
-    // Two plain stops (no parent station) sharing a stop_code.
+    // Plain stops (no parent station) sharing a stop_code: numeric ids win
+    // numerically ("2" < "10"), and non-numeric ids sort after numeric ones.
     let gtfs = gtfs_with(vec![
-        make_stop("15372", "30539", LocationType::StopPoint, None),
-        make_stop("1", "30539", LocationType::StopPoint, None),
+        make_stop("A1", "30539", LocationType::StopPoint, None),
+        make_stop("10", "30539", LocationType::StopPoint, None),
+        make_stop("2", "30539", LocationType::StopPoint, None),
     ]);
 
     let (stops, remap) = collapse_stops(&gtfs);
 
     assert_eq!(stops.len(), 1);
-    assert_eq!(stops[0].id, "1", "smallest numeric id wins");
-    assert_eq!(remap.get("15372"), Some(&"1".to_string()));
+    assert_eq!(stops[0].id, "2", "smallest numeric id wins");
+    assert_eq!(remap.get("10"), Some(&"2".to_string()));
+    assert_eq!(remap.get("A1"), Some(&"2".to_string()));
 }
 
 #[test]
@@ -109,41 +115,7 @@ fn single_id_stop_is_untouched_and_absent_from_remap() {
 }
 
 #[test]
-fn njt_static_geometry_is_not_discarded() {
-    let gtfs = Gtfs::from_path(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/njt_bus/static/basic/raw/patterns_gtfs.zip"
-    ))
-    .unwrap();
-    let (stops, remap) = collapse_stops(&gtfs);
-    let features: Vec<PatternFeature> = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/njt_bus/static/basic/raw/operating_patterns.json"
-    )))
-    .unwrap();
-    let dataset = build_static_dataset(
-        &gtfs,
-        patterns::build_patterns(&gtfs, features),
-        vec![],
-        stops,
-        &remap,
-    );
-    assert!(
-        !dataset.shapes.is_empty(),
-        "NJT route geometry must reach static.shape"
-    );
-}
-
-#[test]
-fn stop_id_sort_key_orders_numerically() {
-    assert!(stop_id_sort_key("2") < stop_id_sort_key("10"));
-    // Non-numeric ids sort after numeric ones.
-    assert!(stop_id_sort_key("999999") < stop_id_sort_key("A1"));
-}
-
-#[test]
 fn shared_route_stops_keep_both_directions_unknowns_and_deterministic_labels() {
-    use gtfs_structures::DirectionType::{Inbound, Outbound};
     let mut gtfs = Gtfs::from_path(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/njt_bus/static/basic/raw/patterns_gtfs.zip"

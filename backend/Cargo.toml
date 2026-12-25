@@ -4,27 +4,25 @@ version = "2.3.2"
 edition = "2024"
 
 default-run = "backend"
+autotests = false
+autobenches = false
 
 [[bin]]
 name = "fixtures"
-path = "src/bin/fixtures.rs"
-required-features = ["fixture-capture"]
+path = "src/fixtures/main.rs"
 
 [dependencies]
 anyhow = "1.0.100"
-arrow = { version = "60.0.0", default-features = false, features = ["ipc"] }
-async-trait = "0.1.89"
 axum = { version = "0.8.6", features = ["macros"] }
 blake3 = "1.8.2"
 bytes = "1"
-chrono = { version = "0.4.42", features = ["serde"] }
-chrono-tz = "0.10.4"
+ciborium = "0.2.2"
 futures = "0.3.31"
 geo = { version = "0.33.0", features = ["use-serde"] }
 geozero = { version = "0.15.1", features = ["with-wkb"] }
-gtfs-structures = "0.52.0"
+gtfs-structures = "0.52.1"
 http = "1.2.0"
-jiff = "0.2"
+jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 moka = { version = "0.12.15", features = ["future", "sync"] }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs", "internal-logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs", "internal-logs"] }
@@ -34,20 +32,21 @@ polyline = "0.11.0"
 proj4rs = { version = "0.3.0", features = ["crs-definitions", "geo-types"] }
 prost = "0.14.1"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "multipart", "query"] }
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_bytes = "0.11.19"
 serde_json = "1.0.145"
-sqlx = { version = "0.9.0", features = ["chrono", "json", "postgres", "runtime-tokio", "sqlx-toml", "tls-rustls", "uuid"] }
 tokio = { version = "1.48.0", features = ["full"] }
 tower = { version = "0.5.2", features = ["buffer", "limit"] }
-tower-http = { version = "0.7.0", features = ["compression-br", "compression-gzip", "normalize-path", "timeout"] }
+tower-http = { version = "0.7.0", features = ["compression-br", "compression-gzip", "fs", "normalize-path", "timeout"] }
 tracing = "0.1.40"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
-utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
 utoipa-axum = "0.3.0"
 utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 uuid = { version = "1.18.1", features = ["serde", "v7"] }
-valhalla = "0.7.0"
+zstd = "0.13.3"
+
 
 [dev-dependencies]
 axum-test = "=21.1.0"
@@ -61,28 +60,22 @@ prost-build = "0.14.1"
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 
-[features]
-fixture-capture = []
-integration-tests = []
-
 [profile.profiling]
 inherits = "release"
 debug = true
 
 [[test]]
-name = "behavior"
-path = "tests/behavior.rs"
-required-features = ["fixture-capture"]
+name = "suite"
+path = "tests/suite.rs"
 
 [[test]]
-name = "integration"
-path = "tests/integration.rs"
-required-features = ["fixture-capture", "integration-tests"]
+name = "smoke"
+path = "tests/smoke.rs"
 
-[[test]]
-name = "performance"
-path = "tests/performance.rs"
-required-features = ["fixture-capture", "integration-tests"]
+[[bench]]
+name = "bench"
+path = "benches/bench.rs"
+harness = false
 
 [lints.clippy]
 pub_use = "deny"

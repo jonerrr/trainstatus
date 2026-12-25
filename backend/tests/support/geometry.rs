@@ -1,24 +1,25 @@
 // Matched geometry inputs for output contracts. Adapter normalization has separate coverage.
 
-use chrono::Duration;
+use jiff::SignedDuration;
 
 use backend::{
     geometry::Geom,
     network::{dataset::NetworkDataset, types::shape::Shape},
     operations::{
-        source::{CollectedSnapshot, RunKey},
+        identity::RunId,
+        source::CollectedSnapshot,
         types::trip::{
-            Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, NjtBusData,
-            StopTimeData, StopVisit, TripData, TripRun,
+            BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
+            NjtBusData, StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
         },
     },
     source::Source,
 };
 
-pub async fn ingest_case(pool: sqlx::PgPool, source: Source) -> super::TestOwners {
-    let stores = super::test_owners(pool);
+pub async fn ingest_case(ctx: &super::TestContext, source: Source) -> super::TestOwners {
+    let stores = super::test_owners(ctx.storage(), backend::utils::clock::Clock::System);
     let (dataset, input) = input(source);
-    stores.network.persist(&dataset).await.unwrap();
+    stores.network.persist(dataset).await.unwrap();
     stores.ingestor.ingest(input).await.unwrap();
     stores
 }
@@ -36,8 +37,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 consist_cars: vec![],
             }),
             StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                scheduled_track: None,
-                actual_track: None,
+                status: SubwayStopStatus::EnRoute,
                 platform_edges: vec![],
             }),
         ),
@@ -45,7 +45,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
             super::mta_bus_dataset(),
             "B94",
             TripData::MtaBus(MtaBusData { deviation: None }),
-            StopTimeData::MtaBus,
+            StopTimeData::MtaBus(BusStopTimeData::default()),
         ),
         Source::NjtBus => (
             super::njt_bus_dataset(),
@@ -54,7 +54,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 deviation: None,
                 headsign: "Terminal".into(),
             }),
-            StopTimeData::NjtBus,
+            StopTimeData::NjtBus(BusStopTimeData::default()),
         ),
     };
     // Keep captured source metadata, but use a small matched path and two stops so
@@ -72,11 +72,10 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
             id: id.clone(),
             source,
             geom: Geom::from(geo::LineString::from(coords)),
-            data: serde_json::json!({}),
         });
     }
     let now = super::fixtures::fixed_time();
-    let id: RunKey = uuid::Uuid::now_v7().into();
+    let id = RunId::arbitrary(&format!("geometry-{source:?}"));
     let stop_ids = if source == Source::MtaSubway {
         vec!["101".to_owned(), "102".to_owned()]
     } else if source == Source::MtaBus {
@@ -103,8 +102,9 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 trip_id: id,
                 stop_sequence: i as i32,
                 stop_id: stop_id.clone(),
-                arrival: now + Duration::seconds(30 + i as i64 * 180),
-                departure: now + Duration::seconds(40 + i as i64 * 180),
+                arrival: now + SignedDuration::from_secs(30 + i as i64 * 180),
+                departure: now + SignedDuration::from_secs(40 + i as i64 * 180),
+                updated_at: now,
                 data: stop_data.clone(),
             }
         })
@@ -118,6 +118,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
         direction: 1,
         created_at: now,
         updated_at: now,
+        partition_date: backend::operations::identity::service_date(source, now),
         data: trip_data,
     };
     (

@@ -1,32 +1,21 @@
 use super::*;
 
 #[test]
-fn past_knot_ahead_of_the_vehicle_does_not_discard_the_live_anchor() {
+fn past_knot_ahead_of_the_vehicle_and_future_knot_behind_it_are_dropped() {
     let anchor = TrajectoryKnot::new(1_000.0, 40.0);
     let mut knots = vec![
-        TrajectoryKnot::new(900.0, 10.0),
+        TrajectoryKnot::new(900.0, 40.0),
         TrajectoryKnot::new(950.0, 200.0),
         TrajectoryKnot::new(1_100.0, 200.0),
         TrajectoryKnot::new(1_050.0, 20.0),
     ];
     retain_anchor_consistent_knots(&mut knots, &anchor);
-    knots.push(anchor);
-    knots.sort_by(|a, b| {
-        a.t_event
-            .total_cmp(&b.t_event)
-            .then(a.s_m.total_cmp(&b.s_m))
-    });
-    let (collapsed, _) = collapse_backtracking_knots_with_stats(&knots);
-    assert!(
-        collapsed
-            .iter()
-            .any(|knot| knot.t_event == anchor.t_event && knot.s_m == anchor.s_m),
-        "live anchor missing: {collapsed:?}"
-    );
-    assert!(
-        collapsed
-            .iter()
-            .all(|knot| knot.t_event < anchor.t_event || knot.s_m + 1e-6 >= anchor.s_m)
+    assert_eq!(
+        knots,
+        vec![
+            TrajectoryKnot::new(900.0, 40.0),
+            TrajectoryKnot::new(1_100.0, 200.0),
+        ]
     );
 }
 

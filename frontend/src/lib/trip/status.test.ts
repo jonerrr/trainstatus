@@ -58,6 +58,7 @@ describe('tripStatusSummary', () => {
 	it('formats EN_ROUTE as en route with target stop and eta', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -70,15 +71,13 @@ describe('tripStatusSummary', () => {
 
 		const summary = tripStatusSummary(trip, [call1, call2], stopsMap, now);
 		expect(summary.description).toBe('En route to Times Sq-42 St');
-		expect(summary.stopName).toBe('Times Sq-42 St');
 		expect(summary.etaLabel).toBe('2m');
-		expect(summary.etaMinutes).toBe(2);
-		expect(summary.stopsRemaining).toBe(2);
 	});
 
 	it('formats AT_STOP as at stop', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -92,7 +91,6 @@ describe('tripStatusSummary', () => {
 		const summary = tripStatusSummary(trip, [call1, call2], stopsMap, now);
 		expect(summary.description).toBe('At Times Sq-42 St');
 		expect(summary.etaLabel).toBe('2m');
-		expect(summary.etaMinutes).toBe(2);
 	});
 
 	it.each([
@@ -103,6 +101,7 @@ describe('tripStatusSummary', () => {
 		(status, description, etaLabel) => {
 			const trip: ServiceTrip = {
 				id: 'trip-1',
+				partition_date: '2026-10-05',
 				vehicle_id: 'train-1',
 				direction: 1,
 				status: {
@@ -117,13 +116,13 @@ describe('tripStatusSummary', () => {
 			const summary = tripStatusSummary(trip, [pastCall, call2], stopsMap, now);
 			expect(summary.description).toBe(description);
 			expect(summary.etaLabel).toBe(etaLabel);
-			expect(summary.etaMinutes).toBe(0);
 		}
 	);
 
 	it('uses the displayed stop prediction even when another stop is due sooner', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -142,6 +141,7 @@ describe('tripStatusSummary', () => {
 	it('omits the countdown when the observed stop has no matching call', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -155,12 +155,12 @@ describe('tripStatusSummary', () => {
 		const summary = tripStatusSummary(trip, [call1], stopsMap, now);
 		expect(summary.description).toBe('En route to 34 St-Penn Station');
 		expect(summary.etaLabel).toBeNull();
-		expect(summary.etaMinutes).toBeNull();
 	});
 
 	it('formats INCOMING_AT / approaching as Approaching', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'bus-1',
 			direction: 0,
 			status: {
@@ -173,12 +173,12 @@ describe('tripStatusSummary', () => {
 
 		const summary = tripStatusSummary(trip, [call1], stopsMap, now);
 		expect(summary.description).toBe('Approaching Times Sq-42 St');
-		expect(summary.stopsRemaining).toBe(1);
 	});
 
 	it('formats unassigned subway train as departs from origin', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -196,6 +196,7 @@ describe('tripStatusSummary', () => {
 	it('handles null status by using next call stop', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'bus-1',
 			direction: 0,
 			status: null,
@@ -215,6 +216,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -223,9 +225,7 @@ describe('tripStatusSummary', () => {
 
 		const summary = tripStatusSummary(trip, [pastCall], stopsMap, now);
 		expect(summary.description).toBe('Trip completed');
-		expect(summary.stopsRemaining).toBe(0);
 		expect(summary.etaLabel).toBeNull();
-		expect(summary.etaMinutes).toBeNull();
 	});
 
 	it('shows Due when arrival is within 30 seconds', () => {
@@ -235,6 +235,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -243,7 +244,6 @@ describe('tripStatusSummary', () => {
 
 		const summary = tripStatusSummary(trip, [dueCall], stopsMap, now);
 		expect(summary.etaLabel).toBe('Due');
-		expect(summary.etaMinutes).toBe(0);
 	});
 
 	it('handles dwell/layover when arrival is in the past but departure is in the future', () => {
@@ -254,6 +254,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: {
@@ -265,9 +266,7 @@ describe('tripStatusSummary', () => {
 		};
 
 		const summary = tripStatusSummary(trip, [dwellCall, call2], stopsMap, now);
-		expect(summary.etaMinutes).toBe(2);
 		expect(summary.etaLabel).toBe('2m');
-		expect(summary.stopsRemaining).toBe(2);
 	});
 
 	it('shows Due during dwell/layover when departure is within 30 seconds', () => {
@@ -278,6 +277,7 @@ describe('tripStatusSummary', () => {
 		};
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			status: null,
@@ -285,7 +285,6 @@ describe('tripStatusSummary', () => {
 		};
 
 		const summary = tripStatusSummary(trip, [dwellDueCall], stopsMap, now);
-		expect(summary.etaMinutes).toBe(0);
 		expect(summary.etaLabel).toBe('Due');
 	});
 });
@@ -294,6 +293,7 @@ describe('tripVehicleSummary', () => {
 	it('formats subway consist model and car count', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			data: {
@@ -310,6 +310,7 @@ describe('tripVehicleSummary', () => {
 	it('formats subway consist with car count only', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
 			data: {
@@ -326,6 +327,7 @@ describe('tripVehicleSummary', () => {
 	it('formats bus vehicle ID and delay deviation', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -343,6 +345,7 @@ describe('tripVehicleSummary', () => {
 	it('formats early bus deviation', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -359,6 +362,7 @@ describe('tripVehicleSummary', () => {
 	it('omits deviation if within 2 minutes', () => {
 		const trip: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: '5842',
 			direction: 0,
 			data: {
@@ -371,19 +375,29 @@ describe('tripVehicleSummary', () => {
 		expect(summary.deviationText).toBeUndefined();
 	});
 
-	it('returns safe undefined summary for unexpected source', () => {
-		const trip = {
+	it('formats subway consist from car list when consist metadata is absent and omits empty consist', () => {
+		const singleCar: ServiceTrip = {
 			id: 'trip-1',
+			partition_date: '2026-10-05',
 			vehicle_id: 'train-1',
 			direction: 1,
-			data: { source: 'unexpected_source' as never }
-		} as ServiceTrip;
+			data: {
+				source: 'mta_subway',
+				consist_cars: [{ number: '7244' }]
+			}
+		};
+		expect(tripVehicleSummary(singleCar).vehicleLabel).toBe('1 car');
 
-		const summary = tripVehicleSummary(trip);
-		expect(summary).toEqual({
-			vehicleLabel: undefined,
-			deviationText: undefined,
-			deviationTone: undefined
-		});
+		const unavailable: ServiceTrip = {
+			id: 'trip-1',
+			partition_date: '2026-10-05',
+			vehicle_id: 'train-1',
+			direction: 1,
+			data: {
+				source: 'mta_subway',
+				consist_cars: []
+			}
+		};
+		expect(tripVehicleSummary(unavailable).vehicleLabel).toBeUndefined();
 	});
 });

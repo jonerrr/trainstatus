@@ -1,7 +1,7 @@
 amends "package://github.com/jdx/hk/releases/download/v2.11.1/hk@2.11.1#/Config.pkl"
 import "package://github.com/jdx/hk/releases/download/v2.11.1/hk@2.11.1#/Builtins.pkl"
 
-local code = List("**/*.rs", "Cargo.toml", "Cargo.lock", "mise.toml", "migrations/**", ".sqlx/**", "protos/**", "tests/**")
+local code = List("**/*.rs", "Cargo.toml", "Cargo.lock", "mise.toml", "protos/**", "tests/**")
 
 steps {
   ["rustfmt"] = (Builtins.rustfmt) {
@@ -16,12 +16,12 @@ steps {
   ["clippy"] = (Builtins.cargo_clippy) {
     glob = code
     // Clippy compiles provider URLs but never fetches them.
-    check = "MTA_API_URL=https://mta.invalid cargo clippy --locked --all-targets --all-features -- -D warnings"
+    check = "MTA_API_URL=https://mta.invalid cargo clippy --locked --all-targets -- -D warnings"
     fix = check
   }
-  ["unit-tests"] {
+  ["tests"] {
     glob = code
-    check = "mise run test:unit"
+    check = "mise run test"
     depends = "clippy"
   }
   ["no-scoped-pub"] {

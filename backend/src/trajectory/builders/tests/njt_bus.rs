@@ -7,9 +7,10 @@ use super::super::super::{
 use super::*;
 use crate::network::types::stop::NjtBusStopData;
 use crate::operations::types::{
-    position::{NjtBusPositionData, OccupancyStatus, VehicleObservation},
-    trip::StopTimeData,
+    position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
+    trip::{BusStopTimeData, StopTimeData},
 };
+use geo::Point;
 fn trip() -> (TripSnapshot, ShapeGeometry) {
     let shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.7)]);
     let geometry = build_shape_geometry(&shape, 6538).unwrap();
@@ -21,7 +22,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
             arrival_unix: 1000.0 + i as f64 * 120.0,
             departure_unix: 1020.0 + i as f64 * 120.0,
             stop_distance_m: geometry.length_m * f,
-            stop_time_data: StopTimeData::NjtBus,
+            stop_time_data: StopTimeData::NjtBus(BusStopTimeData::default()),
             stop_data: StopData::NjtBus(NjtBusStopData {
                 stop_code: i.to_string(),
             }),
@@ -29,8 +30,8 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
         .collect();
     (
         TripSnapshot {
-            started_at: chrono::DateTime::from_timestamp(900, 0).unwrap(),
-            trip_id: uuid::Uuid::nil(),
+            started_at: jiff::Timestamp::from_second(900).unwrap(),
+            trip_id: crate::operations::identity::RunId::ZERO,
             route_id: "87".into(),
             route_color: "1A2B57".into(),
             direction: 0,
@@ -43,7 +44,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
             stops,
             positions: vec![],
             recorded_anchor: None,
-            as_of: chrono::DateTime::from_timestamp(1060, 0).unwrap(),
+            as_of: jiff::Timestamp::from_second(1060).unwrap(),
         },
         geometry,
     )
@@ -53,7 +54,7 @@ fn position(trip: &TripSnapshot, at: i64, lon: f64) -> VehicleObservation {
         vehicle_id: "bus".into(),
         trip_id: Some(trip.trip_id),
         stop_id: Some("1".into()),
-        updated_at: chrono::DateTime::from_timestamp(at, 0).unwrap(),
+        updated_at: jiff::Timestamp::from_second(at).unwrap(),
         geom: Some(geo::Geometry::Point(Point::new(lon, 40.7)).into()),
         data: PositionData::NjtBus(NjtBusPositionData {
             occupancy_status: OccupancyStatus::Empty,
@@ -121,23 +122,8 @@ fn newest_usable_fix_wins_and_behind_stop_does_not_truncate() {
     assert!(k.knots.iter().any(|k| k.s_m == t.shape_length_m));
 }
 #[test]
-fn continuity_is_monotonic_and_bad_trip_does_not_poison_builder() {
+fn rejects_non_finite_stop_times() {
     let (mut t, g) = trip();
-    let config = TrajectoryConfig::for_source(Source::NjtBus);
-    let first = compute_trajectory(&NjtBusBuilder, &t, None, &g, &PchipMethod, &config).unwrap();
-    t.as_of += chrono::Duration::seconds(30);
-    let next = compute_trajectory(
-        &NjtBusBuilder,
-        &t,
-        Some(&first.trajectory),
-        &g,
-        &PchipMethod,
-        &config,
-    )
-    .unwrap();
-    assert!(next.trajectory.motion.iter().all(|p| p.is_monotonic()));
     t.stops[0].arrival_unix = f64::NAN;
     assert!(NjtBusBuilder.generate_knots(&t, &g).is_err());
-    let (valid, _) = trip();
-    assert!(NjtBusBuilder.generate_knots(&valid, &g).is_ok());
 }

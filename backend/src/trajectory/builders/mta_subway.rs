@@ -135,7 +135,7 @@ impl MtaSubwayBuilder {
         )?;
 
         Some(TrajectoryKnot::new(
-            trip.as_of.timestamp() as f64,
+            trip.as_of.as_second() as f64,
             projected_s.clamp(0.0, trip.shape_length_m),
         ))
     }

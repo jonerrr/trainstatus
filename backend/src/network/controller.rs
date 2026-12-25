@@ -1,10 +1,27 @@
-use super::{index::NetworkIndex, store::Network};
+use super::{
+    dataset::NetworkDataset,
+    index::NetworkIndex,
+    store::{Network, StaticValidationFailed},
+};
+use crate::config::ProviderConfig;
+use crate::recording::{
+    format::{FailureStage, StreamKind},
+    runtime::{AttemptHandle, CaptureRuntime},
+};
 use crate::source::Source;
-use crate::sources::StaticAdapter;
 use crate::telemetry::{Operation, operation, operation_error_type};
+use crate::utils::clock::Clock;
+use futures::future::BoxFuture;
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
+use uuid::Uuid;
+
+pub type StaticCollectFn = Arc<
+    dyn for<'a> Fn(&'a AttemptHandle, &'a Clock) -> BoxFuture<'a, anyhow::Result<NetworkDataset>>
+        + Send
+        + Sync,
+>;
 
 type ResponseSender = oneshot::Sender<anyhow::Result<()>>;
 
@@ -12,43 +29,66 @@ type ResponseSender = oneshot::Sender<anyhow::Result<()>>;
 pub enum UpdateRequest {
     /// Ensure data is up to date, returns immediately if no update needed
     EnsureUpdated { respond_to: ResponseSender },
-    /// Force an import regardless of staleness (e.g., after a FK violation)
+    /// Force an import regardless of staleness (e.g., after a missing static reference)
     ForceUpdate { respond_to: ResponseSender },
+    /// Best-effort refresh triggered by capture startup; must not block or fail `EnsureUpdated`
+    /// while a fresh restored revision already exists.
+    RefreshForCapture { respond_to: ResponseSender },
 }
 
-/// The controller injected into your Realtime/API state
+/// The controller injected into Realtime/API state
 #[derive(Clone)]
 pub struct NetworkController {
-    // Map each Source to its specific command channel
     senders: Arc<HashMap<Source, mpsc::Sender<UpdateRequest>>>,
     network_index: NetworkIndex,
-    workers: Arc<Vec<tokio::task::AbortHandle>>,
+    workers: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl NetworkController {
     pub fn shutdown(&self) {
-        for worker in self.workers.iter() {
+        let workers = self.workers.lock().unwrap();
+        for worker in workers.iter() {
             worker.abort();
         }
     }
+
+    pub async fn join(&self, timeout: std::time::Duration) {
+        let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let join = async {
+            for worker in &mut workers {
+                let _ = worker.await;
+            }
+        };
+        if tokio::time::timeout(timeout, join).await.is_err() {
+            for worker in &workers {
+                worker.abort();
+            }
+        }
+    }
+
     pub fn network_index(&self) -> NetworkIndex {
         self.network_index.clone()
     }
 
     /// Ensures static data is up to date. Returns immediately if no update is needed,
     /// or waits for an ongoing/new update to complete if data is stale.
-    /// Call this before processing realtime data to avoid FK errors.
     pub async fn ensure_updated(&self, source: Source) -> anyhow::Result<()> {
         self.send_request(source, |tx| UpdateRequest::EnsureUpdated { respond_to: tx })
             .await
     }
 
     /// Forces a re-import of static data regardless of staleness.
-    /// Use this when a FK violation indicates missing static rows that are within
-    /// the normal refresh window.
     pub async fn force_update(&self, source: Source) -> anyhow::Result<()> {
         self.send_request(source, |tx| UpdateRequest::ForceUpdate { respond_to: tx })
             .await
+    }
+
+    /// Requests a capture-initiated background refresh that does not gate fresh live polls.
+    pub async fn request_capture_refresh(&self, source: Source) -> anyhow::Result<()> {
+        self.send_request(source, |tx| UpdateRequest::RefreshForCapture {
+            respond_to: tx,
+        })
+        .await
     }
 
     async fn send_request(
@@ -72,45 +112,119 @@ impl NetworkController {
     }
 }
 
-pub async fn run(network: &Network, adapters: Vec<Arc<dyn StaticAdapter>>) -> NetworkController {
+pub async fn run(
+    network: &Network,
+    clock: &Clock,
+    capture: &CaptureRuntime,
+    providers: Arc<ProviderConfig>,
+    stop: watch::Receiver<bool>,
+) -> NetworkController {
+    let collectors = Source::ALL
+        .into_iter()
+        .map(|source| {
+            let providers = providers.clone();
+            let collect: StaticCollectFn = Arc::new(move |handle, clock| {
+                let providers = providers.clone();
+                Box::pin(async move {
+                    crate::sources::collect_static(source, handle.inputs(&providers), clock).await
+                })
+            });
+            (source, collect)
+        })
+        .collect();
+    run_with_collectors(network, collectors, clock, capture, stop).await
+}
+
+pub async fn run_with_collectors(
+    network: &Network,
+    collectors: Vec<(Source, StaticCollectFn)>,
+    clock: &Clock,
+    capture: &CaptureRuntime,
+    stop: watch::Receiver<bool>,
+) -> NetworkController {
     let network_index = network.network_index();
     let mut senders = HashMap::new();
     let mut tasks = Vec::new();
 
-    for adapter in adapters {
+    for (source, collect) in collectors {
         let (tx, rx) = mpsc::channel::<UpdateRequest>(100);
-        senders.insert(adapter.source(), tx);
+        senders.insert(source, tx);
 
         let network = network.clone();
+        let clock = clock.clone();
+        let capture = capture.clone();
+        let stop = stop.clone();
 
-        // Spawn handler for each source
         tasks.push(tokio::spawn(async move {
-            run_source_handler(network, adapter, rx).await;
+            run_source_handler(network, source, collect, rx, clock, capture, stop).await;
         }));
     }
 
     NetworkController {
         senders: Arc::new(senders),
         network_index,
-        workers: Arc::new(
-            tasks
-                .iter()
-                .map(tokio::task::JoinHandle::abort_handle)
-                .collect(),
-        ),
+        workers: Arc::new(std::sync::Mutex::new(tasks)),
     }
+}
+
+async fn import_with_capture(
+    source: Source,
+    collect: &StaticCollectFn,
+    network: &Network,
+    clock: &Clock,
+    capture: &CaptureRuntime,
+) -> anyhow::Result<()> {
+    let handle = capture.begin_attempt(source, StreamKind::Static, None);
+    let dataset = match collect(&handle, clock).await {
+        Ok(dataset) => dataset,
+        Err(error) => {
+            handle.finish_err(None);
+            return Err(error);
+        }
+    };
+    if dataset.source != source {
+        handle.finish_err(Some(FailureStage::Validate));
+        anyhow::bail!("Static adapter returned another source");
+    }
+    let expanded_at = dataset.schedule_expanded_at;
+    let revision_id = Uuid::now_v7();
+    network
+        .persist_revision(dataset, revision_id, None, move |result| match result {
+            Ok(imported_at) => handle.finish_static_success(
+                revision_id,
+                imported_at,
+                expanded_at.unwrap_or(imported_at),
+            ),
+            Err(error) => handle.finish_err(Some(if error.is::<StaticValidationFailed>() {
+                FailureStage::Validate
+            } else {
+                FailureStage::Persist
+            })),
+        })
+        .await
 }
 
 async fn run_source_handler(
     network: Network,
-    adapter: Arc<dyn StaticAdapter>,
+    source: Source,
+    collect: StaticCollectFn,
     mut rx: mpsc::Receiver<UpdateRequest>,
+    clock: Clock,
+    capture: CaptureRuntime,
+    mut stop: watch::Receiver<bool>,
 ) {
+    let refresh_interval = source.static_refresh_interval();
     let mut pending_waiters: Vec<ResponseSender> = Vec::new();
     let mut imports = tokio::task::JoinSet::new();
+    let mut active_capture_only = false;
     loop {
+        let stop_future = async {
+            let _ = stop.wait_for(|v| *v).await;
+        };
         tokio::select! {
+            _ = stop_future => break,
             Some(result) = imports.join_next(), if !imports.is_empty() => {
+                active_capture_only = false;
                 let result = result.unwrap_or_else(|error| Err(error.into()));
                 for waiter in pending_waiters.drain(..) {
                     let response = result.as_ref().map(|_| ()).map_err(|error| anyhow::anyhow!("{error:#}"));
@@ -119,42 +233,62 @@ async fn run_source_handler(
             }
             request = rx.recv() => {
                 let Some(request) = request else { break };
-                let (waiter, force) = match request {
-                    UpdateRequest::EnsureUpdated { respond_to } => (respond_to, false),
-                    UpdateRequest::ForceUpdate { respond_to } => (respond_to, true),
+                let (waiter, force, capture_only) = match request {
+                    UpdateRequest::EnsureUpdated { respond_to } => (respond_to, false, false),
+                    UpdateRequest::ForceUpdate { respond_to } => (respond_to, true, false),
+                    UpdateRequest::RefreshForCapture { respond_to } => (respond_to, true, true),
                 };
                 if !imports.is_empty() {
+                    if !force && active_capture_only {
+                        match network.needs_import(source, refresh_interval).await {
+                            Ok(false) => { let _ = waiter.send(Ok(())); continue; }
+                            Err(error) => { let _ = waiter.send(Err(error)); continue; }
+                            Ok(true) => {}
+                        }
+                    }
+                    if !capture_only {
+                        active_capture_only = false;
+                    }
                     pending_waiters.push(waiter);
                     continue;
                 }
                 if !force {
-                    match network.needs_import(adapter.source(), adapter.refresh_interval()).await {
+                    match network.needs_import(source, refresh_interval).await {
                         Ok(false) => { let _ = waiter.send(Ok(())); continue; }
                         Err(error) => { let _ = waiter.send(Err(error)); continue; }
                         Ok(true) => {}
                     }
                 }
+                active_capture_only = capture_only;
                 pending_waiters.push(waiter);
                 while let Ok(request) = rx.try_recv() {
-                    pending_waiters.push(match request {
-                        UpdateRequest::EnsureUpdated { respond_to } |
-                        UpdateRequest::ForceUpdate { respond_to } => respond_to,
-                    });
+                    match request {
+                        UpdateRequest::EnsureUpdated { respond_to } => {
+                            if active_capture_only
+                                && matches!(network.needs_import(source, refresh_interval).await, Ok(false))
+                            {
+                                let _ = respond_to.send(Ok(()));
+                            } else {
+                                active_capture_only = false;
+                                pending_waiters.push(respond_to);
+                            }
+                        }
+                        UpdateRequest::ForceUpdate { respond_to } => {
+                            active_capture_only = false;
+                            pending_waiters.push(respond_to);
+                        }
+                        UpdateRequest::RefreshForCapture { respond_to } => {
+                            pending_waiters.push(respond_to);
+                        }
+                    }
                 }
                 let network = network.clone();
-                let adapter = adapter.clone();
-                let source = adapter.source();
+                let collect = collect.clone();
+                let clock = clock.clone();
+                let capture = capture.clone();
                 imports.spawn(async move {
                     operation(source, Operation::StaticImport, async move {
-                        let result = async {
-                            let dataset = adapter.collect().await?;
-                            anyhow::ensure!(
-                                dataset.source == adapter.source(),
-                                "Static adapter returned another source"
-                            );
-                            network.persist(&dataset).await
-                        }
-                        .await;
+                        let result = import_with_capture(source, &collect, &network, &clock, &capture).await;
                         match &result {
                             Ok(()) => info!(
                                 name: "trainstatus.static.completed",

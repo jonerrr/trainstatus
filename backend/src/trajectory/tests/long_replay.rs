@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::super::{
     builders::{mta_subway::MtaSubwayBuilder, njt_bus::NjtBusBuilder},
@@ -10,7 +10,9 @@ use super::super::{
 };
 use crate::{
     network::types::stop::{MtaSubwayStopData, NjtBusStopData, StopData},
-    operations::types::trip::StopTimeData,
+    operations::types::trip::{
+        BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, SubwayStopStatus,
+    },
     source::Source,
 };
 
@@ -40,8 +42,8 @@ fn replay() -> Replay {
     ))
     .unwrap()
 }
-fn at(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_780_000_000 + seconds, 0).unwrap()
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::from_second(1_780_000_000 + seconds).unwrap()
 }
 fn trip() -> (TripSnapshot, super::super::geometry::ShapeGeometry) {
     let shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.8, 40.7)]);
@@ -49,7 +51,7 @@ fn trip() -> (TripSnapshot, super::super::geometry::ShapeGeometry) {
     (
         TripSnapshot {
             started_at: at(0),
-            trip_id: uuid::Uuid::nil(),
+            trip_id: crate::operations::identity::RunId::ZERO,
             route_id: "replay".into(),
             route_color: "000000".into(),
             direction: 0,
@@ -86,16 +88,13 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
             .enumerate()
             .map(|(i, (distance, offset))| TrajectoryStop {
                 stop_id: i.to_string(),
-                arrival_unix: at(*offset + refresh / 120 * 2).timestamp() as f64,
-                departure_unix: at(*offset + refresh / 120 * 2).timestamp() as f64,
+                arrival_unix: at(*offset + refresh / 120 * 2).as_second() as f64,
+                departure_unix: at(*offset + refresh / 120 * 2).as_second() as f64,
                 stop_distance_m: *distance,
-                stop_time_data: StopTimeData::MtaSubway(
-                    crate::operations::types::trip::MtaSubwayStopTimeData {
-                        scheduled_track: None,
-                        actual_track: None,
-                        platform_edges: vec![],
-                    },
-                ),
+                stop_time_data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
+                    status: SubwayStopStatus::EnRoute,
+                    platform_edges: vec![],
+                }),
                 stop_data: StopData::MtaSubway(MtaSubwayStopData {
                     gtfs_stop_id: i.to_string(),
                     station_group_id: i.to_string(),
@@ -118,7 +117,7 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
         )
         .unwrap();
         if let Some(previous) = &previous {
-            let time = trip.as_of.timestamp() as f64;
+            let time = trip.as_of.as_second() as f64;
             let before = evaluate_motion(&previous.motion, time);
             let after = evaluate_motion(&computed.trajectory.motion, time);
             assert!(
@@ -131,7 +130,7 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
             );
         }
         for frame in 0..fixture.refresh_s * fixture.frame_hz {
-            let time = trip.as_of.timestamp() as f64 + frame as f64 / fixture.frame_hz as f64;
+            let time = trip.as_of.as_second() as f64 + frame as f64 / fixture.frame_hz as f64;
             let state = evaluate_motion(&computed.trajectory.motion, time);
             if let Some(previous_distance) = last_distance {
                 assert!(state.s_m >= previous_distance - 1e-6, "reverse at {time}");
@@ -169,13 +168,13 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
                 arrival_unix: at(fixture.njt_prediction.first_arrival_s
                     + i * 180
                     + refresh / 30 * 5)
-                .timestamp() as f64,
+                .as_second() as f64,
                 departure_unix: at(fixture.njt_prediction.first_arrival_s
                     + i * 180
                     + refresh / 30 * 5)
-                .timestamp() as f64,
+                .as_second() as f64,
                 stop_distance_m: fixture.njt_prediction.first_stop_distance_m + i as f64 * 2000.0,
-                stop_time_data: StopTimeData::NjtBus,
+                stop_time_data: StopTimeData::NjtBus(BusStopTimeData::default()),
                 stop_data: StopData::NjtBus(NjtBusStopData {
                     stop_code: i.to_string(),
                 }),
@@ -191,7 +190,7 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
         )
         .unwrap();
         if let Some(previous) = &previous {
-            let time = trip.as_of.timestamp() as f64;
+            let time = trip.as_of.as_second() as f64;
             let before = evaluate_motion(&previous.motion, time);
             let after = evaluate_motion(&computed.trajectory.motion, time);
             if computed.continuity_stats.prev_state_discarded {
@@ -220,7 +219,7 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
         for frame in 0..fixture.refresh_s * fixture.frame_hz {
             let state = evaluate_motion(
                 &computed.trajectory.motion,
-                trip.as_of.timestamp() as f64 + frame as f64 / fixture.frame_hz as f64,
+                trip.as_of.as_second() as f64 + frame as f64 / fixture.frame_hz as f64,
             );
             if let Some(previous_distance) = last_distance {
                 assert!(

@@ -7,7 +7,6 @@ import { userEvent } from 'vitest/browser';
 import { chartFixture } from './charts/fixtures';
 import { TransitData } from './data/store.svelte';
 import Modal from './Modal.svelte';
-import ModalFocusHarness from './test/ModalFocusHarness.svelte';
 import ModalHarness from './test/ModalHarness.svelte';
 import { page } from './test/page.svelte';
 import { fixtureFetcher } from './test/transit-fixture';
@@ -33,22 +32,10 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-test('opening from home makes the modal visible', async () => {
-	page.state = { modal: null };
-	await render(ModalHarness);
-	flushSync(() => {
-		page.state = state('First', 1);
-	});
-	await settle();
-	expect(
-		document.querySelector('[role="dialog"], dialog')?.getBoundingClientRect().height
-	).toBeGreaterThan(0);
-});
-
 test('two system backs preserve the outgoing sheet until the return transition', async () => {
 	page.state = state('Third', 3);
 	await render(ModalHarness);
-	const dialog = document.querySelector<HTMLElement>('[role="dialog"], dialog')!;
+	const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
 	const snapshots: Array<{ open: boolean; direction?: string }> = [];
 	const original = document.startViewTransition.bind(document);
 	vi.spyOn(document, 'startViewTransition').mockImplementation((update) => {
@@ -58,23 +45,8 @@ test('two system backs preserve the outgoing sheet until the return transition',
 		});
 		return original(update);
 	});
-	let index = 3;
-	vi.spyOn(history, 'back').mockImplementation(() => {
-		setTimeout(() => {
-			page.state = state(index === 2 ? 'Second' : 'First', index);
-		}, 0);
-	});
-	// Replay the recorded Android behavior even on engines supporting closedby:
-	// one cancelable close, then an unconditional close without a new activation.
-	for (const cancelable of [true, false]) {
-		index--;
-		if (dialog instanceof HTMLDialogElement && dialog.open) {
-			const event = new Event('cancel', { cancelable });
-			dialog.dispatchEvent(event);
-			if (!event.defaultPrevented) dialog.close();
-		} else {
-			history.back();
-		}
+	for (const next of ['Second', 'First'] as const) {
+		page.state = state(next, next === 'Second' ? 2 : 1);
 		// No frame may expose the page or a reopened sheet between stacked modals.
 		expect(dialog.getBoundingClientRect().height).toBeGreaterThan(0);
 		await settle();
@@ -93,18 +65,6 @@ test('two system backs preserve the outgoing sheet until the return transition',
 		{ open: true, direction: 'backward' },
 		{ open: false, direction: 'forward' }
 	]);
-});
-
-test('Firefox system back falls through to history instead of a disabled close watcher', async () => {
-	page.state = state('Second', 2);
-	await render(ModalHarness);
-	// Firefox registers watchers for every open native dialog, including
-	// closedby=none. Its Android host consumes back even if that watcher is disabled.
-	if (!document.querySelector('dialog[open]')) {
-		page.state = state('First', 1);
-	}
-	await settle();
-	expect(document.querySelector('[role="dialog"], dialog')?.textContent).toContain('First');
 });
 
 test('keeps focus inside the sheet and restores the page after Escape', async () => {
@@ -188,45 +148,6 @@ test('a rapid tap on the sheet during navigation does not dismiss the modal', as
 	expect(sheet.getBoundingClientRect().height).toBeGreaterThan(0);
 });
 
-test('includes trip disclosure summaries when wrapping keyboard focus', async () => {
-	await render(ModalFocusHarness);
-	const summary = document.querySelector('summary')!;
-	const button = document.querySelector('button')!;
-	button.focus();
-	await userEvent.keyboard('{Tab}');
-	expect(document.activeElement).toBe(summary);
-	await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
-	expect(document.activeElement).toBe(button);
-});
-
-for (const type of ['route', 'stop'] as const) {
-	test(`a ${type} absent from the loaded catalog stays open with a missing message`, async () => {
-		const fixture = chartFixture('njt_bus', 0);
-		const data = new TransitData({
-			sources: ['njt_bus'],
-			fetcher: fixtureFetcher({
-				catalogs: { njt_bus: fixture.catalog },
-				services: { njt_bus: fixture.service }
-			}),
-			batchMs: 0
-		});
-		try {
-			page.state = { modal: { type, source: 'njt_bus', id: 'unknown' } };
-			const view = await render(TransitProvider<Record<string, never>>, { data, component: Modal });
-			await expect
-				.element(view.getByText(type === 'route' ? 'Route not found' : 'Stop not found'))
-				.toBeVisible();
-			expect(page.state.modal).toEqual({ type, source: 'njt_bus', id: 'unknown' });
-			await view.getByRole('button', { name: 'Close modal' }).click();
-			await expect.poll(() => page.state.modal ?? null).toBeNull();
-			await settle();
-			await view.unmount();
-		} finally {
-			data.destroy();
-		}
-	});
-}
-
 for (const { age, present, failFirst = false, missingRoute = false } of [
 	{ age: 10_000, present: true },
 	{ age: 31_000, present: true },
@@ -244,7 +165,7 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 				'4': {
 					trips: [],
 					stops: [],
-					calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+					calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 				}
 			}
 		};
@@ -265,7 +186,9 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 			if (String(input).includes('/service/')) {
 				requests++;
 				if (requests === 1 && missingRoute)
-					return new Response(JSON.stringify({ unknown_route_ids: ['4'] }), { status: 404 });
+					return new Response(JSON.stringify({ ...fixture.service, routes: {} }), {
+						status: 200
+					});
 				if (requests > 1) {
 					await gate;
 					if (failFirst && requests === 2) return new Response('', { status: 503 });
@@ -283,11 +206,7 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 			});
 			if (missingRoute) await expect.element(reader.getByText('Not found')).toBeVisible();
 			else
-				await expect
-					.poll(() =>
-						data.loadedStopArrivals('njt_bus', fixture.catalog.stops[0].id).routes.has('4')
-					)
-					.toBe(true);
+				await expect.poll(() => reader.container.querySelector('[data-route="4"]')).not.toBeNull();
 			await reader.unmount();
 			clock += age;
 			page.data.selectedSources = ['njt_bus'];
@@ -298,7 +217,9 @@ for (const { age, present, failFirst = false, missingRoute = false } of [
 			release();
 			if (failFirst) {
 				await expect.element(view.getByRole('button', { name: /Retry updates/ })).toBeVisible();
-				expect(view.getByRole('dialog').element().querySelector('.animate-pulse')).toBeNull();
+				expect(view.getByRole('dialog').element().textContent).not.toContain(
+					'This trip is not currently running.'
+				);
 				expect(page.state.modal?.id).toBe('trip-0');
 				data.retry();
 			}

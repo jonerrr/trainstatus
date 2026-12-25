@@ -1,6 +1,3 @@
-#[cfg(test)]
-use geo::Point;
-
 use super::super::{
     builder::{
         NEXT_STOP_CEILING_TOLERANCE_M, TrajectoryBuilder, collapse_backtracking_knots_with_stats,
@@ -10,8 +7,6 @@ use super::super::{
     types::{GeneratedKnots, KnotGenerationStats, TrajectoryKnot, TripSnapshot},
 };
 use crate::network::types::stop::StopData;
-#[cfg(test)]
-use crate::operations::types::position::PositionData;
 use crate::source::Source;
 
 #[derive(Default)]
@@ -73,7 +68,7 @@ impl TrajectoryBuilder for NjtBusBuilder {
             knots.push(anchor);
         }
         if live_anchor.is_none() && trip.recorded_anchor.is_none() {
-            let started = trip.started_at.timestamp_micros() as f64 / 1e6;
+            let started = trip.started_at.as_microsecond() as f64 / 1e6;
             if let Some(first) = knots.first()
                 && first.s_m > 1.0
                 && first.t_event > started

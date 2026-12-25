@@ -14,8 +14,8 @@
 	import Filters from '../map/Filters.svelte';
 	import { MapFilters } from '../map/filters.svelte';
 	import type { VehiclePicker } from '../map/interactions';
-	import { renderUnitTableFromIPC, type RenderUnitTable } from '../map/trajectory';
-	import { trajectoryFixture } from '../map/trajectory-fixture';
+	import type { RenderUnitTable } from '../map/trajectory';
+	import { trajectoryTableFixture } from '../map/trajectory-fixture';
 	import TripMarkers from '../map/TripMarkers.svelte';
 
 	// Vitest's module instrumentation runs in the window, not worker globals.
@@ -42,16 +42,14 @@
 		tables = new Map([
 			[
 				'mta_subway',
-				renderUnitTableFromIPC(
-					trajectoryFixture(['one'], 200, {
-						positions: [
-							[-0.001, 0],
-							[0.001, 0]
-						],
-						distances: [0, 200],
-						motion: [{ t0: 100, t1: 200, a: 100, b: 0, c: 0, d: 0 }]
-					})
-				)
+				trajectoryTableFixture(200, {
+					positions: [
+						[-0.001, 0],
+						[0.001, 0]
+					],
+					distances: [0, 200],
+					motion: [{ t0: 100, t1: 200, a: 100, b: 0, c: 0, d: 0 }]
+				})
 			]
 		]),
 		at,

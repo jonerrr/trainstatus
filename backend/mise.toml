@@ -1,30 +1,24 @@
 [env]
-VALHALLA_TILE_EXTRACT = "../geo/artifacts/valhalla_tiles.tar"
-SQLX_OFFLINE = "true"
-
-[tasks."sqlx:prepare"]
-description = "Refresh checked-query metadata against the configured migrated database"
-secrets = ["MTA_API_URL"]
-env = { SQLX_OFFLINE = "false" }
-run = "cargo sqlx prepare -- --all-targets --features fixture-capture,integration-tests"
-
-[tasks."sqlx:check"]
-description = "Check committed query metadata against the configured migrated database"
-secrets = ["MTA_API_URL"]
-env = { SQLX_OFFLINE = "false" }
-run = "cargo sqlx prepare --check -- --all-targets --features fixture-capture,integration-tests"
-
-[tasks.migrate]
-run = "sqlx migrate run"
+TRAINSTATUS_BASEMAP_PMTILES = "../geo/artifacts/basemap.pmtiles"
+TRAINSTATUS_MAP_GLYPHS_DIR = "../geo/artifacts/glyphs"
+TRAINSTATUS_DATA_DIR = "data"
 
 [tasks.dev]
-depends = ["//backend:migrate"]
-secrets = ["MTA_API_URL", "MTA_OBA_API_KEY", "NJT_USERNAME", "NJT_PASSWORD"]
+secrets = [
+  "MTA_API_URL",
+  "TRAINSTATUS_MTA_OBA_API_KEY",
+  "TRAINSTATUS_NJT_USERNAME",
+  "TRAINSTATUS_NJT_PASSWORD",
+]
 run = "cargo run"
 
 [tasks."dev:telemetry"]
-depends = ["//backend:migrate"]
-secrets = ["MTA_API_URL", "MTA_OBA_API_KEY", "NJT_USERNAME", "NJT_PASSWORD"]
+secrets = [
+  "MTA_API_URL",
+  "TRAINSTATUS_MTA_OBA_API_KEY",
+  "TRAINSTATUS_NJT_USERNAME",
+  "TRAINSTATUS_NJT_PASSWORD",
+]
 description = "Run the backend with OTLP export to the local Datadog Agent"
 env = { OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318", OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf", OTEL_SERVICE_NAME = "trainstatus-backend", OTEL_RESOURCE_ATTRIBUTES = "deployment.environment.name=development", OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = "Delta" }
 run = "cargo run"
@@ -34,79 +28,124 @@ secrets = ["MTA_API_URL"]
 run = "podman build -f Dockerfile --build-arg MTA_API_URL=${MTA_API_URL} -t ghcr.io/jonerrr/trainstatus-backend ."
 
 [tasks."fixtures"]
-description = "Capture, list, verify, or update expected fixture outputs; pass --help for command details"
-secrets = ["MTA_API_URL", "MTA_OBA_API_KEY", "NJT_USERNAME", "NJT_PASSWORD"]
-raw_args = true
-run = "cargo run --features fixture-capture --bin fixtures -- $@"
-
-[tasks.test]
-description = "Run the ordinary backend suite using existing PostgreSQL"
-run = "mise run test:services full"
-
-[tasks."test:unit"]
-description = "Run private unit and public behavior tests without services"
+description = "Inspect, extract, retry, or replay v3 capture spools; pass --help for command details"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo test --locked --features fixture-capture --lib --test behavior"
+raw_args = true
+run = "cargo run --bin fixtures -- $@"
 
-[tasks."test:integration"]
-description = "Run database and private realtime engine integration tests"
-run = "mise run test:services integration"
+[tasks."fixtures:inspect-recording"]
+description = "Verify sealed raw fixture segments and report coverage without provider credentials"
+env = { MTA_API_URL = "https://mta.invalid" }
+run = "cargo run --locked --bin fixtures -- inspect-recording"
 
-[tasks."test:performance"]
-description = "Run the opt-in ingestion benchmark on an idle PostgreSQL server"
-run = "mise run test:services performance"
+[tasks."fixtures:replay"]
+description = "Replay a sealed recording through the backend without provider credentials"
+env = { MTA_API_URL = "https://mta.invalid" }
+run = "cargo run --locked --bin fixtures -- replay"
 
-[tasks."test:services"]
-description = "Run a suite on existing PostgreSQL; SQLx isolates test databases"
-env = { MTA_API_URL = "https://mta.invalid", SQLX_OFFLINE = "true", RUST_TEST_THREADS = "4" }
-usage = """
-arg "<suite>" {
-  choices "full" "integration" "performance"
-}
-arg "[filter]" default="" help="Optional Rust test name filter"
-"""
+[tasks."fixtures:publish"]
+description = "Publish the sealed fixture files for one UTC day with ORAS"
+env = { MTA_API_URL = "https://mta.invalid" }
+usage = '''
+flag "--root <dir>" required=#true env="TRAINSTATUS_FIXTURE_SPOOL" help="Recording spool"
+flag "--date <date>" required=#true help="UTC date (YYYY-MM-DD)"
+flag "--repository <host/path>" required=#true env="TRAINSTATUS_FIXTURE_REPOSITORY" help="OCI registry repository"
+flag "--revision <n>" default="1" help="Day tag revision"
+flag "--plain-http" help="Connect to a local HTTP registry"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-# SQLx creates and migrates each test database; reuse the running dev server.
-export DATABASE_URL="${TEST_DATABASE_URL:-postgres://trains:trains@localhost:5432/postgres}"
-case "$usage_suite" in
-  full)
-    cargo test --features fixture-capture,integration-tests --lib --test behavior --test integration "$usage_filter"
-    cargo test --features fixture-capture --doc "$usage_filter"
-    ;;
-  integration)
-    cargo test --features fixture-capture,integration-tests --lib "operations::tests::engine::$usage_filter"
-    cargo test --features fixture-capture,integration-tests --test integration "$usage_filter"
-    ;;
-  performance)
-    cargo test --features fixture-capture,integration-tests --test performance "$usage_filter" -- --ignored --test-threads=1 --nocapture
-    ;;
-esac
+[[ $usage_date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo 'Expected --date YYYY-MM-DD' >&2; exit 1; }
+[[ $usage_revision =~ ^[1-9][0-9]*$ ]] || { echo 'Expected a positive --revision' >&2; exit 1; }
+stage=$(mktemp -d -- "$(realpath -- "$usage_root")/.fixture-publish.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cargo run --locked --bin fixtures -- export-day \
+  --root "$usage_root" --date "$usage_date" --output "$stage/spool"
+cd "$stage/spool"
+shopt -s nullglob
+layers=()
+for file in v3/*/{segments,static,payloads}/*.cbor.zst; do
+  layers+=("$file:application/zstd")
+done
+http=()
+if [[ ${usage_plain_http:-false} == true ]]; then http+=(--plain-http); fi
+oras push "${http[@]}" -- "$usage_repository:v3-day-${usage_date//-/}-r$usage_revision" "${layers[@]}"
 '''
 
+[tasks."fixtures:fetch"]
+description = "Download one or more daily fixture artifacts into a new spool"
+env = { MTA_API_URL = "https://mta.invalid" }
+usage = '''
+flag "--root <dir>" required=#true help="New spool directory"
+flag "--reference <ref>" required=#true var=#true help="Artifact by tag or digest (repeat for multiple days)"
+flag "--plain-http" help="Connect to a local HTTP registry"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+stage=$(mktemp -d -- "$(dirname -- "$usage_root")/.fixture-fetch.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+http=()
+if [[ ${usage_plain_http:-false} == true ]]; then http+=(--plain-http); fi
+references=({% for reference in usage.reference %}{{ reference | quote }} {% endfor %})
+inputs=()
+for reference in "${references[@]}"; do
+  input=$(mktemp -d -- "$stage/day.XXXXXXXX")
+  oras pull "${http[@]}" --output "$input" -- "$reference"
+  inputs+=(--input "$input")
+done
+cargo run --locked --bin fixtures -- restore-days \
+  --root "$usage_root" "${inputs[@]}"
+'''
+
+[tasks."fixtures:oci-smoke"]
+description = "Publish, fetch, and replay against TRAINSTATUS_FIXTURE_REGISTRY on localhost"
+env = { MTA_API_URL = "https://mta.invalid" }
+run = "cargo test --locked --test suite fixture_registry_round_trip -- --ignored --nocapture"
+
+[tasks.test]
+description = "Run backend private unit tests, public correctness suite, and doctests"
+env = { MTA_API_URL = "https://mta.invalid", RUST_TEST_THREADS = "4" }
+usage = '''
+arg "[filter]" default="" help="Optional Rust test name filter"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "$usage_filter" ]]; then
+  cargo test --locked --lib --test suite "$usage_filter"
+  cargo test --locked --doc "$usage_filter"
+else
+  cargo test --locked --lib --test suite
+  cargo test --locked --doc
+fi
+'''
+
+[tasks.smoke]
+description = "Exercise local SSD storage, HTTP handlers, process kill, and restart recovery"
+env = { MTA_API_URL = "https://mta.invalid" }
+run = "cargo test --locked --test smoke storage_cutover -- --exact --ignored --nocapture --test-threads=1"
+
+[tasks.bench]
+description = "Run release-mode backend benchmarks (standard committed inputs or --root <spool>)"
+env = { MTA_API_URL = "https://mta.invalid" }
+raw_args = true
+run = "cargo bench --locked --bench bench -- $@"
+
 [tasks.openapi]
-description = "Export the current OpenAPI contract without starting workers or connecting to PostgreSQL"
-secrets = ["MTA_API_URL"]
+description = "Export the current OpenAPI contract without starting workers"
+env = { MTA_API_URL = "https://mta.invalid" }
 run = "cargo run --bin openapi"
 
-# Host deps for compiling the valhalla crate (vendored C++).
+# Host deps for native build scripts (aws-lc-sys, zstd-sys, prost-build).
 # Install with: mise bootstrap packages apply
 [bootstrap.packages]
 "apt:build-essential" = "latest"
 "apt:cmake" = "latest"
 "apt:pkg-config" = "latest"
-"apt:clang" = "latest"
-"apt:libboost-dev" = "latest"
-"apt:libprotobuf-dev" = "latest"
 "apt:protobuf-compiler" = "latest"
-"apt:zlib1g-dev" = "latest"
 
 "dnf:cmake" = "latest"
 "dnf:pkgconf-pkg-config" = "latest"
-"dnf:clang" = "latest"
-"dnf:clang-devel" = "latest"
-"dnf:boost-devel" = "latest"
-"dnf:protobuf-devel" = "latest"
 "dnf:protobuf-compiler" = "latest"
-"dnf:zlib-ng-compat-devel" = "latest"

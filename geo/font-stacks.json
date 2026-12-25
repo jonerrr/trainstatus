@@ -1,0 +1,30 @@
+{
+  "Transit Regular": [
+    "Montserrat-Regular",
+    "OpenSans-Regular",
+    "NotoSans-Regular",
+    "wt011",
+    "NanumBarunGothic"
+  ],
+  "Transit Medium": [
+    "Montserrat-Medium",
+    "OpenSans-Bold",
+    "NotoSans-Regular",
+    "wt011",
+    "NanumBarunGothic"
+  ],
+  "Transit Italic": [
+    "Montserrat-Italic",
+    "OpenSans-Italic",
+    "NotoSans-Regular",
+    "wt011",
+    "NanumBarunGothic"
+  ],
+  "Transit Medium Italic": [
+    "Montserrat-MediumItalic",
+    "OpenSans-Italic",
+    "NotoSans-Regular",
+    "wt011",
+    "NanumBarunGothic"
+  ]
+}

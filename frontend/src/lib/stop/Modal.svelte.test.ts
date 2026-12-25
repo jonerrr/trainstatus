@@ -52,34 +52,26 @@ function fixtureData(kind: 'catalog' | 'service' | null = null) {
 	return { ...f, data, failure, props };
 }
 
-for (const kind of ['catalog', 'service'] as const) {
-	test(`a failed stop ${kind} read uses shared error handling and recovers on Retry`, async () => {
-		const f = fixtureData(kind);
-		const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
-			data: f.data,
-			component: Modal,
-			childProps: f.props
-		});
-		try {
-			if (kind === 'catalog')
-				await expect
-					.element(view.getByRole('heading', { name: 'Something went wrong' }))
-					.toBeVisible();
-			else await expect.poll(() => f.data.status.warning).toBe(true);
-			expect(view.container.textContent).not.toContain('unavailable');
-			expect(view.container.textContent).not.toContain('No predictions to show');
-			f.failure.kind = null;
-			if (kind === 'catalog') await view.getByRole('button', { name: 'Try again' }).click();
-			else f.data.retry();
-			await expect.element(view.getByText('A North', { exact: true })).toBeVisible();
-			await expect.element(view.getByText('B North', { exact: true })).toBeVisible();
-			await expect.element(view.getByRole('status')).not.toBeInTheDocument();
-		} finally {
-			await view.unmount();
-			f.data.destroy();
-		}
+test('a failed stop service read uses shared error handling and recovers on Retry', async () => {
+	const f = fixtureData('service');
+	const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
+		data: f.data,
+		component: Modal,
+		childProps: f.props
 	});
-}
+	try {
+		await expect.poll(() => f.data.status.warning).toBe(true);
+		expect(view.container.textContent).not.toContain('No predictions to show');
+		f.failure.kind = null;
+		f.data.retry();
+		await expect.element(view.getByText('A North', { exact: true })).toBeVisible();
+		await expect.element(view.getByText('B North', { exact: true })).toBeVisible();
+		await expect.element(view.getByRole('status')).not.toBeInTheDocument();
+	} finally {
+		await view.unmount();
+		f.data.destroy();
+	}
+});
 
 test('loaded stop predictions remain visible when another route and a later refresh fail', async () => {
 	const f = fixtureData();
@@ -99,7 +91,6 @@ test('loaded stop predictions remain visible when another route and a later refr
 		await expect.element(view.getByText('A North', { exact: true })).toBeVisible();
 		await expect.poll(() => f.data.status.warning).toBe(true);
 		expect(f.data.status.error).toBeNull();
-		expect(view.container.textContent).not.toContain('Predictions unavailable');
 		f.failure.kind = 'service';
 		f.data.retry();
 		await expect.poll(() => f.data.status.warning).toBe(true);

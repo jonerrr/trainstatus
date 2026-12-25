@@ -1,59 +1,52 @@
-#[cfg(feature = "fixture-capture")]
-use std::collections::BTreeMap;
-
-use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
+use jiff::Timestamp;
 use tracing::{debug, warn};
 
-use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, get_token, njt_post_future};
+use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, njt_post_future};
 use crate::feed::{FeedMessage, TripUpdate, VehiclePosition};
 use crate::integrations::gtfs_realtime;
+use crate::integrations::provider::Inputs;
 use crate::network::index::NetworkRevision;
 use crate::operations::{
+    identity::{RunId, RunRef},
     normalize::{gtfs_start, visit_sequence},
-    source::{
-        CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit, RealtimeSource,
-        RealtimeSourceConfig, RunKey,
-    },
+    source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::{NjtBusData, StopTimeData, TripData},
+        trip::{BusStopTimeData, NjtBusData, StopScheduleRelationship, StopTimeData, TripData},
     },
 };
 use crate::source::Source;
 
 pub struct NjtBusRealtime;
 
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let token = get_token().await?;
-    let trip_updates = njt_post_future(NJT_TRIP_UPDATES_URL, token.clone()).await?;
-    let vehicle_positions = njt_post_future(NJT_VEHICLE_POSITIONS_URL, token).await?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert("trip_updates.pb".to_string(), trip_updates.to_vec());
-    fixtures.insert(
-        "vehicle_positions.pb".to_string(),
-        vehicle_positions.to_vec(),
-    );
-    Ok(fixtures)
-}
+const TRIP_UPDATES: &str = "njt_bus_getTripUpdates";
+const VEHICLE_POSITIONS: &str = "njt_bus_getVehiclePositions";
 
 impl NjtBusRealtime {
-    async fn fetch_feeds(&self) -> anyhow::Result<Vec<FeedMessage>> {
-        let token = get_token().await?;
-        gtfs_realtime::fetch_feeds(vec![
-            (
-                "njt_bus_getTripUpdates".into(),
-                njt_post_future(NJT_TRIP_UPDATES_URL, token.clone()),
-            ),
-            (
-                "njt_bus_getVehiclePositions".into(),
-                njt_post_future(NJT_VEHICLE_POSITIONS_URL, token),
-            ),
-        ])
+    pub async fn fetch_feeds(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<FeedMessage>> {
+        gtfs_realtime::fetch_feeds(
+            inputs,
+            vec![
+                (
+                    TRIP_UPDATES,
+                    njt_post_future(inputs, TRIP_UPDATES, NJT_TRIP_UPDATES_URL),
+                ),
+                (
+                    VEHICLE_POSITIONS,
+                    njt_post_future(inputs, VEHICLE_POSITIONS, NJT_VEHICLE_POSITIONS_URL),
+                ),
+            ],
+        )
         .await
+    }
+
+    pub async fn collect_inputs(
+        &self,
+        inputs: Inputs<'_>,
+        revision: std::sync::Arc<NetworkRevision>,
+    ) -> anyhow::Result<CollectedSnapshot> {
+        Self::build_snapshot(self.fetch_feeds(inputs).await?, revision)
     }
 
     pub fn build_snapshot(
@@ -74,7 +67,7 @@ impl NjtBusRealtime {
                 .header
                 .timestamp
                 .and_then(|value| i64::try_from(value).ok())
-                .and_then(|value| DateTime::from_timestamp(value, 0));
+                .and_then(|value| Timestamp::from_second(value).ok());
             for entity in &feed.entity {
                 if let Some(update) = entity.trip_update.clone() {
                     let (trip, times) = Self::process_trip(update, &revision, observed_at);
@@ -92,7 +85,7 @@ impl NjtBusRealtime {
         gtfs_realtime::remap_realtime_stop_ids(&revision, &mut trips, &mut positions);
         let vehicle_to_trip: std::collections::HashMap<_, _> = trips
             .iter()
-            .map(|(trip, _)| (trip.vehicle_id.as_str(), trip.id))
+            .map(|(trip, _)| (trip.vehicle_id.as_str(), RunRef::from(trip)))
             .collect();
         for position in &mut positions {
             position.trip_id = vehicle_to_trip.get(position.vehicle_id.as_str()).copied();
@@ -111,7 +104,7 @@ impl NjtBusRealtime {
     fn process_trip(
         update: TripUpdate,
         revision: &NetworkRevision,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> (Option<CollectedTrip>, Vec<CollectedVisit>) {
         let trip_desc = update.trip;
 
@@ -138,14 +131,13 @@ impl NjtBusRealtime {
         };
 
         // Identity requires a provider service date; a polling date can split an overnight run.
-        let inferred_date = observed_at
-            .or_else(|| {
-                update
-                    .timestamp
-                    .and_then(|value| i64::try_from(value).ok())
-                    .and_then(|value| DateTime::from_timestamp(value, 0))
-            })
-            .and_then(|observed| infer_service_date(revision, &trip_id, observed));
+        let observed = observed_at.or_else(|| {
+            update
+                .timestamp
+                .and_then(|value| i64::try_from(value).ok())
+                .and_then(|value| Timestamp::from_second(value).ok())
+        });
+        let inferred_date = observed.and_then(|at| infer_service_date(revision, &trip_id, at));
         let Some(start_date_str) = trip_desc.start_date.clone().or(inferred_date) else {
             warn!(
                 trainstatus.source = Source::NjtBus.as_str(),
@@ -155,11 +147,12 @@ impl NjtBusRealtime {
             return (None, vec![]);
         };
 
-        let cached_trip = revision.scheduled_trip(&trip_id, &start_date_str);
+        let cached_trip =
+            observed.and_then(|at| revision.scheduled_trip(&trip_id, &start_date_str, at));
 
         let route_id = trip_desc
             .route_id
-            .or_else(|| cached_trip.as_ref().map(|ct| ct.route_id.clone()))
+            .or_else(|| cached_trip.as_ref().map(|ct| ct.template.route_id.clone()))
             .or_else(|| pattern.as_ref().map(|p| p.route_id.clone()))
             .unwrap_or_else(|| {
                 debug!(
@@ -177,27 +170,28 @@ impl NjtBusRealtime {
         let direction = trip_desc
             .direction_id
             .map(|d| d as i16)
-            .or_else(|| cached_trip.as_ref().map(|ct| ct.direction_id))
+            .or_else(|| cached_trip.as_ref().map(|ct| ct.template.direction_id))
             .or_else(|| pattern.as_ref().map(|p| p.direction))
             .unwrap_or(0);
 
-        let start_date = match NaiveDate::parse_from_str(&start_date_str, "%Y%m%d") {
+        let start_date = match jiff::civil::Date::strptime("%Y%m%d", &start_date_str) {
             Ok(d) => d,
             Err(_) => return (None, vec![]),
         };
 
+        let tz = Source::NjtBus.timezone();
         let created_at = trip_desc
             .start_time
             .as_deref()
-            .and_then(|time| gtfs_start(start_date, time))
-            .or_else(|| cached_trip.as_ref().map(|trip| trip.start_time));
+            .and_then(|time| gtfs_start(start_date, time, &tz))
+            .or_else(|| cached_trip.as_ref().and_then(|trip| trip.start_time(&tz)));
         let Some(created_at) = created_at else {
             return (None, vec![]);
         };
 
         let headsign = cached_trip
             .as_ref()
-            .map(|ct| ct.headsign.clone())
+            .map(|ct| ct.template.headsign.clone())
             .unwrap_or_default();
 
         let shape_ids = pattern
@@ -207,17 +201,18 @@ impl NjtBusRealtime {
             .unwrap_or_default();
 
         let trip = CollectedTrip {
-            id: RunKey::new(Source::NjtBus, &trip_id, created_at, direction),
+            id: RunId::scheduled_bus(Source::NjtBus, &trip_id, start_date),
             original_id: trip_id,
             route_id,
             shape_ids,
             direction,
             created_at,
+            partition_date: start_date,
             vehicle_id,
             updated_at: update
                 .timestamp
                 .and_then(|time| i64::try_from(time).ok())
-                .and_then(|time| DateTime::from_timestamp(time, 0))
+                .and_then(|time| Timestamp::from_second(time).ok())
                 .or(observed_at)
                 .unwrap_or(created_at),
             data: TripData::NjtBus(NjtBusData {
@@ -236,7 +231,7 @@ impl NjtBusRealtime {
                     &stop_id,
                     cached_trip
                         .as_ref()
-                        .map_or(&[], |trip| trip.stop_times.as_slice()),
+                        .map_or(&[], |trip| trip.template.stop_times.as_slice()),
                 )?;
 
                 let (arrival, departure) =
@@ -248,7 +243,12 @@ impl NjtBusRealtime {
                     stop_id,
                     arrival,
                     departure,
-                    data: StopTimeData::NjtBus,
+                    updated_at: trip.updated_at,
+                    data: StopTimeData::NjtBus(BusStopTimeData {
+                        schedule_relationship: StopScheduleRelationship::from_provider(
+                            st.schedule_relationship,
+                        ),
+                    }),
                 })
             })
             .collect();
@@ -258,7 +258,7 @@ impl NjtBusRealtime {
 
     fn process_vehicle(
         vehicle: VehiclePosition,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> Option<CollectedObservation> {
         let vehicle_desc = vehicle.vehicle.as_ref()?;
         let vehicle_id = vehicle_desc.id.clone()?;
@@ -271,7 +271,7 @@ impl NjtBusRealtime {
         let updated_at = vehicle
             .timestamp
             .and_then(|t| i64::try_from(t).ok())
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+            .and_then(|t| Timestamp::from_second(t).ok())
             .or(observed_at)?;
 
         let geom: geo::Geometry =
@@ -288,21 +288,11 @@ impl NjtBusRealtime {
     }
 }
 
-#[async_trait]
-impl RealtimeSource for NjtBusRealtime {
-    fn config(&self) -> RealtimeSourceConfig {
-        RealtimeSourceConfig {
-            source: Source::NjtBus,
-            refresh_interval: std::time::Duration::from_secs(30),
-        }
-    }
-
-    async fn collect(
-        &self,
-        revision: std::sync::Arc<NetworkRevision>,
-    ) -> anyhow::Result<CollectedSnapshot> {
-        Self::build_snapshot(self.fetch_feeds().await?, revision)
-    }
+pub async fn collect(
+    inputs: Inputs<'_>,
+    revision: std::sync::Arc<NetworkRevision>,
+) -> anyhow::Result<CollectedSnapshot> {
+    NjtBusRealtime.collect_inputs(inputs, revision).await
 }
 
 // TODO: Capture an unmodified overnight NJT feed with its matching schedule to validate
@@ -311,28 +301,33 @@ impl RealtimeSource for NjtBusRealtime {
 fn infer_service_date(
     revision: &NetworkRevision,
     trip_id: &str,
-    observed: DateTime<Utc>,
+    observed: Timestamp,
 ) -> Option<String> {
     let dates = revision.scheduled_trips.get(trip_id)?;
+    let tz = Source::NjtBus.timezone();
     let mut candidates = dates.values().filter(|entry| {
-        if entry.expires_at <= Utc::now() {
+        if entry.expires_at <= observed {
             return false;
         }
-        let trip = &entry.trip;
+        let trip = entry.trip.occurrence();
+        let Some(start) = trip.start_time(&tz) else {
+            return false;
+        };
         let end = trip
+            .template
             .stop_times
             .iter()
-            .map(|visit| visit.departure)
+            .filter_map(|visit| trip.departure(visit, &tz))
             .max()
-            .unwrap_or(trip.start_time);
-        observed >= trip.start_time - chrono::Duration::hours(1)
-            && observed <= end + chrono::Duration::hours(6)
+            .unwrap_or(start);
+        observed >= start - jiff::SignedDuration::from_hours(1)
+            && observed <= end + jiff::SignedDuration::from_hours(6)
     });
     let candidate = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
-    Some(candidate.trip.start_date.clone())
+    Some(candidate.trip.start_date.strftime("%Y%m%d").to_string())
 }
 
 #[cfg(test)]

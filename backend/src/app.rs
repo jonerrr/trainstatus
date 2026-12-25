@@ -1,12 +1,10 @@
 use crate::operations::engine::RealtimeEngine;
 use crate::operations::ingestor::OperationsIngestor;
 use crate::operations::live::LiveSnapshots;
-use crate::operations::source::RealtimeSource;
-use crate::sources::StaticAdapter;
-use crate::sources::mta_bus::realtime::MtaBusRealtime;
-use crate::sources::mta_subway::realtime::MtaSubwayRealtime;
-use crate::sources::njt_bus::realtime::NjtBusRealtime;
-use crate::{AppState, alerts, integrations, network, sources, valhalla_tile_extract};
+use crate::recording::runtime::CaptureRuntime;
+use crate::storage::store::Storage;
+use crate::utils::clock::Clock;
+use crate::{AppState, alerts, network};
 use anyhow::Context;
 use axum::{
     Json,
@@ -16,11 +14,11 @@ use axum::{
     routing::get,
 };
 use http::StatusCode;
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
+use std::{
+    convert::Infallible,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
-use std::{convert::Infallible, env::var, sync::Arc, time::Duration};
 use tower::{BoxError, Layer, ServiceBuilder, buffer::BufferLayer, limit::RateLimitLayer};
 use tower_http::{
     compression::CompressionLayer,
@@ -31,11 +29,12 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_scalar::{Scalar, Servable};
 
 /// Production HTTP assembly, shared by the binary and wire verification.
-pub fn http_service(state: AppState) -> NormalizePath<axum::Router> {
-    let api_prefix = crate::api_prefix();
-    let api_v1_prefix = crate::prefixed_path(api_prefix, "v1");
-    let docs_path = crate::prefixed_path(api_prefix, "docs");
-    let openapi_path = crate::prefixed_path(api_prefix, "openapi.json");
+pub fn http_service(state: AppState, api_prefix: &str) -> NormalizePath<axum::Router> {
+    let api_v1_prefix = crate::config::prefixed_path(api_prefix, "v1");
+    let map_prefix = crate::config::prefixed_path(api_prefix, "map");
+    let docs_path = crate::config::prefixed_path(api_prefix, "docs");
+    let openapi_path = crate::config::prefixed_path(api_prefix, "openapi.json");
+    let map_assets = state.map_assets.clone();
     let (router, api) = OpenApiRouter::with_openapi(crate::api::ApiDoc::openapi())
         .nest(&api_v1_prefix, crate::api::router(state))
         .split_for_parts();
@@ -52,9 +51,11 @@ pub fn http_service(state: AppState) -> NormalizePath<axum::Router> {
             }),
         )
         .route(&openapi_path, get(move || async { Json(openapi_schema) }))
+        .layer(CompressionLayer::new())
+        // Serve PMTiles outside CompressionLayer so HTTP Range responses stay uncompressed.
+        .nest(&map_prefix, crate::api::map::router(&map_assets))
         .layer(
             ServiceBuilder::new()
-                .layer(CompressionLayer::new())
                 .layer(HandleErrorLayer::new(|err: BoxError| async move {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -73,19 +74,48 @@ async fn handler_404() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "404 not found :(")
 }
 
-/// Dependency access for readiness, without exposing a database pool to handlers.
+/// Availability of the local persistence root and owner storage health,
+/// independent of provider freshness and capture status.
 #[derive(Clone)]
 pub struct Readiness {
-    pool: PgPool,
+    storage: Storage,
+    network_uncertain: Arc<std::sync::atomic::AtomicBool>,
+    alerts_uncertain: Arc<std::sync::atomic::AtomicBool>,
+    operations_unhealthy: Arc<[std::sync::atomic::AtomicBool; crate::source::Source::ALL.len()]>,
 }
 impl Readiness {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(
+        storage: Storage,
+        network: &network::store::Network,
+        ingestor: &OperationsIngestor,
+        alerts: &alerts::store::Alerts,
+    ) -> Self {
+        Self {
+            storage,
+            network_uncertain: network.publication_uncertain(),
+            alerts_uncertain: alerts.publication_uncertain(),
+            operations_unhealthy: ingestor.unhealthy_flags(),
+        }
     }
     pub async fn check(&self) -> anyhow::Result<()> {
-        sqlx::query!("SELECT 1 AS ready")
-            .fetch_one(&self.pool)
-            .await?;
+        anyhow::ensure!(
+            self.storage.root().is_dir(),
+            "Storage directory is unavailable"
+        );
+        anyhow::ensure!(
+            !self.network_uncertain.load(Ordering::Acquire),
+            "Network storage publication is uncertain"
+        );
+        anyhow::ensure!(
+            !self.alerts_uncertain.load(Ordering::Acquire),
+            "Alerts storage publication is uncertain"
+        );
+        anyhow::ensure!(
+            self.operations_unhealthy
+                .iter()
+                .all(|flag| !flag.load(Ordering::Acquire)),
+            "Operations storage is unhealthy"
+        );
         Ok(())
     }
 }
@@ -94,112 +124,215 @@ impl Readiness {
 pub struct Application {
     pub state: AppState,
     network: network::controller::NetworkController,
-    workers: Vec<tokio::task::AbortHandle>,
+    capture: CaptureRuntime,
+    stop: tokio::sync::watch::Sender<bool>,
+    workers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Application {
-    pub fn shutdown(&self) {
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        let timeout = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let join = async {
+            for worker in &mut self.workers {
+                let _ = worker.await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, join).await.is_err() {
+            for worker in &self.workers {
+                worker.abort();
+            }
+        }
+        self.workers.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.network.join(remaining).await;
+        self.capture.shutdown(timeout).await;
+    }
+}
+impl Drop for Application {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
         for worker in &self.workers {
             worker.abort();
         }
         self.network.shutdown();
     }
 }
-impl Drop for Application {
-    fn drop(&mut self) {
-        self.shutdown();
+
+/// The actual application owners without provider workers, also used for capture replay.
+pub struct LocalApplication {
+    pub state: AppState,
+    pub ingestor: OperationsIngestor,
+    pub network: network::store::Network,
+}
+
+impl LocalApplication {
+    pub fn open(
+        storage: Storage,
+        clock: Clock,
+        map_assets: crate::config::MapAssetsConfig,
+        archive: Option<crate::operations::cold::ArchiveConfig>,
+    ) -> anyhow::Result<Self> {
+        let live = LiveSnapshots::default();
+        let index = network::index::NetworkIndex::new();
+        let network = network::store::Network::new(storage.clone(), index.clone(), clock.clone())?;
+        let ingestor = OperationsIngestor::new(
+            storage.clone(),
+            live.clone(),
+            index.clone(),
+            clock.clone(),
+            archive,
+        )?;
+        let history = ingestor.history();
+        let alerts = alerts::store::Alerts::new(storage.clone(), index.clone(), clock)?;
+        let trajectories =
+            crate::trajectory::service::TrajectoryService::open(history.clone(), &storage)?;
+        crate::telemetry::metrics::register_state(live.clone(), index.clone());
+        let operations = crate::operations::service::Operations::new(
+            history,
+            live,
+            index.clone(),
+            crate::api::dto::service::ENCODER,
+        );
+        Ok(Self {
+            state: AppState {
+                readiness: Readiness::new(storage, &network, &ingestor, &alerts),
+                alerts,
+                network: network::catalog::CatalogReader::new(index),
+                operations,
+                trajectories,
+                map_assets,
+                history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
+                history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
+            },
+            ingestor,
+            network,
+        })
     }
 }
 
-pub async fn build() -> anyhow::Result<Application> {
-    let pg_connect_option: PgConnectOptions = var("DATABASE_URL")
-        .context("DATABASE_URL must be set")?
-        .parse()
-        .context("DATABASE_URL must be a valid PostgreSQL connection URL")?;
-    let pg_pool = PgPoolOptions::new()
-        .max_connections(100)
-        .connect_with(pg_connect_option.clone())
-        .await?;
-    sqlx::migrate!().run(&pg_pool).await?;
-    // Historical reads are expensive and unbounded in number; a tiny dedicated pool with a
-    // statement deadline keeps them from starving ingestion. Remove with PostgreSQL.
-    let history_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_with(pg_connect_option.options([("statement_timeout", "30s")]))
-        .await?;
-
-    let live_snapshots = LiveSnapshots::default();
-    let alerts = crate::alerts::store::Alerts::new(pg_pool.clone());
-    let index = network::index::NetworkIndex::new();
-    if crate::telemetry::metrics::metrics().is_some() {
-        crate::telemetry::metrics::register_state(
-            pg_pool.clone(),
-            live_snapshots.clone(),
-            index.clone(),
-        );
-    }
-    let catalog = crate::network::catalog::CatalogReader::new(index.clone());
-    let operations = crate::operations::service::Operations::new(
-        history_pool.clone(),
-        live_snapshots.clone(),
-        index.clone(),
-        crate::api::dto::service::ENCODER,
-    );
-    let network = network::store::Network::new(pg_pool.clone(), index);
-
-    let valhalla_manager = integrations::valhalla::ValhallaManager::new(
-        integrations::valhalla::ValhallaConfig::from_tile_extract(
-            valhalla_tile_extract().to_owned(),
-        ),
-    );
-
-    let static_adapters: Vec<Arc<dyn StaticAdapter>> = vec![
-        Arc::new(sources::mta_subway::static_data::MtaSubwayStatic),
-        Arc::new(sources::mta_bus::static_data::MtaBusStatic::new(
-            valhalla_manager,
-        )),
-        Arc::new(sources::njt_bus::static_data::NjtBusStatic),
-    ];
-
-    let static_controller = network::controller::run(&network, static_adapters).await;
-
-    let realtime_sources: Vec<Arc<dyn RealtimeSource>> = vec![
-        Arc::new(MtaSubwayRealtime),
-        Arc::new(MtaBusRealtime),
-        Arc::new(NjtBusRealtime),
-    ];
-
-    let trajectories = crate::trajectory::service::TrajectoryService::new(history_pool);
-
-    let mut workers = RealtimeEngine::new(
-        OperationsIngestor::new(
-            pg_pool.clone(),
-            live_snapshots,
-            static_controller.network_index(),
-        ),
-        static_controller.clone(),
-        trajectories.clone(),
+pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Application> {
+    let capture = CaptureRuntime::start(config.capture);
+    crate::telemetry::metrics::register_capture(capture.telemetry());
+    let providers = Arc::new(config.providers);
+    let clock = Clock::System;
+    let has_archive = config.archive.is_some();
+    let local = LocalApplication::open(
+        Storage::open(&config.data_dir).context("Failed to open local transit storage")?,
+        clock.clone(),
+        config.map_assets,
+        config.archive,
+    )?;
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let network_index = local.network.network_index();
+    let static_controller = network::controller::run(
+        &local.network,
+        &clock,
+        &capture,
+        providers.clone(),
+        stop_rx.clone(),
     )
-    .run(realtime_sources)
     .await;
-
-    let alert_adapters: Vec<Arc<dyn sources::AlertsAdapter>> = vec![
-        Arc::new(sources::mta_bus::alerts::MtaBusAlerts),
-        Arc::new(sources::mta_subway::alerts::MtaSubwayAlerts),
-        Arc::new(sources::njt_bus::alerts::NjtBusAlerts),
-    ];
-
-    workers.extend(alerts::worker::run(&alerts, alert_adapters).await);
-
+    let mut workers = Vec::new();
+    if capture.is_active() {
+        for source in crate::source::Source::ALL {
+            if let Some(revision) = network_index.get(source)
+                && !capture
+                    .reconnect_restored(source, revision.revision_id)
+                    .await
+            {
+                let controller = static_controller.clone();
+                let mut stop = stop_rx.clone();
+                workers.push(tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|v| *v) => {},
+                        result = controller.request_capture_refresh(source) => {
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    name: "trainstatus.capture.baseline_refresh_failed",
+                                    {
+                                        trainstatus.source = source.as_str(),
+                                        error = %format_args!("{error:#}"),
+                                    },
+                                    "failed to refresh missing capture baseline for restored revision"
+                                );
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+    }
+    if has_archive {
+        let ingestor = local.ingestor.clone();
+        let mut stop = stop_rx.clone();
+        workers.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|v| *v) => break,
+                    _ = interval.tick() => {}
+                }
+                let ingestor = ingestor.clone();
+                match tokio::task::spawn_blocking(move || ingestor.run_archive_maintenance()).await
+                {
+                    Ok(Ok(moved)) => {
+                        if moved > 0 {
+                            tracing::info!(
+                                name = "trainstatus.archive.maintenance",
+                                moved,
+                                "cold archive maintenance finished"
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            name = "trainstatus.archive.maintenance_failed",
+                            error = %format_args!("{error:#}"),
+                            "cold archive maintenance failed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            name = "trainstatus.archive.maintenance_failed",
+                            error = %error,
+                            "cold archive maintenance task failed"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+    workers.extend(
+        RealtimeEngine::new(
+            local.ingestor,
+            static_controller.clone(),
+            local.state.trajectories.clone(),
+            capture.clone(),
+            providers.clone(),
+        )
+        .run(stop_rx.clone())
+        .await,
+    );
+    workers.extend(
+        alerts::worker::run(
+            &local.state.alerts,
+            &clock,
+            &network_index,
+            &capture,
+            providers,
+            stop_rx,
+        )
+        .await,
+    );
     Ok(Application {
         network: static_controller,
+        capture,
+        stop,
         workers,
-        state: AppState {
-            readiness: Readiness::new(pg_pool),
-            alerts,
-            network: catalog,
-            operations,
-            trajectories,
-        },
+        state: local.state,
     })
 }

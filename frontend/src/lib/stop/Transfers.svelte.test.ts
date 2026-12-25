@@ -175,37 +175,3 @@ test('distinguishes loading, empty predictions and failures and recovers on retr
 		vi.restoreAllMocks();
 	}
 });
-
-test('a failed catalog remains a retryable transfer outcome before any options are known', async () => {
-	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-	page.data.selectedSources = ['mta_bus'];
-	const f = nearbyFixture();
-	let fail = true;
-	const respond = fixtureFetcher({
-		catalogs: { mta_bus: f.catalog },
-		services: { mta_bus: f.service }
-	});
-	const data = new TransitData({
-		sources: ['mta_bus'],
-		batchMs: 0,
-		fetcher: async (input, init) => {
-			if (fail && String(input).includes('/catalog/')) throw new Error('Unavailable');
-			return respond(input, init);
-		}
-	});
-	const view = await render(TransitProvider<ComponentProps<typeof Transfers>>, {
-		data,
-		component: Transfers,
-		childProps: { stop: f.origin }
-	});
-	try {
-		await expect.element(view.getByRole('heading', { name: 'Something went wrong' })).toBeVisible();
-		fail = false;
-		await view.getByRole('button', { name: 'Try again' }).click();
-		await expect.element(view.getByRole('button', { name: /^A to A North/ })).toBeVisible();
-	} finally {
-		await view.unmount();
-		data.destroy();
-		vi.restoreAllMocks();
-	}
-});

@@ -6,14 +6,7 @@ import { on } from 'svelte/events';
 
 import { browser } from '$app/env';
 
-import type {
-	ApiAlert,
-	Catalog,
-	Service,
-	ServiceTrip,
-	Source,
-	UnknownRoutes
-} from '#lib/client/index.js';
+import type { ApiAlert, Catalog, Service, ServiceTrip, Source } from '#lib/client/index.js';
 import { sourceConfig } from '#lib/sources.js';
 
 import { decodeAlerts, type AlertsData } from './alerts.js';
@@ -34,14 +27,16 @@ const MAX_BATCH_ROUTES = 40;
 const FIRST_RETRY_MS = 5_000;
 const TICK_MS = 1_000;
 
+function requestSignal(signal: AbortSignal, at: number | undefined) {
+	return AbortSignal.any([signal, AbortSignal.timeout(at === undefined ? 15_000 : 60_000)]);
+}
+
 export interface TransitDataOptions {
 	sources: readonly Source[];
 	at?: number;
 	/** Map-only layouts defer passenger service until a binding acquires it. */
 	eagerService?: boolean;
 	fetcher?: typeof fetch;
-	/** Live refresh interval while visible and online. */
-	refreshMs?: number;
 	/** Historical entries retained beyond those actively read. */
 	historyLimit?: number;
 	/** Quiet window for new bus routes to share a request (defaults to 200 ms). */
@@ -118,7 +113,6 @@ function serviceUrl(source: Source, routes: readonly string[] | null, at: number
 export class TransitData {
 	readonly status = $state({ warning: false, error: null as Error | null });
 	#fetcher: typeof fetch;
-	#refreshMs: number | undefined;
 	#historyLimit: number;
 	#batchMs: number;
 	#eagerService: boolean;
@@ -129,6 +123,7 @@ export class TransitData {
 	#alerts = new Map<string, Entry<AlertsData>>();
 	#tracked = new Set<TrackedUpdate>();
 	#services = new Map<string, ServiceEntry>();
+	#serviceEtags = new Map<string, string>();
 	#queue = new Map<string, Set<ServiceEntry>>();
 	#flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	#controllers = new Map<Source, AbortController>();
@@ -138,7 +133,6 @@ export class TransitData {
 
 	constructor(options: TransitDataOptions) {
 		this.#fetcher = options.fetcher ?? ((...args) => fetch(...args));
-		this.#refreshMs = options.refreshMs;
 		this.#historyLimit = options.historyLimit ?? 6;
 		this.#batchMs = options.batchMs ?? 200;
 		this.#eagerService = options.eagerService ?? true;
@@ -447,20 +441,6 @@ export class TransitData {
 		return this.#catalogs.get(source)?.data;
 	}
 
-	loadedStopArrivals(
-		source: Source,
-		stopId: string,
-		at: number | undefined = undefined
-	): Pick<StopArrivals, 'calls' | 'routes'> {
-		const catalog = this.peekCatalog(source);
-		const routes = new Map<string, RouteData>();
-		for (const { route_id: routeId } of catalog?.stopsById.get(stopId)?.routes ?? []) {
-			const route = this.#peek(source, routeId, at);
-			if (route) routes.set(routeId, route);
-		}
-		return { calls: callsAtStop(routes.values(), stopId), routes };
-	}
-
 	loadedTrip(
 		source: Source,
 		routeId: string,
@@ -493,16 +473,22 @@ export class TransitData {
 			return;
 		}
 		entry.install(catalog, Date.now());
-		for (const entry of this.#services.values())
+		this.#retryRecoveredRoutes(body.source, catalog);
+		this.#updateStatus();
+	}
+
+	#retryRecoveredRoutes(source: Source, catalog: CatalogData) {
+		for (const entry of this.#services.values()) {
 			if (
-				entry.source === body.source &&
+				entry.source === source &&
 				entry.active &&
 				entry.snapshot.state === 'missing' &&
 				entry.routeId !== null &&
 				catalog.routesById.has(entry.routeId)
-			)
+			) {
 				this.#start(entry);
-		this.#updateStatus();
+			}
+		}
 	}
 
 	#ensure(entry: Entry<unknown>) {
@@ -549,6 +535,7 @@ export class TransitData {
 		this.#destroyed = true;
 		for (const cleanup of this.#cleanup) cleanup();
 		for (const controller of this.#controllers.values()) controller.abort();
+		this.#serviceEtags.clear();
 		this.#queue.clear();
 		for (const timer of this.#flushTimers.values()) clearTimeout(timer);
 		this.#flushTimers.clear();
@@ -579,15 +566,18 @@ export class TransitData {
 		return entry;
 	}
 
-	#due(entry: Pick<ServiceEntry, 'error' | 'attemptedAt' | 'failures' | 'fetchedAt' | 'source'>) {
+	#due(
+		entry: Pick<ServiceEntry, 'kind' | 'error' | 'attemptedAt' | 'failures' | 'fetchedAt' | 'source'>
+	) {
+		const interval =
+			entry.kind === 'alerts'
+				? sourceConfig[entry.source].alertsRefreshMs
+				: sourceConfig[entry.source].refreshMs;
 		if (entry.error && entry.attemptedAt !== null) {
 			const backoff = FIRST_RETRY_MS * 2 ** Math.max(0, entry.failures - 1);
-			return (
-				entry.attemptedAt +
-				Math.min(this.#refreshMs ?? sourceConfig[entry.source].refreshMs, backoff)
-			);
+			return entry.attemptedAt + Math.min(interval, backoff);
 		}
-		return (entry.fetchedAt ?? 0) + (this.#refreshMs ?? sourceConfig[entry.source].refreshMs);
+		return (entry.fetchedAt ?? 0) + interval;
 	}
 
 	#mayPoll() {
@@ -609,10 +599,16 @@ export class TransitData {
 
 	#loadAlerts(entry: Entry<AlertsData>) {
 		const query = entry.at === undefined ? '' : `?at=${entry.at}`;
+		const headers =
+			entry.at === undefined && entry.etag && entry.snapshot.state !== 'loading'
+				? { 'if-none-match': entry.etag }
+				: undefined;
 		return this.#load(
 			entry,
 			`/api/v1/alerts/${entry.source}${query}`,
-			{ cache: 'no-store' },
+			entry.at === undefined
+				? { cache: 'no-cache', ...(headers ? { headers } : {}) }
+				: {},
 			(body: ApiAlert[]) => decodeAlerts(body)
 		);
 	}
@@ -628,13 +624,23 @@ export class TransitData {
 		try {
 			const response = await this.#fetcher(url, {
 				...init,
-				signal: AbortSignal.any([signal, AbortSignal.timeout(entry.at === undefined ? 15_000 : 60_000)])
+				signal: requestSignal(signal, entry.at)
 			});
+			if (response.status === 304) {
+				const nextEtag = response.headers.get('etag');
+				if (nextEtag) entry.etag = nextEtag;
+				if (!signal.aborted && this.#owns(entry) && entry.revision === revision)
+					entry.touch(Date.now());
+				return;
+			}
 			if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+			const etag = response.headers.get('etag');
 			const body = (await response.json()) as B;
 			decoding = true;
-			if (!signal.aborted && this.#owns(entry) && entry.revision === revision)
+			if (!signal.aborted && this.#owns(entry) && entry.revision === revision) {
+				if (etag) entry.etag = etag;
 				entry.install(decode(body), Date.now());
+			}
 		} catch (error) {
 			if (!signal.aborted && this.#owns(entry) && entry.revision === revision)
 				entry.fail(toError(error), decoding);
@@ -691,6 +697,11 @@ export class TransitData {
 	async #request(entries: ServiceEntry[]) {
 		const { source, at } = entries[0];
 		const routes = entries[0].routeId === null ? null : entries.map((entry) => entry.routeId!);
+		const url = serviceUrl(source, routes, at);
+		const cachedEtag =
+			at === undefined && entries.every((entry) => entry.snapshot.state !== 'loading')
+				? this.#serviceEtags.get(url)
+				: undefined;
 		const { signal } = this.#controller(source);
 		const attempted = Date.now();
 		for (const entry of entries) {
@@ -699,31 +710,30 @@ export class TransitData {
 		}
 		let decoding = false;
 		try {
-			const response = await this.#fetcher(serviceUrl(source, routes, at), {
-				signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-				cache: 'no-store'
+			const response = await this.#fetcher(url, {
+				signal: requestSignal(signal, at),
+				...(at === undefined ? { cache: 'no-cache' } : {}),
+				...(cachedEtag ? { headers: { 'if-none-match': cachedEtag } } : {})
 			});
 			if (signal.aborted || this.#destroyed) return;
-			// A saved catalog can name a retired route; isolate it so valid batch peers still load.
-			if (response.status === 404 && routes) {
-				const body = (await response.json()) as UnknownRoutes;
-				decoding = true;
-				const unknown = new Set(body.unknown_route_ids);
-				if (!unknown.size) throw new Error('Service 404 omitted unknown route IDs');
-				if (signal.aborted || this.#destroyed) return;
+			if (response.status === 304) {
+				const nextEtag = response.headers.get('etag');
+				if (nextEtag && at === undefined) this.#serviceEtags.set(url, nextEtag);
+				const now = Date.now();
 				for (const entry of entries) {
-					if (!this.#owns(entry)) continue;
+					if (signal.aborted || !this.#owns(entry)) continue;
 					entry.inFlight = false;
-					if (!unknown.has(entry.routeId!)) this.#enqueue(entry);
-					else entry.markMissing(Date.now());
+					entry.touch(now);
 				}
 				return;
 			}
 			if (!response.ok) throw new Error(`Service returned ${response.status}`);
+			const etag = response.headers.get('etag');
 			const service = (await response.json()) as Service;
 			decoding = true;
 			const now = Date.now();
 			const decoded = decodeService(service, now);
+			if (etag && at === undefined) this.#serviceEtags.set(url, etag);
 			for (const entry of entries) {
 				if (signal.aborted || !this.#owns(entry)) continue;
 				entry.inFlight = false;
@@ -733,7 +743,7 @@ export class TransitData {
 				else {
 					const route = decoded.get(entry.routeId!);
 					if (route) entry.install(new Map([[entry.routeId!, route]]), now);
-					else entry.fail(new Error(`Service omitted route ${entry.routeId}`), true);
+					else entry.markMissing(now);
 				}
 			}
 		} catch (error) {
@@ -840,6 +850,9 @@ export class TransitData {
 		this.#controllers.get(source)?.abort();
 		this.#controllers.delete(source);
 		this.#catalogs.delete(source);
+		const servicePrefix = `/api/v1/service/${source}`;
+		for (const url of this.#serviceEtags.keys())
+			if (url.startsWith(servicePrefix)) this.#serviceEtags.delete(url);
 		for (const [key, entry] of this.#alerts) if (entry.source === source) this.#alerts.delete(key);
 		for (const [key, entry] of this.#services)
 			if (entry.source === source) this.#services.delete(key);

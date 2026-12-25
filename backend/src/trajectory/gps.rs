@@ -3,6 +3,7 @@ use super::{
     geometry::{
         ShapeGeometry, project_point_wgs84_to_epsg, projection_candidates, wgs84_to_epsg_projectors,
     },
+    interpolation::{PchipMethod, bounded_prediction_motion, evaluate_motion},
     types::{GpsFix, TrajectoryKnot, TripSnapshot},
 };
 use crate::operations::types::position::VehicleObservation;
@@ -28,7 +29,7 @@ pub fn accepted_fixes(
     let Some((proj_wgs84, proj_target)) = wgs84_to_epsg_projectors(6538) else {
         return Vec::new();
     };
-    let now = trip.as_of.timestamp_micros() as f64 / 1e6;
+    let now = trip.as_of.as_microsecond() as f64 / 1e6;
     let mut reports: Vec<&VehicleObservation> = trip
         .positions
         .iter()
@@ -38,7 +39,7 @@ pub fn accepted_fixes(
     reports.dedup_by_key(|p| p.updated_at);
     let mut accepted: Vec<AcceptedFix> = Vec::new();
     for report in reports {
-        let time = report.updated_at.timestamp_micros() as f64 / 1e6;
+        let time = report.updated_at.as_microsecond() as f64 / 1e6;
         if !(0.0..=HISTORY_AGE_S).contains(&(now - time)) {
             continue;
         }
@@ -104,7 +105,7 @@ pub fn anchor(
     }
     accepted_fixes(trip, geometry, source)
         .last()
-        .filter(|p| trip.as_of.timestamp_micros() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)
+        .filter(|p| trip.as_of.as_microsecond() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)
         .map(|p| p.knot)
 }
 
@@ -114,10 +115,10 @@ pub fn next_stop_ceiling(trip: &TripSnapshot, anchor: TrajectoryKnot) -> Option<
         .iter()
         .filter(|p| {
             p.geom.is_some()
-                && (p.updated_at.timestamp_micros() as f64 / 1e6 - anchor.t_event).abs() < 1e-6
+                && (p.updated_at.as_microsecond() as f64 / 1e6 - anchor.t_event).abs() < 1e-6
         })
         .max_by_key(|p| p.updated_at)?;
-    if trip.as_of.timestamp_micros() as f64 / 1e6 - anchor.t_event > 30.0 {
+    if trip.as_of.as_microsecond() as f64 / 1e6 - anchor.t_event > 30.0 {
         return None;
     }
     let id = report.stop_id.as_deref()?;
@@ -148,8 +149,8 @@ pub fn compensate(
     let fixes = accepted_fixes(trip, geometry, source);
     let fix = fixes
         .last()
-        .filter(|p| trip.as_of.timestamp_micros() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)?;
-    let now = trip.as_of.timestamp_micros() as f64 / 1e6;
+        .filter(|p| trip.as_of.as_microsecond() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)?;
+    let now = trip.as_of.as_microsecond() as f64 / 1e6;
     let accepted_at = previous
         .and_then(|p| p.gps_fix.as_ref())
         .filter(|f| f.observed_at == fix.knot.t_event && f.vehicle_id == fix.vehicle_id)
@@ -240,7 +241,6 @@ pub fn compensate(
     if !used_history {
         // With no speed history, use predictions only for a short bounded
         // interval. A sole fix with no predictions remains stationary.
-        use super::interpolation::{PchipMethod, bounded_prediction_motion, evaluate_motion};
         knots.sort_by(|a, b| {
             a.t_event
                 .total_cmp(&b.t_event)

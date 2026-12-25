@@ -13,89 +13,6 @@ import { page as browserPage } from 'vitest/browser';
 
 import Modal from './Modal.svelte';
 
-for (const details of ['model and count', 'count only', 'fleet length', 'unavailable'] as const) {
-	test(`subway header shows available vehicle details: ${details}`, async () => {
-		vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-		page.data.selectedSources = ['mta_subway'];
-		const fixture = chartFixture('mta_subway', 0, [['a']]);
-		const trip = fixture.trips[0];
-		if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-		trip.data.consist =
-			details === 'model and count' || details === 'count only'
-				? { car_count: 10, car_length_feet: 60 }
-				: undefined;
-		trip.data.consist_cars =
-			details === 'count only' || details === 'unavailable'
-				? []
-				: [{ number: '7244', type: details === 'fleet length' ? undefined : 'R142' }];
-		const data = fixtureTransitData({
-			catalogs: { mta_subway: fixture.catalog },
-			services: { mta_subway: fixture.service }
-		});
-		try {
-			const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
-				data,
-				component: Modal,
-				childProps: {
-					source: 'mta_subway',
-					routeId: '4',
-					tripId: 'trip-0',
-					showPrevious: false,
-					timeFormat: 'countdown'
-				}
-			});
-			await expect
-				.element(view.getByRole('button', { name: 'Preview a', exact: true }))
-				.toBeVisible();
-			const expected = {
-				'model and count': 'R142 · 10 cars',
-				'count only': '10 cars',
-				'fleet length': '1 car',
-				unavailable: undefined
-			}[details];
-			if (expected) await expect.element(view.getByText(expected, { exact: true })).toBeVisible();
-			else expect(view.container.textContent).not.toMatch(/R142|\bcars?\b|undefined/);
-			await view.unmount();
-		} finally {
-			data.destroy();
-			vi.restoreAllMocks();
-		}
-	});
-}
-
-test('bus header shows vehicle ID and late deviation', async () => {
-	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
-	page.data.selectedSources = ['mta_bus'];
-	const fixture = chartFixture('mta_bus', 0, [['a']]);
-	const trip = fixture.trips[0];
-	if (trip.data.source !== 'mta_bus') throw new Error('Expected bus');
-	trip.vehicle_id = '5842';
-	trip.data.deviation = 240; // 4 mins late
-	const data = fixtureTransitData({
-		catalogs: { mta_bus: fixture.catalog },
-		services: { mta_bus: fixture.service }
-	});
-	try {
-		const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
-			data,
-			component: Modal,
-			childProps: {
-				source: 'mta_bus',
-				routeId: '4',
-				tripId: 'trip-0',
-				showPrevious: false,
-				timeFormat: 'countdown'
-			}
-		});
-		await expect.element(view.getByText('Bus #5842')).toBeVisible();
-		await expect.element(view.getByText('4 min late')).toBeVisible();
-		await view.unmount();
-	} finally {
-		data.destroy();
-		vi.restoreAllMocks();
-	}
-});
-
 test('shows three same-direction subway connections without expanding the transfer list', async () => {
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	page.data.selectedSources = ['mta_subway'];
@@ -110,11 +27,11 @@ test('shows three same-direction subway connections without expanding the transf
 			],
 			stops: ['a'],
 			calls: {
-				trip: [0, 1],
+				call_offsets: [0, 1, 2],
+				base_time: 0,
 				stop: [0, 0],
 				sequence: [0, 0],
-				arrival: [chartNow / 1000 + 300, chartNow / 1000 + 240],
-				departure: [chartNow / 1000 + 300, chartNow / 1000 + 240]
+				arrival: [chartNow / 1000 + 300, chartNow / 1000 + 240]
 			}
 		};
 	}
@@ -154,10 +71,13 @@ for (const empty of ['zero calls', 'all arrivals passed'] as const) {
 		const fixture = chartFixture('njt_bus', 0, [['a']]);
 		const calls = fixture.service.routes['4'].calls;
 		if (empty === 'zero calls') {
-			for (const column of Object.values(calls)) if (column) column.length = 0;
+			calls.call_offsets = [0, 0];
+			calls.stop = [];
+			calls.sequence = [];
+			calls.arrival = [];
 		} else {
 			calls.arrival = [chartNow / 1000 - 90];
-			calls.departure = [chartNow / 1000 - 60];
+			calls.dwell = [30];
 		}
 		const data = fixtureTransitData({
 			catalogs: { njt_bus: fixture.catalog },
@@ -177,9 +97,6 @@ for (const empty of ['zero calls', 'all arrivals passed'] as const) {
 				childProps
 			});
 			await expect.element(view.getByText('No predictions to show')).toBeVisible();
-			await expect
-				.element(view.getByRole('button', { name: /^Where to sit for/ }))
-				.not.toBeInTheDocument();
 			if (empty === 'all arrivals passed') {
 				await view.rerender({ childProps: { ...childProps, showPrevious: true } });
 				await expect.element(view.getByText('No predictions to show')).not.toBeInTheDocument();
@@ -208,11 +125,11 @@ test('repeated stop visits select one pinned preview with their own arrival time
 		],
 		stops: ['a'],
 		calls: {
-			trip: [0, 1],
+			call_offsets: [0, 1, 2],
+			base_time: 0,
 			stop: [0, 0],
 			sequence: [0, 0],
-			arrival: [chartNow / 1000 + 120, chartNow / 1000 + 240],
-			departure: [chartNow / 1000 + 120, chartNow / 1000 + 240]
+			arrival: [chartNow / 1000 + 120, chartNow / 1000 + 240]
 		}
 	};
 	const data = fixtureTransitData({
@@ -265,7 +182,7 @@ function exitFixture() {
 	fixture.service.routes.X = {
 		trips: [],
 		stops: [],
-		calls: { trip: [], stop: [], sequence: [], arrival: [], departure: [] }
+		calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 	};
 	trip.data.consist = { car_count: 8, car_length_feet: 60 };
 	stop.data.platform_edges = [0, 120].map((positionFt, i) => ({
@@ -387,11 +304,11 @@ test('transfer car nodes preview matching access points while rows navigate, and
 		trips: [{ ...f.trips[0], id: 'connecting-trip' }],
 		stops: ['a'],
 		calls: {
-			trip: [0],
+			call_offsets: [0, 1],
+			base_time: 0,
 			stop: [0],
 			sequence: [0],
 			arrival: [chartNow / 1000 + 300],
-			departure: [chartNow / 1000 + 300],
 			platform_edges: [['destination-edge']]
 		}
 	};

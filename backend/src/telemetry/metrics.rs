@@ -1,5 +1,5 @@
 use crate::{source::Source, utils::source_snapshot::SourceSnapshot};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Histogram, Meter},
@@ -25,12 +25,12 @@ const GAP: &[f64] = &[1., 5., 10., 25., 50., 100., 250., 500., 1000.];
 
 struct AlertSummary {
     count: usize,
-    committed_at: DateTime<Utc>,
+    committed_at: Timestamp,
 }
 pub struct TrajectorySummary {
     pub plans: usize,
     pub render_units: usize,
-    pub committed_at: Option<DateTime<Utc>>,
+    pub committed_at: Option<Timestamp>,
 }
 
 pub struct Metrics {
@@ -45,11 +45,19 @@ pub struct Metrics {
     pub anchor_gap: Histogram<f64>,
     pub server_duration: Histogram<f64>,
     pub client_duration: Histogram<f64>,
+    capture_failures: Counter<u64>,
+    capture_dropped: Counter<u64>,
+    capture_dropped_bytes: Counter<u64>,
+    archive_seal_duration: Histogram<f64>,
+    archive_sealed_bytes: Counter<u64>,
+    archive_pruned_partitions: Counter<u64>,
+    archive_cold_reads: Counter<u64>,
     source_attrs: [[KeyValue; 1]; 3],
     alerts: Arc<SourceSnapshot<AlertSummary>>,
     trajectories: Arc<SourceSnapshot<TrajectorySummary>>,
     // The SDK owns observable callbacks; only their registration needs a guard.
     state: OnceLock<()>,
+    capture: OnceLock<()>,
 }
 fn histogram(
     meter: &Meter,
@@ -66,12 +74,8 @@ fn histogram(
 fn source_attrs() -> [[KeyValue; 1]; 3] {
     Source::ALL.map(|source| [KeyValue::new("trainstatus.source", source.as_str())])
 }
-fn age(now: DateTime<Utc>, committed: DateTime<Utc>) -> f64 {
-    (now - committed)
-        .num_microseconds()
-        .unwrap_or(i64::MAX)
-        .max(0) as f64
-        / 1_000_000.
+fn age(now: Timestamp, committed: Timestamp) -> f64 {
+    now.duration_since(committed).as_micros().max(0) as f64 / 1_000_000.
 }
 impl Metrics {
     pub fn new(meter: Meter) -> Self {
@@ -96,7 +100,7 @@ impl Metrics {
             .f64_observable_gauge("trainstatus.alerts.snapshot.age")
             .with_unit("s")
             .with_callback(move |observer| {
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for source in Source::ALL {
                     if let Some(summary) = alert_store.get(source) {
                         observer.observe(age(now, summary.committed_at), &attrs[source.index()]);
@@ -134,7 +138,7 @@ impl Metrics {
             .f64_observable_gauge("trainstatus.trajectory.snapshot.age")
             .with_unit("s")
             .with_callback(move |observer| {
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for source in Source::ALL {
                     if let Some(summary) = trajectory_store.get(source)
                         && let Some(committed) = summary.committed_at
@@ -175,12 +179,104 @@ impl Metrics {
             anchor_gap: histogram(&meter, "trainstatus.trajectory.live_anchor.gap", "m", GAP),
             server_duration: histogram(&meter, "http.server.request.duration", "s", HTTP),
             client_duration: histogram(&meter, "http.client.request.duration", "s", HTTP),
+            capture_failures: meter
+                .u64_counter("trainstatus.capture.failures")
+                .with_unit("{attempt}")
+                .build(),
+            capture_dropped: meter
+                .u64_counter("trainstatus.capture.dropped")
+                .with_unit("{event}")
+                .build(),
+            capture_dropped_bytes: meter
+                .u64_counter("trainstatus.capture.dropped_bytes")
+                .with_unit("By")
+                .build(),
+            archive_seal_duration: histogram(
+                &meter,
+                "trainstatus.archive.seal.duration",
+                "s",
+                OPERATION,
+            ),
+            archive_sealed_bytes: meter
+                .u64_counter("trainstatus.archive.sealed_bytes")
+                .with_unit("By")
+                .build(),
+            archive_pruned_partitions: meter
+                .u64_counter("trainstatus.archive.pruned_partitions")
+                .with_unit("{partition}")
+                .build(),
+            archive_cold_reads: meter
+                .u64_counter("trainstatus.archive.cold_reads")
+                .with_unit("{read}")
+                .build(),
             meter,
             source_attrs: source_attrs(),
             alerts,
             trajectories,
             state: OnceLock::new(),
+            capture: OnceLock::new(),
         }
+    }
+    pub fn record_capture_failure(
+        &self,
+        source: Source,
+        stream: crate::recording::format::StreamKind,
+        stage: crate::recording::format::FailureStage,
+    ) {
+        self.capture_failures.add(
+            1,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.capture.stream", stream.as_str()),
+                KeyValue::new("trainstatus.capture.stage", stage.as_str()),
+            ],
+        );
+    }
+    pub fn record_capture_drop(
+        &self,
+        source: Source,
+        reason: crate::recording::format::GapReason,
+        bytes: u64,
+    ) {
+        let attrs = [
+            self.source_attrs[source.index()][0].clone(),
+            KeyValue::new("trainstatus.reason", reason.as_str()),
+        ];
+        self.capture_dropped.add(1, &attrs);
+        self.capture_dropped_bytes.add(bytes, &attrs);
+    }
+    pub fn record_archive_seal(
+        &self,
+        source: Source,
+        outcome: &'static str,
+        duration_secs: f64,
+        bytes: u64,
+    ) {
+        self.archive_seal_duration.record(
+            duration_secs,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.outcome", outcome),
+            ],
+        );
+        if bytes > 0 {
+            self.archive_sealed_bytes.add(bytes, self.attrs(source));
+        }
+    }
+    pub fn record_archive_pruned(&self, source: Source, count: u64) {
+        if count > 0 {
+            self.archive_pruned_partitions
+                .add(count, self.attrs(source));
+        }
+    }
+    pub fn record_archive_cold_read(&self, source: Source, outcome: &'static str) {
+        self.archive_cold_reads.add(
+            1,
+            &[
+                self.source_attrs[source.index()][0].clone(),
+                KeyValue::new("trainstatus.outcome", outcome),
+            ],
+        );
     }
     pub fn attrs(&self, source: Source) -> &[KeyValue; 1] {
         &self.source_attrs[source.index()]
@@ -211,7 +307,7 @@ impl Metrics {
             source,
             AlertSummary {
                 count,
-                committed_at: Utc::now(),
+                committed_at: Timestamp::now(),
             },
         );
     }
@@ -246,7 +342,6 @@ impl Metrics {
     }
     fn register_state(
         &self,
-        pool: sqlx::PgPool,
         live: crate::operations::live::LiveSnapshots,
         network: crate::network::index::NetworkIndex,
     ) {
@@ -307,7 +402,7 @@ impl Metrics {
                 .f64_observable_gauge("trainstatus.live.snapshot.age")
                 .with_unit("s")
                 .with_callback(move |observer| {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     for source in Source::ALL {
                         if let Some(snapshot) = live.get(source) {
                             observer
@@ -340,37 +435,76 @@ impl Metrics {
                     }
                 })
                 .build();
-            let pool_attrs = [
-                KeyValue::new("db.system.name", "postgresql"),
-                KeyValue::new("db.client.connection.pool.name", "main"),
-            ];
+        });
+    }
+    fn register_capture(&self, handle: Arc<crate::recording::runtime::CaptureTelemetry>) {
+        self.capture.get_or_init(|| {
+            let status_handle = handle.clone();
             self.meter
-                .i64_observable_up_down_counter("db.client.connection.count")
-                .with_unit("{connection}")
+                .u64_observable_gauge("trainstatus.capture.status")
+                .with_unit("1")
                 .with_callback(move |observer| {
-                    let size = pool.size() as usize;
-                    let idle = pool.num_idle();
-                    for (state, count) in [("idle", idle), ("used", size.saturating_sub(idle))] {
-                        observer.observe(
-                            count as i64,
-                            &[
-                                pool_attrs[0].clone(),
-                                pool_attrs[1].clone(),
-                                KeyValue::new("db.client.connection.state", state),
-                            ],
-                        );
+                    observer.observe(
+                        u64::from(status_handle.is_active()),
+                        &[
+                            KeyValue::new(
+                                "trainstatus.capture.mode",
+                                status_handle.mode().as_str(),
+                            ),
+                            KeyValue::new(
+                                "trainstatus.capture.reason",
+                                status_handle.reason().as_str(),
+                            ),
+                        ],
+                    );
+                })
+                .build();
+            let age_handle = handle.clone();
+            self.meter
+                .f64_observable_gauge("trainstatus.capture.last_event.age")
+                .with_unit("s")
+                .with_callback(move |observer| {
+                    if let Some(last) = age_handle.last_event_at() {
+                        observer.observe(age(Timestamp::now(), last), &[]);
                     }
+                })
+                .build();
+            let queue_handle = handle.clone();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.queue_bytes")
+                .with_unit("By")
+                .with_callback(move |observer| {
+                    observer.observe(queue_handle.queue_bytes(), &[]);
+                })
+                .build();
+            let disk_handle = handle.clone();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.disk_remaining_bytes")
+                .with_unit("By")
+                .with_callback(move |observer| {
+                    observer.observe(disk_handle.disk_remaining_bytes(), &[]);
+                })
+                .build();
+            self.meter
+                .u64_observable_gauge("trainstatus.capture.seal_backlog")
+                .with_unit("{segment}")
+                .with_callback(move |observer| {
+                    observer.observe(handle.seal_backlog(), &[]);
                 })
                 .build();
         });
     }
 }
 pub fn register_state(
-    pool: sqlx::PgPool,
     live: crate::operations::live::LiveSnapshots,
     network: crate::network::index::NetworkIndex,
 ) {
     if let Some(metrics) = metrics() {
-        metrics.register_state(pool, live, network);
+        metrics.register_state(live, network);
+    }
+}
+pub fn register_capture(handle: Arc<crate::recording::runtime::CaptureTelemetry>) {
+    if let Some(metrics) = metrics() {
+        metrics.register_capture(handle);
     }
 }

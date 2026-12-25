@@ -10,7 +10,7 @@ pub mod metrics;
 #[cfg(test)]
 mod tests;
 
-use std::{sync::OnceLock, time::Duration};
+use std::{env, sync::OnceLock, time::Duration};
 
 use opentelemetry::{
     InstrumentationScope, KeyValue, metrics::MeterProvider as _, trace::TracerProvider as _,
@@ -22,7 +22,8 @@ use opentelemetry_sdk::{
     resource::{EnvResourceDetector, Resource, TelemetryResourceDetector},
     trace::SdkTracerProvider,
 };
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing::Instrument;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, filter_fn},
@@ -57,14 +58,51 @@ pub fn trace_export_enabled() -> bool {
     TRACE_EXPORT_ENABLED.get().copied().unwrap_or(false)
 }
 
+struct TelemetryConfig {
+    traces: bool,
+    metrics: bool,
+    logs: bool,
+    service_name: Option<String>,
+}
+
+impl TelemetryConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let signal_enabled = |exporter_key: &str, endpoint_key: &str| {
+            if get("OTEL_SDK_DISABLED").as_deref() == Some("true")
+                || get(exporter_key).as_deref() == Some("none")
+            {
+                return false;
+            }
+            get("OTEL_EXPORTER_OTLP_ENDPOINT").is_some() || get(endpoint_key).is_some()
+        };
+        Self {
+            traces: signal_enabled("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+            metrics: signal_enabled(
+                "OTEL_METRICS_EXPORTER",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            ),
+            logs: signal_enabled("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+            service_name: get("OTEL_SERVICE_NAME").and_then(|raw| {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+        }
+    }
+}
+
 /// Read runtime configuration, construct optional OTLP providers, and install subscriber layers.
 pub async fn init() -> TelemetryGuard {
-    let traces = crate::otel_traces_enabled();
-    let metrics = crate::otel_metrics_enabled();
-    let logs = crate::otel_logs_enabled();
+    let config = TelemetryConfig::from_env();
+    let traces = config.traces;
+    let metrics = config.metrics;
+    let logs = config.logs;
 
     let (providers, failed_signals) = if traces || metrics || logs {
-        let resource = build_resource();
+        let resource = build_resource(config.service_name);
         tokio::task::spawn_blocking(move || build_providers(traces, metrics, logs, resource))
             .await
             .unwrap_or_else(|_| {
@@ -215,7 +253,7 @@ fn build_providers(
     (providers, failed)
 }
 
-fn build_resource() -> Resource {
+fn build_resource(service_name: Option<String>) -> Resource {
     let mut builder = Resource::builder_empty()
         .with_service_name("trainstatus-backend")
         .with_attribute(KeyValue::new(SERVICE_VERSION, crate::VERSION))
@@ -226,7 +264,7 @@ fn build_resource() -> Resource {
         .with_detector(Box::new(TelemetryResourceDetector))
         .with_detector(Box::new(EnvResourceDetector::new()));
 
-    if let Some(service_name) = crate::otel_service_name() {
+    if let Some(service_name) = service_name {
         builder = builder.with_service_name(service_name);
     }
 
@@ -336,13 +374,6 @@ pub fn operation_error_type(error: &anyhow::Error) -> std::borrow::Cow<'static, 
         if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
             return crate::integrations::http::error_type(error);
         }
-        if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
-            return error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .map(|code| std::borrow::Cow::Owned(code.into_owned()))
-                .unwrap_or(std::borrow::Cow::Borrowed("database"));
-        }
     }
     "operation_failed".into()
 }
@@ -355,8 +386,6 @@ pub async fn operation<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    use tracing::Instrument;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
     let name = operation.as_str();
     let root = matches!(
         operation,

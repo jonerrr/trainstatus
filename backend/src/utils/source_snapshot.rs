@@ -42,7 +42,3 @@ impl<V> Default for SourceSnapshot<V> {
         Self::new()
     }
 }
-
-#[cfg(test)]
-#[path = "tests/source_snapshot.rs"]
-mod tests;

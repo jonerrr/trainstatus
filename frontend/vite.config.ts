@@ -51,12 +51,6 @@ export default defineConfig({
 			'/api': {
 				target: 'http://localhost:3055',
 				changeOrigin: true
-			},
-			// martin server
-			'/martin': {
-				target: 'http://localhost:3000',
-				changeOrigin: true,
-				xfwd: true
 			}
 		}
 	},
@@ -65,11 +59,6 @@ export default defineConfig({
 			'/api': {
 				target: process.env.API_ORIGIN ?? 'http://localhost:3055',
 				changeOrigin: true
-			},
-			'/martin': {
-				target: 'http://127.0.0.1:3000',
-				changeOrigin: true,
-				xfwd: true
 			}
 		}
 	}

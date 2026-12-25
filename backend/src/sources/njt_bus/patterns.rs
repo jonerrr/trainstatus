@@ -5,6 +5,7 @@ use anyhow::{Context, ensure};
 use geo::{Coord, LineString, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::integrations::provider::{Input, Inputs};
 use crate::network::index::TripPattern;
 use crate::network::types::shape::Shape;
 use crate::source::Source;
@@ -20,6 +21,16 @@ const PAGE_SIZE: usize = 1000;
 pub struct PatternFeature {
     pub attributes: PatternAttributes,
     pub geometry: Option<PatternGeometry>,
+}
+
+impl PatternFeature {
+    fn pattern_id(&self) -> Option<String> {
+        self.attributes
+            .bus_pattern
+            .as_deref()
+            .map(normalize_id)
+            .filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,55 +57,66 @@ struct PatternPage {
     error: Option<serde_json::Value>,
 }
 
-fn append_page(all: &mut Vec<PatternFeature>, page: PatternPage) -> anyhow::Result<bool> {
+fn validate_page(previous: &mut Option<u64>, page: &PatternPage) -> anyhow::Result<()> {
     ensure!(page.error.is_none(), "ArcGIS error: {:?}", page.error);
     ensure!(
         !page.exceeded_transfer_limit || !page.features.is_empty(),
         "ArcGIS pagination made no progress"
     );
-    let mut previous = all.last().map(|f| f.attributes.objectid);
     for feature in &page.features {
         ensure!(
             previous.is_none_or(|id| feature.attributes.objectid > id),
             "ArcGIS returned duplicate or unordered object IDs"
         );
-        previous = Some(feature.attributes.objectid);
+        *previous = Some(feature.attributes.objectid);
     }
-    all.extend(page.features);
-    Ok(page.exceeded_transfer_limit)
+    Ok(())
 }
 
-pub async fn fetch_patterns() -> anyhow::Result<Vec<PatternFeature>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+pub async fn fetch_patterns(inputs: Inputs<'_>) -> anyhow::Result<Vec<PatternFeature>> {
     let mut features = Vec::new();
+    fetch_pages(inputs, |page| features.extend(page)).await?;
+    Ok(features)
+}
+
+async fn fetch_pages(
+    inputs: Inputs<'_>,
+    mut consume: impl FnMut(Vec<PatternFeature>),
+) -> anyhow::Result<()> {
+    let mut count = 0;
+    let mut previous = None;
     loop {
-        let page = crate::integrations::http::fetch(
-            client.get(PATTERN_URL).query(&[
-                ("where", "1=1".to_owned()),
-                (
-                    "outFields",
-                    "OBJECTID,BUS_PATTERN,ROUTE_DIR,LINE,ID".to_owned(),
-                ),
-                ("outSR", "4326".to_owned()),
-                ("f", "json".to_owned()),
-                ("orderByFields", "OBJECTID ASC".to_owned()),
-                ("resultRecordCount", PAGE_SIZE.to_string()),
-                ("resultOffset", features.len().to_string()),
-            ]),
-            |response| async move { response.error_for_status()?.json::<PatternPage>().await },
-        )
-        .await?;
-        if !append_page(&mut features, page)? {
+        let offset = count.to_string();
+        let page = inputs
+            .json(Input::keyed("operating_patterns", &offset), |_| {
+                crate::integrations::http::static_data()
+                    .get(PATTERN_URL)
+                    .query(&[
+                        ("where", "1=1".to_owned()),
+                        (
+                            "outFields",
+                            "OBJECTID,BUS_PATTERN,ROUTE_DIR,LINE,ID".to_owned(),
+                        ),
+                        ("outSR", "4326".to_owned()),
+                        ("f", "json".to_owned()),
+                        ("orderByFields", "OBJECTID ASC".to_owned()),
+                        ("resultRecordCount", PAGE_SIZE.to_string()),
+                        ("resultOffset", offset.clone()),
+                    ])
+            })
+            .await?;
+        if let Err(error) = validate_page(&mut previous, &page) {
+            inputs.mark_malformed(Input::keyed("operating_patterns", &offset));
+            return Err(error);
+        }
+        count += page.features.len();
+        consume(page.features);
+        if !page.exceeded_transfer_limit {
             break;
         }
     }
-    ensure!(
-        !features.is_empty(),
-        "ArcGIS returned no NJT operating patterns"
-    );
-    Ok(features)
+    ensure!(count > 0, "ArcGIS returned no NJT operating patterns");
+    Ok(())
 }
 
 /// Multipart lines may be reordered/reversed only at identical endpoints.
@@ -214,13 +236,7 @@ pub fn build_patterns(
 ) -> PatternDataset {
     let mut by_pattern: BTreeMap<String, Vec<PatternFeature>> = BTreeMap::new();
     for feature in features {
-        if let Some(id) = feature
-            .attributes
-            .bus_pattern
-            .as_deref()
-            .map(normalize_id)
-            .filter(|id| !id.is_empty())
-        {
+        if let Some(id) = feature.pattern_id() {
             by_pattern.entry(id).or_default().push(feature);
         }
     }
@@ -279,9 +295,6 @@ pub fn build_patterns(
                 id: id.clone(),
                 source: Source::NjtBus,
                 geom: geo::Geometry::LineString(line).into(),
-                // TODO: why are we this extra shape data? I don't think it is used anywhere else in the codebase.
-                data: serde_json::json!({"provenance": "njt_arcgis_operating_patterns", "bus_pattern": id,
-                    "line": f.attributes.line, "route_dir": f.attributes.route_dir, "upstream_id": f.attributes.id}),
             })
         })();
         match result {

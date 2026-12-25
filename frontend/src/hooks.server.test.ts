@@ -48,7 +48,7 @@ describe('internal API routing', () => {
 
 	it.each([
 		'https://other.example/api/v1/catalog/mta_subway',
-		'https://trainstat.us/martin/tiles',
+		'https://trainstat.us/static/tiles',
 		'https://trainstat.us/apiary'
 	])('leaves unrelated requests unchanged: %s', async (url) => {
 		privateEnv.API_ORIGIN = 'http://trainstatus-backend:3055';

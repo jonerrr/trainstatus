@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { browser } from '$app/env';
 	import { page } from '$app/state';
 
 	import type { Source } from '#lib/client/index.js';
@@ -21,12 +22,17 @@
 		type MapTarget,
 		type ScreenPoint
 	} from './interactions';
+	import { buildMapStyle, registerPmtilesProtocol } from './map-style';
 	import { BUS_DETAIL_ZOOM, RAIL_DETAIL_ZOOM } from './map-theme';
 	import MapFeatureSummary from './MapFeatureSummary.svelte';
 	import RouteLayers from './RouteLayers.svelte';
+	import { createRouteShapesMemo } from './routes-geojson.js';
 	import StopLayers from './StopLayers.svelte';
+	import { buildStopsGeoJSON } from './stops-geojson.js';
 	import { createTrajectories } from './trajectories.svelte.js';
 	import TripMarkers from './TripMarkers.svelte';
+
+	if (browser) registerPmtilesProtocol();
 
 	const currentTime = getCurrentTime();
 
@@ -38,7 +44,6 @@
 	let map = $state.raw<MapInstance>();
 	let center = $state<[number, number]>([-74.006, 40.7128]);
 	let zoom = $state(12);
-	let bearing = $state(0);
 	let settledZoom = $state(12);
 	let moving = $state(false);
 	let ready = $state(false);
@@ -48,9 +53,23 @@
 	const interactions = new MapInteractionController();
 	const transit = getTransitData();
 	const trajectories = createTrajectories(() => ({
-		sources: filters.layers.trip ? filters.sources : [],
+		sources: filters.layers.trip || filters.layers.route ? filters.sources : [],
 		at: currentTime.value
 	}));
+	const routeTables = $derived(
+		new Map(
+			filters.layers.route
+				? [...trajectories.current.tables].filter(([source]) => filters.sources.includes(source))
+				: []
+		)
+	);
+	const stopsGeoJson = $derived(
+		buildStopsGeoJSON(filters.sources, (source) => transit.peekCatalog(source))
+	);
+	const memoizeRoutesGeoJson = createRouteShapesMemo();
+	const routesGeoJson = $derived(
+		memoizeRoutesGeoJson(routeTables, (source) => transit.peekCatalog(source))
+	);
 	// Reset any active overlay whenever the visible network or the selected time changes.
 	let overlay = $derived.by<MapOverlay>(() => {
 		void filters.route;
@@ -139,26 +158,16 @@
 	bind:clientHeight={height}
 	data-map-ready={ready}
 	data-map-center={center.join(',')}
-	data-map-zoom={zoom}
-	data-map-bearing={bearing}
 >
 	<Filters {filters} />
 	<MapLibre
 		bind:map
 		bind:center
 		bind:zoom
-		bind:bearing
 		class="size-full"
 		autoloadGlobalCss={false}
 		attributionControl={false}
-		style={`${page.url.origin}/martin/style/dark-matter.json?v=transit-v3`}
-		transformRequest={(url, resourceType) => {
-			// TODO: Remove once Martin 2.0 is released and deployed (MLT detection fix: maplibre/martin#3486).
-			if (resourceType === 'Tile' && new URL(url).pathname.startsWith('/martin/basemap/')) {
-				return { url, headers: { ['Accept']: '*/*' } };
-			}
-			return { url };
-		}}
+		style={buildMapStyle(page.url.origin)}
 		minZoom={7}
 		maxZoom={20}
 		maxPitch={0}
@@ -191,8 +200,12 @@
 			showUserLocation
 			fitBoundsOptions={{ maxZoom: 15 }}
 		/>
-		{#if filters.layers.route}<RouteLayers filter={filters.route} {activeRoute} />{/if}
-		{#if filters.layers.stop}<StopLayers filter={filters.stop} />{/if}
+		{#if filters.layers.route}<RouteLayers
+				data={routesGeoJson}
+				filter={filters.route}
+				{activeRoute}
+			/>{/if}
+		{#if filters.layers.stop}<StopLayers data={stopsGeoJson} filter={filters.stop} />{/if}
 		{#if filters.layers.trip && filters.sources.length}
 			<TripMarkers
 				tables={trajectories.current.tables}

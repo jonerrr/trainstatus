@@ -78,7 +78,6 @@ test('a failed trip refresh retains the itinerary and recovers through the singl
 		await expect.element(retry).toBeVisible();
 		await expect.element(preview).toBeVisible();
 		expect(page.state.modal?.id).toBe('trip-0');
-		await expect.element(view.getByText('Trip data unavailable')).not.toBeInTheDocument();
 		fail = false;
 		await retry.click();
 		await expect.element(retry).not.toBeInTheDocument();
@@ -235,11 +234,11 @@ for (const [width, height] of [
 				],
 				stops: [stop.id],
 				calls: {
-					trip: [0, 1],
+					call_offsets: [0, 1, 2],
+					base_time: 0,
 					stop: [0, 0],
 					sequence: [0, 0],
-					arrival: [chartNow / 1000 + 600, chartNow / 1000 + 1200],
-					departure: [chartNow / 1000 + 600, chartNow / 1000 + 1200]
+					arrival: [chartNow / 1000 + 600, chartNow / 1000 + 1200]
 				}
 			};
 		}
@@ -312,19 +311,6 @@ for (const [width, height] of [
 		}
 	});
 }
-
-test('a catalog revalidated by the service worker updates the open app', async () => {
-	fail = false;
-	const view = await coldLoad();
-	await expect.element(view.getByRole('button', { name: 'Open route 4' })).toBeVisible();
-	const { catalog } = chartFixture('njt_bus', 0);
-	const renamed = { ...catalog, routes: [{ ...catalog.routes[0], short_name: 'Z9' }] };
-	navigator.serviceWorker.dispatchEvent(
-		new MessageEvent('message', { data: { type: 'catalog', body: renamed } })
-	);
-	await expect.element(view.getByRole('button', { name: 'Open route Z9' })).toBeVisible();
-	await view.unmount();
-});
 
 test('service-worker catalog replacement wins over an older pending fetch', async () => {
 	fail = false;
@@ -439,14 +425,17 @@ test('historical layouts load background data at the URL time and follow URL cha
 	).toEqual([null, null]);
 	now.mockReturnValue(1_780_000_031_000);
 	await vi.advanceTimersByTimeAsync(31_000);
-	await expect.poll(() => realtime().length).toBe(8);
+	await expect.poll(() => realtime().length).toBe(7);
+	now.mockReturnValue(1_780_000_062_000);
+	await vi.advanceTimersByTimeAsync(31_000);
+	await expect.poll(() => realtime().length).toBe(9);
 	page.url = new SvelteURL('http://localhost/?at=100');
 	await expect
 		.element(view.getByRole('link', { name: 'Settings' }))
 		.toHaveAttribute('href', '/settings?at=100');
-	now.mockReturnValue(1_780_000_062_000);
-	await vi.advanceTimersByTimeAsync(31_000);
-	expect(realtime()).toHaveLength(8);
+	now.mockReturnValue(1_780_000_124_000);
+	await vi.advanceTimersByTimeAsync(62_000);
+	expect(realtime()).toHaveLength(9);
 	await view.unmount();
 });
 

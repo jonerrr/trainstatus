@@ -111,6 +111,11 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 						.element(view.getByRole('img', { name: 'Standing room' }).first())
 						.toBeVisible();
 				}
+				expect(
+					view.container.querySelector(
+						'.list-item > button button, .list-item > button [role="button"]'
+					)
+				).toBeNull();
 				assertRowGeometry();
 
 				viewport.scrollTop = calculateTripHeight() * 12.5;
