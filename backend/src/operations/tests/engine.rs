@@ -19,8 +19,8 @@ use crate::utils::clock::Clock;
 use std::sync::Arc;
 
 fn literal_snapshot(revision: Arc<crate::network::index::NetworkRevision>) -> CollectedSnapshot {
-    let now = chrono::Utc::now();
-    let service_date = now.date_naive();
+    let now = jiff::Timestamp::now();
+    let service_date = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     let key = crate::operations::identity::RunId::scheduled_bus(
         Source::NjtBus,
         "literal-trip",
@@ -40,7 +40,7 @@ fn literal_snapshot(revision: Arc<crate::network::index::NetworkRevision>) -> Co
                 direction: 0,
                 created_at: now,
                 updated_at: now,
-                partition_date: now.date_naive(),
+                partition_date: now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
                 data: TripData::NjtBus(NjtBusData {
                     deviation: None,
                     headsign: "Terminal".into(),

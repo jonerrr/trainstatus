@@ -2,8 +2,8 @@ use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use http::{HeaderMap, StatusCode, header};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
@@ -50,8 +50,8 @@ pub fn etag_json_response(
         .into_response()
 }
 
-pub fn historical_json_response(at: DateTime<Utc>, body: Bytes) -> Response {
-    let cache_control = if at <= Utc::now() - chrono::Duration::hours(6) {
+pub fn historical_json_response(at: Timestamp, body: Bytes) -> Response {
+    let cache_control = if at <= Timestamp::now() - SignedDuration::from_hours(6) {
         "public, max-age=3600"
     } else {
         "no-store"
@@ -102,19 +102,17 @@ pub struct TimeQuery {
     /// Unix timestamp used for a historical query. If omitted, the latest committed realtime snapshot is returned.
     #[serde(default, deserialize_with = "historical_time")]
     #[param(value_type = Option<i64>)]
-    pub at: Option<DateTime<Utc>>,
+    pub at: Option<Timestamp>,
 }
 
-fn historical_time<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+fn historical_time<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let at = chrono::serde::ts_seconds_option::deserialize(deserializer)?;
+    let at = jiff::fmt::serde::timestamp::second::optional::deserialize(deserializer)?;
     if at.is_some_and(|at| {
-        at.checked_add_signed(chrono::Duration::hours(4)).is_none()
-            || at
-                .checked_sub_signed(chrono::Duration::minutes(5))
-                .is_none()
+        at.checked_add(SignedDuration::from_hours(4)).is_err()
+            || at.checked_sub(SignedDuration::from_mins(5)).is_err()
     }) {
         return Err(serde::de::Error::custom(
             "at cannot represent the complete historical time window",

@@ -49,7 +49,7 @@ impl GtfsAlertSource for MtaBusAlerts {
         &self,
         entity_id: String,
         alert: Alert,
-        at: chrono::DateTime<chrono::Utc>,
+        at: jiff::Timestamp,
     ) -> Option<Self::Alert> {
         mta_alert(self, entity_id, alert, at)
     }

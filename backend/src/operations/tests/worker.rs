@@ -30,7 +30,7 @@ fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
 fn persisted(generation: usize) -> Arc<SourceSnapshot> {
     Arc::new(SourceSnapshot {
         source: Source::NjtBus,
-        committed_at: chrono::Utc::now(),
+        committed_at: jiff::Timestamp::now(),
         trips: vec![],
         stop_times: vec![],
         positions: vec![],
@@ -80,7 +80,7 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
 async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
     let (cache, dir) = trajectories();
     let mut previous = HotSnapshot::empty();
-    previous.generated_at = chrono::DateTime::from_timestamp(1, 0).unwrap();
+    previous.generated_at = jiff::Timestamp::from_second(1).unwrap();
     cache.publish_live(Source::NjtBus, previous).await;
     let (tx, rx) = watch::channel(None);
     let (started, mut observed) = mpsc::unbounded_channel();
@@ -111,7 +111,7 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
             .unwrap()
             .unwrap()
             .generated_at
-            .timestamp(),
+            .as_second(),
         1
     );
     tx.send(Some(persisted(2))).unwrap();

@@ -13,8 +13,8 @@ use crate::operations::{
     },
 };
 use crate::source::Source;
-use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
+use jiff::Timestamp;
 use std::collections::HashMap;
 use tracing::{debug, error, warn};
 
@@ -105,7 +105,7 @@ impl MtaBusRealtime {
     fn process_trip(
         &self,
         update: TripUpdate,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> (Option<CollectedTrip>, Vec<CollectedVisit>) {
         let trip_desc = update.trip;
 
@@ -150,7 +150,7 @@ impl MtaBusRealtime {
             Some(d) => d,
             None => return (None, vec![]),
         };
-        let start_date = match NaiveDate::parse_from_str(&start_date_str, "%Y%m%d") {
+        let start_date = match jiff::civil::Date::strptime("%Y%m%d", &start_date_str) {
             Ok(d) => d,
             Err(_) => return (None, vec![]),
         };
@@ -167,11 +167,12 @@ impl MtaBusRealtime {
             0
         });
 
+        let tz = Source::MtaBus.timezone();
         let created_at = match trip_desc
             .start_time
             .as_deref()
-            .and_then(|time| gtfs_start(start_date, time))
-            .or_else(|| crate::network::expansion::gtfs_datetime(start_date, elapsed))
+            .and_then(|time| gtfs_start(start_date, time, &tz))
+            .or_else(|| crate::network::expansion::gtfs_datetime(start_date, elapsed, &tz))
         {
             Some(ca) => ca,
             None => return (None, vec![]),
@@ -189,7 +190,7 @@ impl MtaBusRealtime {
             updated_at: update
                 .timestamp
                 .and_then(|time| i64::try_from(time).ok())
-                .and_then(|time| DateTime::from_timestamp(time, 0))
+                .and_then(|time| Timestamp::from_second(time).ok())
                 .or(observed_at)
                 .unwrap_or(created_at),
             data: TripData::MtaBus(MtaBusData {
@@ -231,7 +232,7 @@ impl MtaBusRealtime {
     fn process_vehicle(
         &self,
         vehicle: VehiclePosition,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> Option<CollectedObservation> {
         let vehicle_desc = vehicle.vehicle?;
         let vehicle_id = parse_prefixed_id(vehicle_desc.id?);
@@ -242,7 +243,7 @@ impl MtaBusRealtime {
         let updated_at = vehicle
             .timestamp
             .and_then(|t| i64::try_from(t).ok())
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+            .and_then(|t| Timestamp::from_second(t).ok())
             .or(observed_at)?;
 
         let point: geo::Geometry =
@@ -292,7 +293,7 @@ impl MtaBusRealtime {
                 .header
                 .timestamp
                 .and_then(|time| i64::try_from(time).ok())
-                .and_then(|time| DateTime::from_timestamp(time, 0));
+                .and_then(|time| Timestamp::from_second(time).ok());
             for entity in feed.entity {
                 if let Some(update) = entity.trip_update {
                     let (trip, times) = self.process_trip(update, observed_at);

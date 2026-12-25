@@ -21,9 +21,13 @@ use crate::{
     utils::clock::Clock,
 };
 
-fn poll(at: DateTime<Utc>) -> CollectedSnapshot {
+fn poll(at: Timestamp) -> CollectedSnapshot {
     let source = Source::NjtBus;
-    let id = RunId::scheduled_bus(source, "reopen", at.date_naive());
+    let id = RunId::scheduled_bus(
+        source,
+        "reopen",
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let mut dataset = NetworkDataset::new(source);
     dataset.routes.push(Route {
         id: "1".into(),
@@ -54,7 +58,7 @@ fn poll(at: DateTime<Utc>) -> CollectedSnapshot {
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "Downtown".into(),
@@ -86,7 +90,7 @@ fn poll(at: DateTime<Utc>) -> CollectedSnapshot {
 fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
     let root = std::env::temp_dir().join(format!("ops-reopen-once-{}", uuid::Uuid::new_v4()));
     let source = Source::NjtBus;
-    let at = Utc::now().trunc_subsecs(6);
+    let at = crate::utils::clock::trunc_micros(Timestamp::now());
     let mut input = poll(at);
     let id = input.trips[0].0.id;
     let owner = OperationsOwner::open(
@@ -217,8 +221,8 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
 fn gps_only_link_reopens_archived_run_by_partition_date() {
     let root = std::env::temp_dir().join(format!("ops-gps-reopen-{}", uuid::Uuid::new_v4()));
     let source = Source::NjtBus;
-    let at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let observed_at = at + chrono::Duration::seconds(1);
+    let at = Timestamp::from_second(1_700_000_000).unwrap();
+    let observed_at = at + jiff::SignedDuration::from_secs(1);
     let mut input = poll(at);
     for visit in &mut input.trips[0].1 {
         visit.departure = observed_at;
@@ -275,7 +279,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
                 vehicle_id: "bus".into(),
                 trip_id: Some(RunRef {
                     id,
-                    partition_date: at.date_naive(),
+                    partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
                 }),
                 stop_id: None,
                 updated_at: observed_at,
@@ -336,7 +340,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
 fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
     let root = std::env::temp_dir().join(format!("ops-reopen-recovery-{}", uuid::Uuid::new_v4()));
     let source = Source::NjtBus;
-    let at = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+    let at = Timestamp::from_second(1_600_000_000).unwrap();
     let mut input = poll(at);
     let revision = input.network_revision.clone().unwrap();
     let id = input.trips[0].0.id;
@@ -353,7 +357,7 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
         })
         .unwrap();
     for step in 0..3 {
-        let time = at + chrono::Duration::seconds(step * 15);
+        let time = at + jiff::SignedDuration::from_secs(step * 15);
         input.trips[0].0.updated_at = time;
         input.trips[0].1[0].arrival = time;
         input.trips[0].1[0].departure = time;
@@ -400,14 +404,14 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
             .iter()
             .map(|visit| (visit.stop_sequence, visit.arrival))
             .collect::<Vec<_>>(),
-        [(1, at + chrono::Duration::seconds(30)), (2, at)]
+        [(1, at + jiff::SignedDuration::from_secs(30)), (2, at)]
     );
     let final_state = recovered
-        .load_trajectories_blocking(source, at + chrono::Duration::seconds(30))
+        .load_trajectories_blocking(source, at + jiff::SignedDuration::from_secs(30))
         .unwrap();
     assert_eq!(
         final_state.anchors[&id].observed_at,
-        at + chrono::Duration::seconds(30)
+        at + jiff::SignedDuration::from_secs(30)
     );
     assert_eq!(
         final_state.anchors[&id].point,
@@ -429,7 +433,7 @@ fn missing_checkpoint_after_wal_reset_cannot_publish_an_empty_recovery() {
         Clock::System,
     )
     .unwrap();
-    let input = poll(Utc::now().trunc_subsecs(6));
+    let input = poll(crate::utils::clock::trunc_micros(Timestamp::now()));
     owner
         .commit(CollectedSnapshot {
             trips: vec![],
@@ -467,7 +471,7 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
     )
     .unwrap();
     owner
-        .commit(poll(DateTime::from_timestamp(1_700_000_000, 0).unwrap()))
+        .commit(poll(Timestamp::from_second(1_700_000_000).unwrap()))
         .unwrap();
     drop(owner);
     let operations = context.root.join("operations");
@@ -495,7 +499,7 @@ fn checkpoint_archive_watermark_rejects_a_missing_cold_root_without_resetting_wa
 fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
     let context = crate::operations::tests::support::TempStore::new();
     let source = Source::NjtBus;
-    let now = chrono::DateTime::from_timestamp(1_780_315_200, 0).unwrap();
+    let now = jiff::Timestamp::from_second(1_780_315_200).unwrap();
     let clock_state = Arc::new(Mutex::new(now));
     let clock = Clock::Recorded(Arc::clone(&clock_state));
     let owner = OperationsOwner::open(
@@ -504,7 +508,7 @@ fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
         clock,
     )
     .unwrap();
-    let at = now - chrono::Duration::hours(4);
+    let at = now - jiff::SignedDuration::from_hours(4);
     let input = poll(at);
     let id = input.trips[0].0.id;
 
@@ -530,7 +534,7 @@ fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
     );
 
     // Advancing past CHECKPOINT_MAX_AGE triggers archival and eviction before checkpointing.
-    *clock_state.lock().unwrap() = now + chrono::Duration::hours(2);
+    *clock_state.lock().unwrap() = now + jiff::SignedDuration::from_hours(2);
     owner
         .commit(CollectedSnapshot {
             trips: vec![],

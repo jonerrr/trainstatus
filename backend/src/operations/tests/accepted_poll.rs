@@ -15,16 +15,13 @@ use crate::operations::types::trip::{
     BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
 };
 use crate::source::Source;
-use chrono::{TimeZone, Utc};
 
 #[test]
 fn apply_accepted_replays_retained_run() {
-    let run_id = RunId::scheduled_bus(
-        Source::NjtBus,
-        "trip-replay",
-        chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
-    );
-    let t = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+    let run_id = RunId::scheduled_bus(Source::NjtBus, "trip-replay", jiff::civil::date(2026, 2, 1));
+    let t = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 2, 1).at(12, 0, 0, 0))
+        .unwrap();
     let trip = TripRun {
         id: run_id,
         original_id: "trip-replay".into(),
@@ -34,7 +31,7 @@ fn apply_accepted_replays_retained_run() {
         direction: 0,
         created_at: t,
         updated_at: t,
-        partition_date: t.date_naive(),
+        partition_date: t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "Replay".into(),
@@ -102,8 +99,14 @@ fn apply_accepted_replays_retained_run() {
 
 #[test]
 fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
-    let at = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
-    let run_id = RunId::scheduled_bus(Source::NjtBus, "gps-repeat", at.date_naive());
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 4, 1).at(12, 0, 0, 0))
+        .unwrap();
+    let run_id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "gps-repeat",
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
     let trip = TripRun {
         id: run_id,
@@ -114,7 +117,7 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "A".into(),
@@ -125,9 +128,9 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
     let observations = [
         (at, first, false),
         (at, geo::Point::new(-75.0, 41.0), true),
-        (at + chrono::Duration::seconds(1), newest, false),
+        (at + jiff::SignedDuration::from_secs(1), newest, false),
         (
-            at - chrono::Duration::seconds(1),
+            at - jiff::SignedDuration::from_secs(1),
             geo::Point::new(-76.0, 42.0),
             false,
         ),
@@ -194,7 +197,10 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
         .collect();
     assert_eq!(
         samples,
-        [(at, first), (at + chrono::Duration::seconds(1), newest)]
+        [
+            (at, first),
+            (at + jiff::SignedDuration::from_secs(1), newest)
+        ]
     );
     assert_eq!(
         recovered
@@ -210,8 +216,14 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
 
 #[test]
 fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
-    let at = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
-    let run_id = RunId::scheduled_bus(Source::NjtBus, "unresolved-shape", at.date_naive());
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 4, 1).at(12, 0, 0, 0))
+        .unwrap();
+    let run_id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "unresolved-shape",
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let geometry = Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.9, 40.8)]));
     let mut dataset = NetworkDataset::new(Source::NjtBus);
     dataset.shapes.push(Shape {
@@ -229,7 +241,7 @@ fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "A".into(),
@@ -302,11 +314,23 @@ fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
 
 #[test]
 fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
-    let t1 = Utc.with_ymd_and_hms(2026, 5, 1, 10, 0, 0).unwrap();
-    let t2 = Utc.with_ymd_and_hms(2026, 5, 1, 10, 1, 0).unwrap();
-    let t3 = Utc.with_ymd_and_hms(2026, 5, 1, 10, 2, 0).unwrap();
-    let t4 = Utc.with_ymd_and_hms(2026, 5, 1, 10, 3, 0).unwrap();
-    let run_id = RunId::scheduled_bus(Source::NjtBus, "omission-freeze", t1.date_naive());
+    let t1 = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 0, 0, 0))
+        .unwrap();
+    let t2 = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 1, 0, 0))
+        .unwrap();
+    let t3 = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 2, 0, 0))
+        .unwrap();
+    let t4 = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 3, 0, 0))
+        .unwrap();
+    let run_id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "omission-freeze",
+        t1.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let mut trip = TripRun {
         id: run_id,
         original_id: "omission-freeze".into(),
@@ -316,7 +340,7 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
         direction: 0,
         created_at: t1,
         updated_at: t1,
-        partition_date: t1.date_naive(),
+        partition_date: t1.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "A".into(),
@@ -326,8 +350,8 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
         trip_id: run_id,
         stop_sequence: seq,
         stop_id: stop_id.into(),
-        arrival: t1 + chrono::Duration::minutes(i64::from(seq) * 5),
-        departure: t1 + chrono::Duration::minutes(i64::from(seq) * 5),
+        arrival: t1 + jiff::SignedDuration::from_mins(i64::from(seq) * 5),
+        departure: t1 + jiff::SignedDuration::from_mins(i64::from(seq) * 5),
         updated_at,
         data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
@@ -433,8 +457,14 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
 
 #[test]
 fn invalid_points_are_dropped_without_rejecting_observations() {
-    let at = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
-    let run_id = RunId::scheduled_bus(Source::NjtBus, "invalid-points", at.date_naive());
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 4, 1).at(12, 0, 0, 0))
+        .unwrap();
+    let run_id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "invalid-points",
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
     let trip = TripRun {
         id: run_id,
@@ -445,7 +475,7 @@ fn invalid_points_are_dropped_without_rejecting_observations() {
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "A".into(),
@@ -477,7 +507,7 @@ fn invalid_points_are_dropped_without_rejecting_observations() {
         vec![
             observation(
                 "linked",
-                at + chrono::Duration::seconds(1),
+                at + jiff::SignedDuration::from_secs(1),
                 geo::Point::new(181.0, 0.0),
                 true,
             ),

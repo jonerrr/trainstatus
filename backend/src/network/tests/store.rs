@@ -182,7 +182,7 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         std::env::temp_dir().join(format!("network-schedule-template-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let imported_at: chrono::DateTime<chrono::Utc> = "2026-03-08T12:00:00Z".parse().unwrap();
+    let imported_at: jiff::Timestamp = "2026-03-08T12:00:00Z".parse().unwrap();
     let clock = Clock::Recorded(Arc::new(std::sync::Mutex::new(imported_at)));
     let network = Network::new(storage.clone(), NetworkIndex::new(), clock).unwrap();
     let template = Arc::new(TripTemplate {
@@ -202,11 +202,11 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
     dataset.scheduled_trips = vec![
         ScheduledTrip {
             template: template.clone(),
-            start_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+            start_date: jiff::civil::date(2026, 3, 8),
         },
         ScheduledTrip {
             template,
-            start_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 9).unwrap(),
+            start_date: jiff::civil::date(2026, 3, 9),
         },
     ];
     network.persist(dataset).await.unwrap();
@@ -219,12 +219,16 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
     ));
     assert_eq!(records[0].expires_at, records[1].expires_at);
     {
-        let expires_at = imported_at + chrono::Duration::hours(48);
+        let expires_at = imported_at + jiff::SignedDuration::from_hours(48);
         assert_eq!(records[0].expires_at, expires_at);
         let revision = network.network_index().get(Source::MtaBus).unwrap();
         assert!(
             revision
-                .scheduled_trip("t", "20260308", expires_at - chrono::Duration::seconds(1))
+                .scheduled_trip(
+                    "t",
+                    "20260308",
+                    expires_at - jiff::SignedDuration::from_secs(1)
+                )
                 .is_some()
         );
         assert!(
@@ -234,10 +238,7 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
         );
     }
     assert_eq!(records[0].trip.template.stop_times[0].departure, 90_120);
-    assert_eq!(
-        records[0].trip.start_date,
-        chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap()
-    );
+    assert_eq!(records[0].trip.start_date, jiff::civil::date(2026, 3, 8));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -341,7 +342,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
             start_seconds: 0,
             stop_times: vec![],
         }),
-        start_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+        start_date: jiff::civil::date(2026, 3, 8),
     });
     network.persist(bus).await.unwrap();
     let before = crate::network::publication::load_current_publication(storage.root())
@@ -461,8 +462,8 @@ async fn same_timestamp_and_catalog_persist_publishes_new_revision_and_schedules
     let dir = std::env::temp_dir().join(format!("network-pub-collision-{}", uuid::Uuid::now_v7()));
     let storage = Storage::open(&dir).unwrap();
     let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
-    let imported_at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
+    let imported_at = jiff::Timestamp::from_second(1_780_000_000).unwrap();
+    let date = jiff::civil::date(2026, 5, 28);
 
     let mut first = sample_dataset();
     first.scheduled_trips.push(ScheduledTrip {

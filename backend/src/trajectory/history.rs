@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::{
     cache::TrajectoryCache,
@@ -16,7 +16,7 @@ pub async fn load_historical_inputs(
     history: &History,
     cache: &TrajectoryCache,
     source: Source,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> anyhow::Result<Vec<TripSnapshot>> {
     let retained = history.load_trajectories(source, at).await?;
     let Some(network) = retained.network else {

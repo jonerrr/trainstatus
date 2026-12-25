@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::{
     cache::TrajectoryCache,
@@ -56,7 +56,7 @@ impl TrajectoryService {
     pub async fn snapshot(
         &self,
         source: Source,
-        at: Option<DateTime<Utc>>,
+        at: Option<Timestamp>,
     ) -> anyhow::Result<Option<Arc<HotSnapshot>>> {
         let Some(at) = at else {
             return Ok(self.cache.get_hot(source).await);
@@ -112,7 +112,7 @@ impl TrajectoryService {
     async fn derive_historical(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Arc<HotSnapshot>> {
         let inputs = load_historical_inputs(&self.history, &self.cache, source, at).await?;
         let config = TrajectoryConfig::for_source(source);

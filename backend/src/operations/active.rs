@@ -18,8 +18,8 @@ use crate::network::assets::ShapeAssets;
 use crate::network::index::NetworkRevision;
 use crate::source::Source;
 use crate::storage::content::ContentId;
-use chrono::{DateTime, Utc};
 use geo::{Distance, Euclidean};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -42,8 +42,8 @@ pub struct ArchivedRun {
     pub visits: Vec<StopVisit>,
     pub samples: SourceSampleSeries,
     pub shapes: Vec<ShapeBinding>,
-    pub min_call: DateTime<Utc>,
-    pub max_call: DateTime<Utc>,
+    pub min_call: Timestamp,
+    pub max_call: Timestamp,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,7 +90,7 @@ impl ActiveState {
     pub fn shapes_for(&self, id: &RunId) -> Option<&[ShapeBinding]> {
         self.state.shapes_for(id)
     }
-    pub fn max_departure(&self, id: &RunId) -> Option<DateTime<Utc>> {
+    pub fn max_departure(&self, id: &RunId) -> Option<Timestamp> {
         self.state.max_departure(id)
     }
     pub fn positions(&self) -> Vec<VehicleObservation> {
@@ -109,8 +109,8 @@ pub enum DeltaPayload {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AcceptedPoll {
     pub source: Source,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub committed_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub committed_at: Timestamp,
     pub baselines: Vec<ArchiveRunRef>,
     pub payload: DeltaPayload,
 }
@@ -236,7 +236,7 @@ pub fn prepare_poll(
     }
     let frame = AcceptedPoll {
         source,
-        committed_at: Utc::now(),
+        committed_at: Timestamp::now(),
         baselines,
         payload,
     };
@@ -402,7 +402,7 @@ pub fn choose_shapes(
 
 pub fn runs_for_window(
     state: &ActiveState,
-    at: DateTime<Utc>,
+    at: Timestamp,
     route_ids: Option<&[String]>,
 ) -> Vec<TripRun> {
     state.state.runs_for_window(at, route_ids)
@@ -415,7 +415,7 @@ pub fn stop_times_for(trips: &[TripRun], state: &ActiveState) -> Vec<StopVisit> 
 pub fn gps_anchors(
     state: &ActiveState,
     trip_ids: &[RunId],
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> anyhow::Result<HashMap<RunId, GpsSample>> {
     let mut anchors = HashMap::new();
     for (id, series) in state.state.clone_series(trip_ids) {
@@ -434,6 +434,6 @@ pub fn drop_run(state: &mut ActiveState, trip_id: RunId) {
     state.state.drop_run(&trip_id);
 }
 
-pub fn prune_stale_positions(state: &mut ActiveState, now: DateTime<Utc>) {
+pub fn prune_stale_positions(state: &mut ActiveState, now: Timestamp) {
     state.state.prune_stale_positions(now);
 }

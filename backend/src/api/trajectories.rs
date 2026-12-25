@@ -53,7 +53,7 @@ pub async fn trajectories_handler(
                 .snapshot(source, Some(at))
                 .await?
                 .expect("historical trajectory snapshot");
-            let bytes = encode_historical_trajectories(source, at.timestamp(), &snapshot)?;
+            let bytes = encode_historical_trajectories(source, at.as_second(), &snapshot)?;
             Ok(historical_json_response(at, bytes))
         })
         .await?

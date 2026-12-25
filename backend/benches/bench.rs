@@ -2,7 +2,7 @@ mod workloads;
 
 use anyhow::{Context, Result, bail, ensure};
 use backend::source::Source;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
     let mut child: Option<String> = None;
     let mut root: Option<PathBuf> = None;
     let mut source = "all".to_owned();
-    let mut from: Option<DateTime<Utc>> = None;
+    let mut from: Option<Timestamp> = None;
     let mut minutes: i64 = 5;
     let mut warmup_minutes: i64 = 1;
     let mut trajectories = false;
@@ -122,9 +122,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
                     .with_context(|| format!("unknown --source value: {other}"))?,
             ],
         };
-        let duration = TimeDelta::try_minutes(minutes).context("--minutes out of range")?;
-        let warmup =
-            TimeDelta::try_minutes(warmup_minutes).context("--warmup-minutes out of range")?;
+        let duration = SignedDuration::from_mins(minutes);
+        let warmup = SignedDuration::from_mins(warmup_minutes);
         let root = root
             .canonicalize()
             .with_context(|| format!("missing or unreadable recording spool {}", root.display()))?;

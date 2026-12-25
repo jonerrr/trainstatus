@@ -1,6 +1,6 @@
 use crate::operations::identity::RunId;
-use chrono::{DateTime, Utc};
 use geo::{Coord, LineString};
+use jiff::Timestamp;
 
 use super::super::super::{
     geometry::{ShapeGeometry, build_shape_geometry},
@@ -285,6 +285,6 @@ fn car_marker(consist_length_ft: f32, position_ft: f32, direction: PlatformDirec
     }
 }
 
-fn ts(unix: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(unix, 0).unwrap()
+fn ts(unix: i64) -> Timestamp {
+    Timestamp::from_second(unix).unwrap()
 }

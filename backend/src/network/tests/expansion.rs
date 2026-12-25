@@ -31,13 +31,14 @@ fn fixed_clock_expands_previous_current_and_next_eastern_service_dates() {
     );
 
     // Still March 8 in New York, although the UTC calendar has advanced.
+    let tz = crate::source::Source::NjtBus.timezone();
     let at = "2026-03-09T02:00:00Z".parse().unwrap();
-    let mut trips = expand_gtfs(&gtfs, at, |_| {});
+    let mut trips = expand_gtfs(&gtfs, at, &tz, |_| {});
     trips.sort_by_key(|trip| trip.start_date);
     assert_eq!(
         trips
             .iter()
-            .map(|trip| trip.start_date.format("%Y%m%d").to_string())
+            .map(|trip| trip.start_date.strftime("%Y%m%d").to_string())
             .collect::<Vec<_>>(),
         ["20260307", "20260308", "20260309"]
     );
@@ -50,23 +51,23 @@ fn fixed_clock_expands_previous_current_and_next_eastern_service_dates() {
         &trips[2].template
     ));
     let occurrence = trips[1].occurrence();
-    let start = occurrence.start_time().unwrap();
-    assert_eq!(
-        start,
-        "2026-03-09T07:00:00Z".parse::<DateTime<Utc>>().unwrap()
-    );
+    let start = occurrence.start_time(&tz).unwrap();
+    assert_eq!(start, "2026-03-09T07:00:00Z".parse::<Timestamp>().unwrap());
     let call = &occurrence.template.stop_times[0];
-    assert_eq!(occurrence.arrival(call), Some(start));
+    assert_eq!(occurrence.arrival(call, &tz), Some(start));
     assert_eq!(
-        occurrence.departure(call).unwrap() - start,
-        chrono::Duration::seconds(30)
+        occurrence
+            .departure(call, &tz)
+            .unwrap()
+            .duration_since(start),
+        jiff::SignedDuration::from_secs(30)
     );
     assert_eq!(call.stop_sequence, 7);
 
     gtfs.calendar_dates.get_mut("daily").unwrap()[1].exception_type = Exception::Deleted;
     assert!(
-        !expand_gtfs(&gtfs, at, |_| {})
+        !expand_gtfs(&gtfs, at, &tz, |_| {})
             .iter()
-            .any(|trip| trip.start_date == NaiveDate::from_ymd_opt(2026, 3, 8).unwrap())
+            .any(|trip| trip.start_date == jiff::civil::date(2026, 3, 8))
     );
 }

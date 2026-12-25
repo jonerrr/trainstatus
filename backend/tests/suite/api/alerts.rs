@@ -7,7 +7,7 @@ use backend::alerts::types::{
 use backend::operations::identity::AlertId;
 use backend::source::Source;
 use backend::utils::clock::Clock;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -19,8 +19,8 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
     let route_id = dataset.routes[0].id.clone();
     let stop_id = dataset.stops[0].id.clone();
     owners.network.persist(dataset).await.unwrap();
-    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
-    let start = now - Duration::hours(2);
+    let now = jiff::Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+    let start = now - SignedDuration::from_hours(2);
     let alert_id = AlertId::new(Source::MtaBus, "projection", start);
     let mut alert = MtaAlert {
         details: AlertDetails {
@@ -58,10 +58,10 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
             active_periods: vec![
                 ActivePeriod {
                     start_time: start,
-                    end_time: Some(now + Duration::hours(1)),
+                    end_time: Some(now + SignedDuration::from_hours(1)),
                 },
                 ActivePeriod {
-                    start_time: now - Duration::hours(1),
+                    start_time: now - SignedDuration::from_hours(1),
                     end_time: None,
                 },
             ],
@@ -120,7 +120,7 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
 
     for path in [
         "/alerts/mta_bus".to_owned(),
-        format!("/alerts/mta_bus?at={}", now.timestamp()),
+        format!("/alerts/mta_bus?at={}", now.as_second()),
     ] {
         let response = server.get(&path).await;
         response.assert_status_ok();
@@ -131,9 +131,9 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
             wire["data"],
             json!({"source": "mta_bus", "display_before_active": 30, "alert_type": "detour", "clone_id": null})
         );
-        assert_eq!(wire["start_time"], json!(start.timestamp()));
-        assert_eq!(wire["created_at"], json!(start.timestamp()));
-        assert_eq!(wire["updated_at"], json!(now.timestamp()));
+        assert_eq!(wire["start_time"], json!(start.as_second()));
+        assert_eq!(wire["created_at"], json!(start.as_second()));
+        assert_eq!(wire["updated_at"], json!(now.as_second()));
         assert!(wire.get("end_time").is_none());
         assert!(wire.get("recorded_at").is_none());
         assert!(wire.get("active_periods").is_none());
@@ -152,7 +152,7 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
             ])
         );
     }
-    alert.details.active_periods[1].end_time = Some(now + Duration::hours(3));
+    alert.details.active_periods[1].end_time = Some(now + SignedDuration::from_hours(3));
     owners
         .alerts
         .save_all(AlertCollection::MtaBus(vec![alert]))
@@ -161,7 +161,7 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
     let ended: Value = server.get("/alerts/mta_bus").await.json();
     assert_eq!(
         ended[0]["end_time"],
-        json!((now + Duration::hours(3)).timestamp())
+        json!((now + SignedDuration::from_hours(3)).as_second())
     );
 }
 
@@ -170,7 +170,7 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
     let ctx = TestContext::new();
     let owners = ctx.owners();
     let observed = crate::support::fixed_time();
-    let created = observed - Duration::hours(1);
+    let created = observed - SignedDuration::from_hours(1);
     owners
         .alerts
         .save_all(AlertCollection::NjtBus(vec![AlertDetails {
@@ -196,7 +196,7 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
             .0,
     );
     let historical = server
-        .get(&format!("/alerts/njt_bus?at={}", observed.timestamp()))
+        .get(&format!("/alerts/njt_bus?at={}", observed.as_second()))
         .await;
     historical.assert_status_ok();
     assert_eq!(
@@ -205,7 +205,7 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
     );
     for path in [
         "/alerts/njt_bus".to_owned(),
-        format!("/alerts/njt_bus?at={}", observed.timestamp()),
+        format!("/alerts/njt_bus?at={}", observed.as_second()),
     ] {
         let response = server.get(&path).await;
         response.assert_status_ok();

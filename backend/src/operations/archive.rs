@@ -9,7 +9,7 @@ use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec::{read, write_atomic};
 use crate::storage::content::ContentId;
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,8 +32,8 @@ struct HeadNodeRef {
     record: RecordRef,
     first: RunId,
     last: RunId,
-    min_call: DateTime<Utc>,
-    max_call: DateTime<Utc>,
+    min_call: Timestamp,
+    max_call: Timestamp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,9 +52,9 @@ pub struct ServiceDateHeadPage {
 pub struct RunHeadEntry {
     pub run_id: RunId,
     pub version: u64,
-    pub min_call: DateTime<Utc>,
-    pub max_call: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub min_call: Timestamp,
+    pub max_call: Timestamp,
+    pub updated_at: Timestamp,
     route_id: String,
     passenger: HashedRecord,
     dictionary: RecordRef,
@@ -107,8 +107,8 @@ impl StagedRecord {
 #[derive(Serialize, Deserialize)]
 struct PassengerRecord {
     run: super::native_types::PassengerRecord,
-    min_call: DateTime<Utc>,
-    max_call: DateTime<Utc>,
+    min_call: Timestamp,
+    max_call: Timestamp,
 }
 
 #[derive(Clone)]
@@ -291,7 +291,7 @@ impl ArchiveStore {
 
     pub fn query_service(
         &self,
-        at: DateTime<Utc>,
+        at: Timestamp,
         route_ids: Option<&[String]>,
         hot_run_ids: &HashSet<RunId>,
         projection: ArchiveProjection,
@@ -300,7 +300,7 @@ impl ArchiveStore {
         Vec<super::types::trip::StopVisit>,
         RetainedDictionary,
     )> {
-        let end = at + chrono::Duration::hours(4);
+        let end = at + jiff::SignedDuration::from_hours(4);
         let mut candidates: HashMap<RunId, RunHeadEntry> = HashMap::new();
         let dates = self
             .manifest
@@ -369,7 +369,7 @@ impl ArchiveStore {
 
     pub fn gps_anchors(
         &self,
-        at: DateTime<Utc>,
+        at: Timestamp,
         trips: &[super::types::trip::TripRun],
     ) -> anyhow::Result<HashMap<RunId, GpsSample>> {
         self.load_anchors(trips, |store, root| store.latest_anchor_sealed(root, at))
@@ -377,7 +377,7 @@ impl ArchiveStore {
 
     pub fn observation_anchors(
         &self,
-        at: DateTime<Utc>,
+        at: Timestamp,
         trips: &[super::types::trip::TripRun],
     ) -> anyhow::Result<HashMap<RunId, ObservationSample>> {
         self.load_anchors(trips, |store, root| {
@@ -390,7 +390,7 @@ impl ArchiveStore {
         trips: &[super::types::trip::TripRun],
         read: impl Fn(&SampleStore, Option<&SampleRoot>) -> anyhow::Result<Option<T>>,
     ) -> anyhow::Result<HashMap<RunId, T>> {
-        let mut dates: HashMap<NaiveDate, Vec<RunId>> = HashMap::new();
+        let mut dates: HashMap<Date, Vec<RunId>> = HashMap::new();
         for trip in trips {
             dates.entry(trip.partition_date).or_default().push(trip.id);
         }
@@ -419,7 +419,7 @@ impl ArchiveStore {
     fn find_run_entry(
         &self,
         run_id: RunId,
-        partition_date: NaiveDate,
+        partition_date: Date,
     ) -> anyhow::Result<Option<RunHeadEntry>> {
         let Some(page) =
             self.load_selected_heads(&self.manifest, &partition_key(partition_date), |page| {
@@ -435,9 +435,9 @@ impl ArchiveStore {
     pub fn load_run_samples(
         &self,
         run_id: RunId,
-        partition_date: NaiveDate,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        partition_date: Date,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let Some(entry) = self.find_run_entry(run_id, partition_date)? else {
             return Ok(Vec::new());
@@ -450,7 +450,7 @@ impl ArchiveStore {
     pub fn load_all_run_samples(
         &self,
         run_id: RunId,
-        partition_date: NaiveDate,
+        partition_date: Date,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let Some(entry) = self.find_run_entry(run_id, partition_date)? else {
             return Ok(Vec::new());
@@ -868,8 +868,8 @@ impl ArchiveStore {
     pub fn read_sample_window(
         &self,
         reference: &ArchiveRunRef,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         anyhow::ensure!(
             reference.source == self.source,

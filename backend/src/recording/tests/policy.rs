@@ -1,7 +1,7 @@
 use std::fs;
 
 use bytes::Bytes;
-use chrono::DateTime;
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{TempDir, attempt, body_resp};
@@ -69,7 +69,7 @@ fn failures_mode_discards_auth_retry_success_and_keeps_degraded_and_baselines() 
     assert_eq!(stage, Some(FailureStage::Decode));
 
     let session = Uuid::now_v7();
-    let at = DateTime::from_timestamp(1_791_340_000, 0).unwrap();
+    let at = Timestamp::from_second(1_791_340_000).unwrap();
     let normal = attempt(
         session,
         StreamKind::Realtime,

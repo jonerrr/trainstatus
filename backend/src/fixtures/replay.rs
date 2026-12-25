@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
@@ -33,9 +33,9 @@ pub struct Options {
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub sources: Vec<Source>,
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
-    pub warmup_from: Option<DateTime<Utc>>,
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
+    pub warmup_from: Option<Timestamp>,
     pub paced: bool,
     pub record_timings: bool,
     pub retry_failures: bool,
@@ -45,7 +45,7 @@ pub struct Options {
 }
 
 pub struct CommitTiming {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub elapsed: Duration,
 }
 
@@ -84,7 +84,7 @@ pub struct Report {
     pub changed_visits: u64,
     pub changed_positions: u64,
     pub retry_outcomes: RetrySummary,
-    pub last_realtime_commit_at: Option<DateTime<Utc>>,
+    pub last_realtime_commit_at: Option<Timestamp>,
     pub elapsed_seconds: f64,
     pub measured_seconds: f64,
 }
@@ -170,7 +170,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
     let started = Instant::now();
     let mut measured_start = None;
     let mut report = Report::default();
-    let mut last_at: Option<DateTime<Utc>> = None;
+    let mut last_at: Option<Timestamp> = None;
     let index = local.network.network_index();
     let mut recent_revisions: [VecDeque<(Uuid, Arc<NetworkRevision>)>; Source::ALL.len()] =
         Default::default();
@@ -183,7 +183,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
         let measured = options.from.is_none_or(|from| at >= from);
         if options.paced
             && let Some(last) = last_at
-            && let Ok(delay) = (at - last).to_std()
+            && let Ok(delay) = std::time::Duration::try_from(at.duration_since(last))
         {
             let scaled = Duration::from_secs_f64(delay.as_secs_f64() / options.speed);
             if http_task.is_some() {
@@ -465,13 +465,7 @@ impl Drop for ScratchDir {
 }
 
 impl Report {
-    fn reject(
-        &mut self,
-        source: Source,
-        kind: StreamKind,
-        at: DateTime<Utc>,
-        error: &anyhow::Error,
-    ) {
+    fn reject(&mut self, source: Source, kind: StreamKind, at: Timestamp, error: &anyhow::Error) {
         eprintln!("{source} {kind} replay at {at} rejected: {error:#}");
         self.rejected_polls += 1;
     }

@@ -6,14 +6,15 @@ use crate::network::schedule::{
 };
 use crate::operations::types::trip::{BusStopTimeData, StopScheduleRelationship, StopTimeData};
 
-fn time(value: &str) -> DateTime<Utc> {
+fn time(value: &str) -> Timestamp {
     value.parse().unwrap()
 }
 
 fn scheduled(date: &str, start: &str, end: &str) -> ScheduledTrip {
-    let date = NaiveDate::parse_from_str(date, "%Y%m%d").unwrap();
-    let origin = crate::network::expansion::gtfs_datetime(date, 0).unwrap();
-    let elapsed = |value: &str| u32::try_from((time(value) - origin).num_seconds()).unwrap();
+    let date = jiff::civil::Date::strptime("%Y%m%d", date).unwrap();
+    let origin =
+        crate::network::expansion::gtfs_datetime(date, 0, &Source::NjtBus.timezone()).unwrap();
+    let elapsed = |value: &str| u32::try_from((time(value) - origin).as_secs()).unwrap();
     ScheduledTrip {
         template: std::sync::Arc::new(TripTemplate {
             trip_id: "overnight".into(),
@@ -129,26 +130,22 @@ fn capture_clock_controls_expiry_and_update_timestamp_can_supply_it() {
     let mut revision = revision(vec![]);
     revision.set_schedules([ScheduledTripEntry {
         trip: scheduled("20261013", "2026-10-14T03:50:00Z", "2026-10-14T04:30:00Z"),
-        expires_at: observed + chrono::Duration::seconds(1),
+        expires_at: observed + jiff::SignedDuration::from_secs(1),
     }]);
     let mut active = update();
-    active.timestamp = Some(observed.timestamp() as u64);
+    active.timestamp = Some(observed.as_second() as u64);
     let run = NjtBusRealtime::process_trip(active, &revision, None)
         .0
         .unwrap();
     assert_eq!(
         run.id,
-        RunId::scheduled_bus(
-            Source::NjtBus,
-            "overnight",
-            NaiveDate::from_ymd_opt(2026, 10, 13).unwrap()
-        )
+        RunId::scheduled_bus(Source::NjtBus, "overnight", jiff::civil::date(2026, 10, 13))
     );
     assert_eq!(run.original_id, "overnight");
     assert_eq!(run.vehicle_id, "17113");
     assert_eq!(run.created_at, time("2026-10-14T03:50:00Z"));
     let mut expired = update();
-    expired.timestamp = Some((observed + chrono::Duration::seconds(1)).timestamp() as u64);
+    expired.timestamp = Some((observed + jiff::SignedDuration::from_secs(1)).as_second() as u64);
     assert!(
         NjtBusRealtime::process_trip(expired, &revision, None)
             .0
@@ -182,7 +179,7 @@ fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
         stop_sequence: Some(seq),
         stop_id: Some("31717".into()),
         arrival: Some(StopTimeEvent {
-            time: Some(observed.timestamp() + i64::from(seq) * 60),
+            time: Some(observed.as_second() + i64::from(seq) * 60),
             ..Default::default()
         }),
         departure: None,
@@ -190,7 +187,7 @@ fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
         ..Default::default()
     };
     let mut update = update();
-    update.timestamp = Some(observed.timestamp() as u64);
+    update.timestamp = Some(observed.as_second() as u64);
     update.stop_time_update = vec![
         stop_update(1, None),
         stop_update(2, Some(1)),

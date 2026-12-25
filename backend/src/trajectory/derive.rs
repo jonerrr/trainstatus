@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use chrono::Utc;
 use futures::future::join_all;
+use jiff::Timestamp;
 use opentelemetry::KeyValue;
 
 use super::{
@@ -45,7 +45,7 @@ impl TrajectoryDeriver {
             { trainstatus.source = source.as_str(), trainstatus.trips = snapshot.trips.len() },
             "deriving trajectories from committed snapshot"
         );
-        let at = Utc::now();
+        let at = Timestamp::now();
         let previous = self.cache.get_hot(source).await;
         let mut stops: HashMap<crate::operations::identity::RunId, Vec<StopVisit>> = HashMap::new();
         let mut positions: HashMap<crate::operations::identity::RunId, Vec<VehicleObservation>> =
@@ -76,7 +76,7 @@ impl TrajectoryDeriver {
                             }
                         }
                     }
-                    input.positions.retain(|p| (at - p.updated_at).num_seconds() <= super::gps::HISTORY_AGE_S as i64);
+                    input.positions.retain(|p| (at - p.updated_at).as_secs() <= super::gps::HISTORY_AGE_S as i64);
                     input.positions.sort_by_key(|p| p.updated_at);
                     if input.positions.len() > 8 {
                         input.positions.drain(..input.positions.len() - 8);

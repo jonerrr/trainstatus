@@ -73,14 +73,14 @@ impl From<&crate::alerts::types::Alert> for ApiAlert {
                     .cloned()
             })
             .collect(),
-            created_at: alert.created_at.timestamp(),
-            updated_at: alert.updated_at.timestamp(),
+            created_at: alert.created_at.as_second(),
+            updated_at: alert.updated_at.as_second(),
             start_time: alert
                 .active_periods
                 .iter()
                 .map(|p| p.start_time)
                 .min()
-                .map(|start| start.timestamp()),
+                .map(|start| start.as_second()),
             end_time: if alert.active_periods.iter().any(|p| p.end_time.is_none()) {
                 None
             } else {
@@ -89,7 +89,7 @@ impl From<&crate::alerts::types::Alert> for ApiAlert {
                     .iter()
                     .filter_map(|p| p.end_time)
                     .max()
-                    .map(|end| end.timestamp())
+                    .map(|end| end.as_second())
             },
             entities,
         }

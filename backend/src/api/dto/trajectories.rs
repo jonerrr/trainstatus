@@ -156,7 +156,7 @@ fn encode_bytes(source: Source, at: Option<i64>, snapshot: &HotSnapshot) -> anyh
         source,
         updated_at: at
             .is_none()
-            .then(|| snapshot.committed_at.map(|t| t.timestamp()))
+            .then(|| snapshot.committed_at.map(|t| t.as_second()))
             .flatten(),
         at,
         routes,

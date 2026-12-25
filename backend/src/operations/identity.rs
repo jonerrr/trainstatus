@@ -1,6 +1,6 @@
 //! Source-specific deterministic identifiers for persisted runs and alerts.
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use utoipa::ToSchema;
 
@@ -15,7 +15,7 @@ pub struct RunId([u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RunRef {
     pub id: RunId,
-    pub partition_date: NaiveDate,
+    pub partition_date: Date,
 }
 
 impl From<&super::types::trip::TripRun<RunId>> for RunRef {
@@ -44,13 +44,13 @@ impl RunId {
     }
 
     /// GTFS scheduled bus runs: provider trip id and resolved GTFS service date only.
-    pub fn scheduled_bus(source: Source, original_id: &str, service_date: NaiveDate) -> Self {
+    pub fn scheduled_bus(source: Source, original_id: &str, service_date: Date) -> Self {
         debug_assert!(matches!(source, Source::MtaBus | Source::NjtBus));
         Self::digest_scheduled(source, original_id, service_date)
     }
 
     /// Scheduled subway occurrence from normalized train line, origin time, and origin code.
-    pub fn mta_subway(original_trip_id: &str, service_date: NaiveDate) -> Option<Self> {
+    pub fn mta_subway(original_trip_id: &str, service_date: Date) -> Option<Self> {
         let (line, time, half_minute, origin) = subway_occurrence(original_trip_id)?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"mta_subway");
@@ -59,7 +59,7 @@ impl RunId {
             hash.update(part.as_bytes());
         }
         hash.update(&[u8::from(half_minute)]);
-        hash.update(&service_date.num_days_from_ce().to_le_bytes());
+        hash_service_date(&mut hash, service_date);
         Some(Self(*hash.finalize().as_bytes()))
     }
 
@@ -67,14 +67,19 @@ impl RunId {
         Self(*blake3::hash(label.as_bytes()).as_bytes())
     }
 
-    fn digest_scheduled(source: Source, identity: &str, service_date: NaiveDate) -> Self {
+    fn digest_scheduled(source: Source, identity: &str, service_date: Date) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(source.as_str().as_bytes());
         hash.update(&(identity.len() as u64).to_le_bytes());
         hash.update(identity.as_bytes());
-        hash.update(&service_date.num_days_from_ce().to_le_bytes());
+        hash_service_date(&mut hash, service_date);
         Self(*hash.finalize().as_bytes())
     }
+}
+
+fn hash_service_date(hash: &mut blake3::Hasher, date: Date) {
+    hash.update(&date.year().to_le_bytes());
+    hash.update(&[date.month() as u8, date.day() as u8]);
 }
 
 impl AlertId {
@@ -86,26 +91,24 @@ impl AlertId {
         encode_hex(&self.0)
     }
 
-    pub fn new(source: Source, original_id: &str, created_at: DateTime<Utc>) -> Self {
+    pub fn new(source: Source, original_id: &str, created_at: Timestamp) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(source.as_str().as_bytes());
         hash.update(&(original_id.len() as u64).to_le_bytes());
         hash.update(original_id.as_bytes());
-        hash.update(&created_at.timestamp_micros().to_le_bytes());
+        hash.update(&created_at.as_microsecond().to_le_bytes());
         Self(*hash.finalize().as_bytes())
     }
 }
 
-/// Service calendar date in America/New_York for a provider run start timestamp.
-pub fn eastern_service_date(run_start: DateTime<Utc>) -> NaiveDate {
-    run_start
-        .with_timezone(&chrono_tz::America::New_York)
-        .date_naive()
+/// Service calendar date in the source's agency-local timezone for a run start timestamp.
+pub fn service_date(source: Source, run_start: Timestamp) -> Date {
+    run_start.to_zoned_datetime(source.timezone()).date()
 }
 
 /// Stable head-index key for a run's immutable partition date.
-pub fn partition_key(date: NaiveDate) -> String {
-    date.format("%Y-%m-%d").to_string()
+pub fn partition_key(date: Date) -> String {
+    date.to_string()
 }
 
 /// The train-type character and destination are mutable operating instructions.

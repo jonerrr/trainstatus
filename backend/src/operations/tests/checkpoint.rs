@@ -1,7 +1,5 @@
 use std::{collections::HashMap, sync::Arc};
 
-use chrono::{TimeZone, Utc};
-
 use super::support::{TempStore, subway_series};
 use crate::{
     network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision},
@@ -32,8 +30,8 @@ use crate::{
     storage::{codec::read, journal::JournalRecordId},
 };
 
-fn at() -> chrono::DateTime<Utc> {
-    Utc.timestamp_opt(1_780_000_000, 0).unwrap()
+fn at() -> jiff::Timestamp {
+    jiff::Timestamp::from_second(1_780_000_000).unwrap()
 }
 
 fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (ActiveState, RunId) {
@@ -56,7 +54,7 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
         direction: 1,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::MtaSubway(MtaSubwayTripData {
             consist: None,
             consist_cars: vec![],
@@ -66,8 +64,8 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
         trip_id: id,
         stop_sequence: 0,
         stop_id: stop.into(),
-        arrival: at + chrono::Duration::minutes(5),
-        departure: at + chrono::Duration::minutes(6),
+        arrival: at + jiff::SignedDuration::from_mins(5),
+        departure: at + jiff::SignedDuration::from_mins(6),
         updated_at: at,
         data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
             status: SubwayStopStatus::EnRoute,
@@ -83,8 +81,8 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
                 visits: visits.clone(),
                 samples,
                 shapes: vec![],
-                min_call: at + chrono::Duration::minutes(5),
-                max_call: at + chrono::Duration::minutes(6),
+                min_call: at + jiff::SignedDuration::from_mins(5),
+                max_call: at + jiff::SignedDuration::from_mins(6),
             },
         )]),
     )
@@ -98,7 +96,7 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
             vehicle_id: format!("vehicle-{label}"),
             trip_id: Some(RunRef {
                 id,
-                partition_date: at.date_naive(),
+                partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
             }),
             stop_id: Some(stop.into()),
             updated_at: at,
@@ -184,7 +182,7 @@ fn failed_checkpoint_preserves_published_data_and_watermark_until_repaired() {
     assert!(loaded.get_trip(&first_id).is_none());
 }
 
-fn subway_sample(observed_at: chrono::DateTime<Utc>, longitude: f64) -> RunSample<MtaSubway> {
+fn subway_sample(observed_at: jiff::Timestamp, longitude: f64) -> RunSample<MtaSubway> {
     RunSample {
         observed_at,
         point: PointE7::from_degrees(longitude, 40.7),
@@ -206,7 +204,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
         .map(|offset| {
             (
                 id,
-                subway_sample(at() + chrono::Duration::seconds(offset), -73.99),
+                subway_sample(at() + jiff::SignedDuration::from_secs(offset), -73.99),
             )
         })
         .collect();
@@ -264,7 +262,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
         sample_blocks(&first.samples[&id]),
         sample_blocks(&second.samples[&id])
     );
-    let observed_at = at() + chrono::Duration::seconds(256);
+    let observed_at = at() + jiff::SignedDuration::from_secs(256);
     {
         let SourceState::MtaSubway(state) = &mut active.state else {
             panic!("expected subway state");
@@ -298,7 +296,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
             .map(|sample| sample.observed_at)
             .collect::<Vec<_>>(),
         (0..257)
-            .map(|offset| at() + chrono::Duration::seconds(offset))
+            .map(|offset| at() + jiff::SignedDuration::from_secs(offset))
             .collect::<Vec<_>>()
     );
     assert_eq!(

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -76,10 +76,10 @@ impl CaptureTelemetry {
         self.reason.store(reason as u8, Ordering::Release);
     }
 
-    pub fn last_event_at(&self) -> Option<DateTime<Utc>> {
+    pub fn last_event_at(&self) -> Option<Timestamp> {
         let micros = self.last_event_micros.load(Ordering::Relaxed);
         (micros > 0)
-            .then(|| DateTime::from_timestamp_micros(micros))
+            .then(|| Timestamp::from_microsecond(micros).ok())
             .flatten()
     }
 
@@ -109,8 +109,8 @@ struct QueuedAttempt {
     source: Source,
     record: AttemptRecord,
     capture: Arc<CapturedResponses>,
-    static_activate: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    gap: Option<(DateTime<Utc>, PendingGap)>,
+    static_activate: Option<(Timestamp, Timestamp)>,
+    gap: Option<(Timestamp, PendingGap)>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,7 +122,7 @@ struct PendingGap {
 }
 
 impl PendingGap {
-    fn record(self, at: DateTime<Utc>) -> Record {
+    fn record(self, at: Timestamp) -> Record {
         Record::Gap {
             kind: self.kind,
             at,
@@ -135,7 +135,7 @@ impl PendingGap {
 
 #[derive(Default)]
 struct SourceQueue {
-    last_at: Option<DateTime<Utc>>,
+    last_at: Option<Timestamp>,
     gap: Option<PendingGap>,
 }
 
@@ -179,7 +179,7 @@ struct WriterInbox {
 
 impl WriterQueue {
     /// Assign times under the same lock as queue admission so FIFO order is also time order.
-    fn submit(&mut self, mut attempt: QueuedAttempt, now: DateTime<Utc>) -> (bool, bool) {
+    fn submit(&mut self, mut attempt: QueuedAttempt, now: Timestamp) -> (bool, bool) {
         if !self.open {
             return (false, false);
         }
@@ -277,7 +277,7 @@ impl CaptureRuntime {
         };
 
         let session_id = Uuid::now_v7();
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         for source in Source::ALL {
             let unclean_previous = spool.had_unclean_previous(source);
             if unclean_previous {
@@ -469,7 +469,7 @@ impl CaptureRuntime {
                         AttemptPayload::Retry(recovery) => Some(recovery.initial_event_id),
                         AttemptPayload::Provider(_) => None,
                     };
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     Attempt {
                         active: active.clone(),
                         source,
@@ -578,8 +578,8 @@ impl AttemptHandle {
     pub fn finish_static_success(
         mut self,
         revision_id: Uuid,
-        imported_at: DateTime<Utc>,
-        expanded_at: DateTime<Utc>,
+        imported_at: Timestamp,
+        expanded_at: Timestamp,
     ) {
         if let Some(mut attempt) = self.0.take() {
             attempt.record.static_revision_id = Some(revision_id);
@@ -621,7 +621,7 @@ impl Attempt {
         self,
         outcome: AttemptOutcome,
         stage: Option<FailureStage>,
-        static_activate: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        static_activate: Option<(Timestamp, Timestamp)>,
         keep_for_retry: bool,
     ) -> Option<RecoveryPayload> {
         let Attempt {
@@ -630,7 +630,7 @@ impl Attempt {
             mut record,
             payload,
         } = self;
-        record.completed_at = Utc::now();
+        record.completed_at = Timestamp::now();
         record.outcome = outcome;
         let capture = match payload {
             AttemptPayload::Provider(capture) => {
@@ -697,7 +697,7 @@ impl Attempt {
                         static_activate,
                         gap: None,
                     },
-                    Utc::now(),
+                    Timestamp::now(),
                 )
             };
             if admitted {
@@ -868,7 +868,7 @@ fn writer_loop(
         let mut queue = active.inbox.queue.lock().unwrap();
         Source::ALL.map(|source| queue.sources[source.index()].gap.take())
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     for (source, gap) in Source::ALL.into_iter().zip(gaps) {
         if let Some(gap) = gap {
             spool.append(
@@ -949,7 +949,7 @@ fn append_attempt(
     spool.append(source, Record::Attempt(record))?;
     telemetry
         .last_event_micros
-        .fetch_max(at.timestamp_micros(), Ordering::Relaxed);
+        .fetch_max(at.as_microsecond(), Ordering::Relaxed);
     telemetry
         .disk_remaining_bytes
         .store(spool.remaining_bytes(), Ordering::Relaxed);

@@ -1,5 +1,5 @@
-use chrono::{DateTime, NaiveDate, Utc};
 use geo::Point;
+use jiff::Timestamp;
 use tracing::{debug, warn};
 
 use super::{NJT_TRIP_UPDATES_URL, NJT_VEHICLE_POSITIONS_URL, njt_post_future, token_for};
@@ -68,7 +68,7 @@ impl NjtBusRealtime {
                 .header
                 .timestamp
                 .and_then(|value| i64::try_from(value).ok())
-                .and_then(|value| DateTime::from_timestamp(value, 0));
+                .and_then(|value| Timestamp::from_second(value).ok());
             for entity in &feed.entity {
                 if let Some(update) = entity.trip_update.clone() {
                     let (trip, times) = Self::process_trip(update, &revision, observed_at);
@@ -105,7 +105,7 @@ impl NjtBusRealtime {
     fn process_trip(
         update: TripUpdate,
         revision: &NetworkRevision,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> (Option<CollectedTrip>, Vec<CollectedVisit>) {
         let trip_desc = update.trip;
 
@@ -136,7 +136,7 @@ impl NjtBusRealtime {
             update
                 .timestamp
                 .and_then(|value| i64::try_from(value).ok())
-                .and_then(|value| DateTime::from_timestamp(value, 0))
+                .and_then(|value| Timestamp::from_second(value).ok())
         });
         let inferred_date = observed.and_then(|at| infer_service_date(revision, &trip_id, at));
         let Some(start_date_str) = trip_desc.start_date.clone().or(inferred_date) else {
@@ -175,16 +175,17 @@ impl NjtBusRealtime {
             .or_else(|| pattern.as_ref().map(|p| p.direction))
             .unwrap_or(0);
 
-        let start_date = match NaiveDate::parse_from_str(&start_date_str, "%Y%m%d") {
+        let start_date = match jiff::civil::Date::strptime("%Y%m%d", &start_date_str) {
             Ok(d) => d,
             Err(_) => return (None, vec![]),
         };
 
+        let tz = Source::NjtBus.timezone();
         let created_at = trip_desc
             .start_time
             .as_deref()
-            .and_then(|time| gtfs_start(start_date, time))
-            .or_else(|| cached_trip.as_ref().and_then(|trip| trip.start_time()));
+            .and_then(|time| gtfs_start(start_date, time, &tz))
+            .or_else(|| cached_trip.as_ref().and_then(|trip| trip.start_time(&tz)));
         let Some(created_at) = created_at else {
             return (None, vec![]);
         };
@@ -212,7 +213,7 @@ impl NjtBusRealtime {
             updated_at: update
                 .timestamp
                 .and_then(|time| i64::try_from(time).ok())
-                .and_then(|time| DateTime::from_timestamp(time, 0))
+                .and_then(|time| Timestamp::from_second(time).ok())
                 .or(observed_at)
                 .unwrap_or(created_at),
             data: TripData::NjtBus(NjtBusData {
@@ -258,7 +259,7 @@ impl NjtBusRealtime {
 
     fn process_vehicle(
         vehicle: VehiclePosition,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> Option<CollectedObservation> {
         let vehicle_desc = vehicle.vehicle.as_ref()?;
         let vehicle_id = vehicle_desc.id.clone()?;
@@ -271,7 +272,7 @@ impl NjtBusRealtime {
         let updated_at = vehicle
             .timestamp
             .and_then(|t| i64::try_from(t).ok())
-            .and_then(|t| DateTime::from_timestamp(t, 0))
+            .and_then(|t| Timestamp::from_second(t).ok())
             .or(observed_at)?;
 
         let geom: geo::Geometry =
@@ -301,32 +302,33 @@ pub async fn collect(
 fn infer_service_date(
     revision: &NetworkRevision,
     trip_id: &str,
-    observed: DateTime<Utc>,
+    observed: Timestamp,
 ) -> Option<String> {
     let dates = revision.scheduled_trips.get(trip_id)?;
+    let tz = Source::NjtBus.timezone();
     let mut candidates = dates.values().filter(|entry| {
         if entry.expires_at <= observed {
             return false;
         }
         let trip = entry.trip.occurrence();
-        let Some(start) = trip.start_time() else {
+        let Some(start) = trip.start_time(&tz) else {
             return false;
         };
         let end = trip
             .template
             .stop_times
             .iter()
-            .filter_map(|visit| trip.departure(visit))
+            .filter_map(|visit| trip.departure(visit, &tz))
             .max()
             .unwrap_or(start);
-        observed >= start - chrono::Duration::hours(1)
-            && observed <= end + chrono::Duration::hours(6)
+        observed >= start - jiff::SignedDuration::from_hours(1)
+            && observed <= end + jiff::SignedDuration::from_hours(6)
     });
     let candidate = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
-    Some(candidate.trip.start_date.format("%Y%m%d").to_string())
+    Some(candidate.trip.start_date.strftime("%Y%m%d").to_string())
 }
 
 #[cfg(test)]

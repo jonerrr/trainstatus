@@ -123,7 +123,7 @@ pub enum VehicleStatusData {
 impl From<&VehicleObservation> for VehicleStatus {
     fn from(position: &VehicleObservation) -> Self {
         Self {
-            updated_at: position.updated_at.timestamp(),
+            updated_at: position.updated_at.as_second(),
             stop_id: position.stop_id.clone(),
             data: match &position.data {
                 PositionData::MtaSubway(data) => VehicleStatusData::MtaSubway {
@@ -162,7 +162,7 @@ pub fn encode_route(
                 .unwrap_or_default();
             input.ordered_calls[range]
                 .iter()
-                .map(|&call_index| stop_times[call_index].arrival.timestamp())
+                .map(|&call_index| stop_times[call_index].arrival.as_second())
         })
         .min()
         .unwrap_or(0);
@@ -199,7 +199,7 @@ pub fn encode_route(
             data: trip.data.clone(),
             status,
         });
-        let trip_updated_at = trip.updated_at.timestamp();
+        let trip_updated_at = trip.updated_at.as_second();
         let range = input.call_ranges.get(&trip.id).cloned().unwrap_or_default();
         for &call_index in &input.ordered_calls[range] {
             let call = &stop_times[call_index];
@@ -207,12 +207,12 @@ pub fn encode_route(
                 stops.push(call.stop_id.clone());
                 stops.len() as u32 - 1
             });
-            let arrival = call.arrival.timestamp();
-            let dwell = call.departure.timestamp() - arrival;
+            let arrival = call.arrival.as_second();
+            let dwell = call.departure.as_second() - arrival;
             if dwell != 0 {
                 any_dwell = true;
             }
-            let seen_at = call.updated_at.timestamp();
+            let seen_at = call.updated_at.as_second();
             if seen_at != trip_updated_at {
                 any_frozen = true;
             }

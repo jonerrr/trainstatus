@@ -7,7 +7,7 @@ use backend::{
     },
     source::Source,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{TempDir, attempt, body_resp};
@@ -18,8 +18,8 @@ fn workload_orders_sources_and_activates_each_baseline_on_first_success() {
     let session = Uuid::now_v7();
     let bus_rev = Uuid::now_v7();
     let subway_rev = Uuid::now_v7();
-    let start: DateTime<Utc> = "2026-10-07T02:00:00Z".parse().unwrap();
-    let static_at = start - chrono::Duration::seconds(60);
+    let start: Timestamp = "2026-10-07T02:00:00Z".parse().unwrap();
+    let static_at = start - jiff::SignedDuration::from_secs(60);
     let mut spool = Spool::open(&root.0, 64 * 1024 * 1024).unwrap();
     let bus_binding = spool
         .register_static_at(
@@ -53,7 +53,7 @@ fn workload_orders_sources_and_activates_each_baseline_on_first_success() {
                 Record::Attempt(attempt(
                     session,
                     StreamKind::Realtime,
-                    start + chrono::Duration::seconds(offset),
+                    start + jiff::SignedDuration::from_secs(offset),
                     outcome,
                     Some(rev),
                     PayloadRef::Inline(vec![]),
@@ -102,8 +102,8 @@ async fn njt_v3_replay_uses_registered_static_binding_and_original_clock() {
     let root = TempDir::new("njt-static-v3");
     let source = Source::NjtBus;
     let rev_id = Uuid::now_v7();
-    let expanded_at: DateTime<Utc> = "2026-07-01T03:59:59Z".parse().unwrap();
-    let imported_at: DateTime<Utc> = "2026-07-01T04:00:01Z".parse().unwrap();
+    let expanded_at: Timestamp = "2026-07-01T03:59:59Z".parse().unwrap();
+    let imported_at: Timestamp = "2026-07-01T04:00:01Z".parse().unwrap();
     let responses = [
         body_resp(
             "gtfs",

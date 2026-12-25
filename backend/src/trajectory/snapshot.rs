@@ -10,8 +10,8 @@ use crate::operations::types::{
 };
 use crate::source::Source;
 use anyhow::{Context, ensure};
-use chrono::{DateTime, Utc};
 use geo::{Coord, Distance, Euclidean, LineString};
+use jiff::Timestamp;
 
 /// A borrowed geometry view can come from a live revision or retained inputs.
 pub struct GeometryInputs<'a> {
@@ -124,7 +124,7 @@ pub async fn snapshot_from_persisted_trip(
     positions: Vec<VehicleObservation>,
     revision: &NetworkRevision,
     cache: &TrajectoryCache,
-    as_of: DateTime<Utc>,
+    as_of: Timestamp,
 ) -> anyhow::Result<TripSnapshot> {
     let inputs = GeometryInputs {
         source: revision.source,
@@ -146,7 +146,7 @@ pub async fn snapshot_from_geometry(
     positions: Vec<VehicleObservation>,
     revision: &GeometryInputs<'_>,
     cache: &TrajectoryCache,
-    as_of: DateTime<Utc>,
+    as_of: Timestamp,
 ) -> anyhow::Result<TripSnapshot> {
     let shape = trip_shape(trip, revision)?;
     let shape_key = shape_key_from_line(&shape);
@@ -202,8 +202,8 @@ pub async fn snapshot_from_geometry(
         };
         stops.push(TrajectoryStop {
             stop_id: stop_time.stop_id,
-            arrival_unix: stop_time.arrival.timestamp() as f64,
-            departure_unix: stop_time.departure.timestamp() as f64,
+            arrival_unix: stop_time.arrival.as_second() as f64,
+            departure_unix: stop_time.departure.as_second() as f64,
             stop_distance_m: distance,
             stop_time_data: stop_time.data,
             stop_data: stop_data.clone(),

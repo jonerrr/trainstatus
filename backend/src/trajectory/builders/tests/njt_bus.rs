@@ -30,7 +30,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
         .collect();
     (
         TripSnapshot {
-            started_at: chrono::DateTime::from_timestamp(900, 0).unwrap(),
+            started_at: jiff::Timestamp::from_second(900).unwrap(),
             trip_id: crate::operations::identity::RunId::ZERO,
             route_id: "87".into(),
             route_color: "1A2B57".into(),
@@ -44,7 +44,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
             stops,
             positions: vec![],
             recorded_anchor: None,
-            as_of: chrono::DateTime::from_timestamp(1060, 0).unwrap(),
+            as_of: jiff::Timestamp::from_second(1060).unwrap(),
         },
         geometry,
     )
@@ -54,7 +54,7 @@ fn position(trip: &TripSnapshot, at: i64, lon: f64) -> VehicleObservation {
         vehicle_id: "bus".into(),
         trip_id: Some(trip.trip_id),
         stop_id: Some("1".into()),
-        updated_at: chrono::DateTime::from_timestamp(at, 0).unwrap(),
+        updated_at: jiff::Timestamp::from_second(at).unwrap(),
         geom: Some(geo::Geometry::Point(Point::new(lon, 40.7)).into()),
         data: PositionData::NjtBus(NjtBusPositionData {
             occupancy_status: OccupancyStatus::Empty,

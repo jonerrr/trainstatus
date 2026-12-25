@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -38,8 +38,8 @@ pub struct SourceCheckpointMeta {
     pub generation: u64,
     pub journal_watermark: JournalWatermark,
     pub archive_manifest_seq: u64,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub checkpointed_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub checkpointed_at: Timestamp,
     pub runs: Vec<RunRecords>,
     pub samples: HashMap<RunId, Arc<SampleRoot>>,
 }
@@ -97,7 +97,7 @@ pub struct LoadedCheckpoint {
 pub struct CheckpointHead {
     pub watermark: JournalRecordId,
     pub archive_manifest_seq: u64,
-    pub checkpointed_at: DateTime<Utc>,
+    pub checkpointed_at: Timestamp,
 }
 
 pub fn load_active(
@@ -174,7 +174,7 @@ pub fn write_active(
     active: &mut ActiveState,
     watermark: JournalRecordId,
     archive_manifest_seq: u64,
-    checkpointed_at: DateTime<Utc>,
+    checkpointed_at: Timestamp,
 ) -> anyhow::Result<()> {
     let swap = write_active_readonly(
         checkpoint_dir,
@@ -192,7 +192,7 @@ pub fn write_active_readonly(
     active: &ActiveState,
     watermark: JournalRecordId,
     archive_manifest_seq: u64,
-    checkpointed_at: DateTime<Utc>,
+    checkpointed_at: Timestamp,
 ) -> anyhow::Result<CheckpointSwap> {
     let manifest_path = checkpoint_dir.join(MANIFEST_NAME);
     let previous: Option<SourceCheckpointMeta> = if manifest_path.exists() {

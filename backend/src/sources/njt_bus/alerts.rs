@@ -10,7 +10,7 @@ use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 pub struct NjtBusAlerts;
 
@@ -38,19 +38,14 @@ impl GtfsAlertSource for NjtBusAlerts {
         .await
     }
 
-    fn process_alert(
-        &self,
-        entity_id: String,
-        alert: Alert,
-        at: DateTime<Utc>,
-    ) -> Option<Self::Alert> {
+    fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert> {
         // Derive a stable created_at from the first active period start time so repeated
         // runs upsert to the same row on (created_at, original_id, source).
         let first_period_start = alert
             .active_period
             .first()
             .and_then(|ap| ap.start)
-            .and_then(|s| DateTime::from_timestamp(s as i64, 0));
+            .and_then(|s| Timestamp::from_second(s as i64).ok());
 
         let created_at = first_period_start?;
 

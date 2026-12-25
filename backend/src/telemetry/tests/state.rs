@@ -43,7 +43,7 @@ fn unpublished_summaries_are_absent_and_empty_publications_are_zero() {
         TrajectorySummary {
             plans: 1,
             render_units: 3,
-            committed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+            committed_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60)),
         },
     );
     exporter.reset();

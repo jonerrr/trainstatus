@@ -83,8 +83,8 @@ fn periods_require_a_valid_start_and_preserve_open_ends() {
     };
     let periods = active_periods(&alert);
     assert_eq!(periods.len(), 2);
-    assert_eq!(periods[0].start_time.timestamp(), 100);
+    assert_eq!(periods[0].start_time.as_second(), 100);
     assert!(periods[0].end_time.is_none());
-    assert_eq!(periods[1].start_time.timestamp(), 200);
-    assert_eq!(periods[1].end_time.unwrap().timestamp(), 300);
+    assert_eq!(periods[1].start_time.as_second(), 200);
+    assert_eq!(periods[1].end_time.unwrap().as_second(), 300);
 }

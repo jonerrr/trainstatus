@@ -18,7 +18,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
     .unwrap();
     let source = Source::NjtBus;
     let revision = Arc::new(NetworkRevision::from_dataset(&NetworkDataset::new(source)));
-    let observed_at = Utc::now().trunc_subsecs(6);
+    let observed_at = crate::utils::clock::trunc_micros(Timestamp::now());
     let poll = |occupancy_status| CollectedSnapshot {
         source,
         network_revision: Some(revision.clone()),

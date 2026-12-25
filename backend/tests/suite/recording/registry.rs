@@ -13,12 +13,12 @@ use backend::{
     },
     source::Source,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
 use crate::support::{TestContext, fixture_root};
 
-fn midnight() -> DateTime<Utc> {
+fn midnight() -> Timestamp {
     "2026-10-07T00:00:00Z".parse().unwrap()
 }
 
@@ -28,8 +28,8 @@ async fn recorded_window_retains_warmup_but_measures_only_in_range_commits() -> 
     let spool = context.path().join("input");
     seed_spool(&spool);
     let source = Source::MtaSubway;
-    let warmup = TimeDelta::seconds(30);
-    let length = TimeDelta::seconds(45);
+    let warmup = SignedDuration::from_secs(30);
+    let length = SignedDuration::from_secs(45);
     let window = Window::resolve(&spool, &[source], None, warmup, length)?;
     assert_eq!(window.from, midnight());
     assert_eq!(window.to, midnight() + length);
@@ -41,7 +41,7 @@ async fn recorded_window_retains_warmup_but_measures_only_in_range_commits() -> 
             &[source],
             None,
             warmup,
-            length + TimeDelta::seconds(1)
+            length + SignedDuration::from_secs(1)
         )
         .is_err()
     );
@@ -52,7 +52,7 @@ async fn recorded_window_retains_warmup_but_measures_only_in_range_commits() -> 
         .iter()
         .map(|commit| commit.at)
         .collect();
-    let last = window.from + TimeDelta::seconds(15);
+    let last = window.from + SignedDuration::from_secs(15);
     assert_eq!(commits, [window.from, last]);
     assert_eq!(report.static_imports, 0);
     assert_eq!(report.realtime_applied, 2);
@@ -66,12 +66,12 @@ async fn recorded_window_retains_warmup_but_measures_only_in_range_commits() -> 
         .iter()
         .find(|trip| trip.original_id == "06 2236  MOT/BBR")
         .unwrap();
-    assert_eq!(trip.updated_at.timestamp(), 1_791_340_598);
+    assert_eq!(trip.updated_at.as_second(), 1_791_340_598);
     assert!(
         service
             .stop_times
             .iter()
-            .any(|visit| visit.trip_id == trip.id && visit.arrival.timestamp() == 1_791_340_544)
+            .any(|visit| visit.trip_id == trip.id && visit.arrival.as_second() == 1_791_340_544)
     );
     Ok(())
 }
@@ -99,8 +99,8 @@ fn fixture_registry_round_trip() {
                 .env("ORAS_CACHE", &cache),
         );
     };
-    let today = midnight().date_naive();
-    let yesterday = today.pred_opt().unwrap();
+    let today = midnight().to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+    let yesterday = today.yesterday().ok().unwrap();
     for date in [yesterday, today] {
         run(
             "fixtures:publish",
@@ -116,8 +116,8 @@ fn fixture_registry_round_trip() {
         );
     }
 
-    let day_1 = format!("{repository}:v3-day-{}-r1", yesterday.format("%Y%m%d"));
-    let day_2 = format!("{repository}:v3-day-{}-r1", today.format("%Y%m%d"));
+    let day_1 = format!("{repository}:v3-day-{}-r1", yesterday.strftime("%Y%m%d"));
+    let day_2 = format!("{repository}:v3-day-{}-r1", today.strftime("%Y%m%d"));
     let manifest_1 = manifest(&day_1, false);
     let manifest_2 = manifest(&day_2, false);
     let layers_1 = manifest_1["layers"].as_array().unwrap();
@@ -171,7 +171,10 @@ fn fixture_registry_round_trip() {
         ],
     );
     let timestamp = |offset| {
-        (midnight() + TimeDelta::seconds(offset)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        (midnight() + SignedDuration::from_secs(offset))
+            .round(jiff::Unit::Second)
+            .unwrap()
+            .to_string()
     };
     let start = timestamp(0);
     let last_at = timestamp(45);
@@ -248,7 +251,7 @@ fn seed_spool(root: &Path) {
         ),
     };
     let mut spool = Spool::open(root, 256 * 1024 * 1024).unwrap();
-    let static_at = midnight() + TimeDelta::seconds(-120);
+    let static_at = midnight() + SignedDuration::from_secs(-120);
     let binding = spool
         .register_static_at(
             source,
@@ -285,7 +288,7 @@ fn seed_spool(root: &Path) {
         )
         .unwrap();
     let realtime = |spool: &mut Spool, offset: i64| {
-        let at = midnight() + TimeDelta::seconds(offset);
+        let at = midnight() + SignedDuration::from_secs(offset);
         spool
             .append(
                 source,

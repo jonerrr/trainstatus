@@ -1,6 +1,6 @@
 use crate::operations::identity::RunId;
-use chrono::{DateTime, Utc};
 use geo::LineString;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::network::types::stop::StopData;
@@ -107,7 +107,7 @@ pub struct TrajectoryStop {
 /// Normalized per-trip input for knot builders and the engine.
 #[derive(Clone)]
 pub struct TripSnapshot {
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub trip_id: RunId,
     pub route_id: String,
     pub route_color: String,
@@ -121,7 +121,7 @@ pub struct TripSnapshot {
     pub stops: Vec<TrajectoryStop>,
     pub positions: Vec<VehicleObservation>,
     pub recorded_anchor: Option<crate::operations::history::GpsSample>,
-    pub as_of: DateTime<Utc>,
+    pub as_of: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,9 +159,9 @@ pub struct GeneratedKnots {
 /// Latest proactive generation per source.
 #[derive(Clone)]
 pub struct HotSnapshot {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// Source commit behind live geometry; absent for startup and historical reads.
-    pub committed_at: Option<DateTime<Utc>>,
+    pub committed_at: Option<Timestamp>,
     pub trips: Vec<TripRender>,
     pub plans: std::collections::HashMap<RunId, std::sync::Arc<Trajectory>>,
     pub gps_history: std::collections::HashMap<RunId, Vec<VehicleObservation>>,
@@ -171,7 +171,7 @@ pub struct HotSnapshot {
 impl HotSnapshot {
     pub fn empty() -> Self {
         Self {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             committed_at: None,
             trips: Vec::new(),
             plans: std::collections::HashMap::new(),
@@ -183,7 +183,7 @@ impl HotSnapshot {
     pub fn historical_from(mut trips: Vec<TripRender>) -> Self {
         trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
         Self {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             committed_at: None,
             trips,
             plans: std::collections::HashMap::new(),

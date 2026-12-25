@@ -4,7 +4,7 @@ mod spool;
 use std::{fs, path::PathBuf};
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{
@@ -40,7 +40,7 @@ pub fn body_resp(name: &str, key: Option<&str>, data: &'static [u8]) -> Captured
 pub fn attempt(
     session_id: Uuid,
     kind: StreamKind,
-    at: DateTime<Utc>,
+    at: Timestamp,
     outcome: AttemptOutcome,
     static_revision_id: Option<Uuid>,
     payload: PayloadRef,

@@ -10,7 +10,7 @@ use backend::{
     recording::coverage::MAX_GAP,
     source::Source,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, time::Instant};
 
@@ -19,9 +19,9 @@ pub struct RecordingArgs {
     pub derive_trajectories: bool,
     pub root: PathBuf,
     pub sources: Vec<Source>,
-    pub from: Option<DateTime<Utc>>,
-    pub warmup: TimeDelta,
-    pub duration: TimeDelta,
+    pub from: Option<Timestamp>,
+    pub warmup: SignedDuration,
+    pub duration: SignedDuration,
 }
 
 pub async fn run(args: RecordingArgs) -> Result<Value> {

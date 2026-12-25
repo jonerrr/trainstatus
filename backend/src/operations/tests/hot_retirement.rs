@@ -10,11 +10,15 @@ use crate::operations::types::trip::{
     BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
 };
 use crate::source::Source;
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 
-fn archived_run(provider: &str, at: DateTime<Utc>) -> ArchivedRun {
-    let id = RunId::scheduled_bus(Source::NjtBus, provider, at.date_naive());
+fn archived_run(provider: &str, at: Timestamp) -> ArchivedRun {
+    let id = RunId::scheduled_bus(
+        Source::NjtBus,
+        provider,
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     ArchivedRun {
         trip: TripRun {
             id,
@@ -25,7 +29,7 @@ fn archived_run(provider: &str, at: DateTime<Utc>) -> ArchivedRun {
             direction: 0,
             created_at: at,
             updated_at: at,
-            partition_date: at.date_naive(),
+            partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
             data: TripData::NjtBus(NjtBusData {
                 deviation: None,
                 headsign: "A".into(),
@@ -49,7 +53,9 @@ fn archived_run(provider: &str, at: DateTime<Utc>) -> ArchivedRun {
 
 #[test]
 fn retired_run_can_be_reopened_from_archive_without_stale_selection() {
-    let t = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let t = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(10, 0, 0, 0))
+        .unwrap();
     let archived = archived_run("retire", t);
     let run_id = archived.trip.id;
     let context = super::support::TempStore::new();
@@ -75,8 +81,10 @@ fn retired_run_can_be_reopened_from_archive_without_stale_selection() {
 
 #[test]
 fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
-    let t = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
-    let now = t + chrono::Duration::hours(3);
+    let t = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(10, 0, 0, 0))
+        .unwrap();
+    let now = t + jiff::SignedDuration::from_hours(3);
     let live = archived_run("live", t);
     let live_id = live.trip.id;
     let stale = archived_run("stale", t);
@@ -89,11 +97,11 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
     )
     .unwrap();
 
-    let obs = |vehicle: &str, trip_id: Option<RunId>, at: DateTime<Utc>| VehicleObservation {
+    let obs = |vehicle: &str, trip_id: Option<RunId>, at: Timestamp| VehicleObservation {
         vehicle_id: vehicle.into(),
         trip_id: trip_id.map(|id| RunRef {
             id,
-            partition_date: t.date_naive(),
+            partition_date: t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         }),
         stop_id: None,
         updated_at: at,
@@ -108,9 +116,21 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
         &state,
         &[(live.trip, live.visits), (stale.trip, stale.visits)],
         vec![
-            obs("recent-unlinked", None, now - chrono::Duration::minutes(30)),
-            obs("live-bus", Some(live_id), t - chrono::Duration::hours(5)),
-            obs("stale-bus", Some(stale_id), t - chrono::Duration::hours(5)),
+            obs(
+                "recent-unlinked",
+                None,
+                now - jiff::SignedDuration::from_mins(30),
+            ),
+            obs(
+                "live-bus",
+                Some(live_id),
+                t - jiff::SignedDuration::from_hours(5),
+            ),
+            obs(
+                "stale-bus",
+                Some(stale_id),
+                t - jiff::SignedDuration::from_hours(5),
+            ),
         ],
         &revision,
         &HashMap::new(),

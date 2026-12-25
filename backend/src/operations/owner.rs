@@ -21,9 +21,9 @@ use crate::source::Source;
 use crate::storage::content::ContentId;
 use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId, JournalWatermark};
 use crate::storage::store::Storage;
-use crate::utils::clock::Clock;
+use crate::utils::clock::{Clock, trunc_micros};
 use anyhow::Context;
-use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
+use jiff::{Timestamp, civil::Date};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +77,7 @@ impl std::fmt::Display for OperationsMaintenancePending {
 impl std::error::Error for OperationsMaintenancePending {}
 
 const CHECKPOINT_FRAME_INTERVAL: u64 = 64;
-const CHECKPOINT_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
+const CHECKPOINT_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 const MAX_JOURNAL_FRAMES_WITHOUT_CHECKPOINT: u64 = 256;
 const MAX_CONSECUTIVE_MAINTENANCE_FAILURES: u32 = 12;
 
@@ -96,7 +96,7 @@ struct SourceWriter {
     archive: ArchiveStore,
     sample_store: SampleStore,
     frames_since_checkpoint: u64,
-    last_checkpoint_at: Option<DateTime<Utc>>,
+    last_checkpoint_at: Option<Timestamp>,
     last_appended: Option<JournalRecordId>,
     maintenance_failures: u32,
     maintenance_blocked: bool,
@@ -167,7 +167,7 @@ impl SourceWriter {
             )?
         };
 
-        let committed_at = self.clock.now().trunc_subsecs(6);
+        let committed_at = trunc_micros(self.clock.now());
         frame.committed_at = committed_at;
         frame.source = source;
         frame.verify_invariants()?;
@@ -469,7 +469,7 @@ impl OperationsOwner {
     pub async fn load_service(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
         route_ids: Option<&[String]>,
     ) -> anyhow::Result<RetainedService> {
         let owner = self.clone();
@@ -480,7 +480,7 @@ impl OperationsOwner {
     fn load_service_blocking(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
         route_ids: Option<Vec<String>>,
     ) -> anyhow::Result<RetainedService> {
         let handle = &self.sources[source.index()];
@@ -527,7 +527,7 @@ impl OperationsOwner {
     pub async fn load_trajectories(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<RetainedTrajectories> {
         let owner = self.clone();
         tokio::task::spawn_blocking(move || owner.load_trajectories_blocking(source, at)).await?
@@ -536,7 +536,7 @@ impl OperationsOwner {
     fn load_trajectories_blocking(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<RetainedTrajectories> {
         let handle = &self.sources[source.index()];
         let assets = handle.assets.clone();
@@ -602,9 +602,9 @@ impl OperationsOwner {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        partition_date: Date,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let owner = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -618,7 +618,7 @@ impl OperationsOwner {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
+        partition_date: Date,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let owner = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -631,8 +631,8 @@ impl OperationsOwner {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
-        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        partition_date: Date,
+        window: Option<(Timestamp, Timestamp)>,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let handle = &self.sources[source.index()];
         let (hot_run, hot_series, sample_store, archive) = {
@@ -766,7 +766,7 @@ fn open_source_writer(
     }
     if let Some(record_id) = max_replayed {
         archive.reconcile_publication()?;
-        let checkpointed_at = clock.now().trunc_subsecs(6);
+        let checkpointed_at = trunc_micros(clock.now());
         checkpoint::write_active(
             &checkpoint_dir,
             &mut active,
@@ -867,7 +867,7 @@ fn record_maintenance_failure(writer: &mut SourceWriter, error: &anyhow::Error) 
     );
 }
 
-fn should_checkpoint(writer: &SourceWriter, now: DateTime<Utc>) -> bool {
+fn should_checkpoint(writer: &SourceWriter, now: Timestamp) -> bool {
     writer.frames_since_checkpoint >= CHECKPOINT_FRAME_INTERVAL
         || writer
             .last_checkpoint_at
@@ -878,7 +878,7 @@ fn write_checkpoint(
     writer: &mut SourceWriter,
     hot: &RwLock<HotReadState>,
     watermark: JournalRecordId,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<()> {
     writer.archive.reconcile_publication()?;
     let swap = {
@@ -888,7 +888,7 @@ fn write_checkpoint(
             &guard.active,
             watermark,
             writer.archive.manifest_seq(),
-            now.trunc_subsecs(6),
+            trunc_micros(now),
         )?
     };
     {
@@ -921,9 +921,9 @@ fn maybe_archive(
     writer: &mut SourceWriter,
     hot: &RwLock<HotReadState>,
     revision: &NetworkRevision,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<()> {
-    let cutoff = now - chrono::Duration::hours(2);
+    let cutoff = now - jiff::SignedDuration::from_hours(2);
     let (to_archive, run_ids) = {
         let guard = hot.read().expect("operations hot read lock");
         let mut to_archive = Vec::new();
@@ -971,10 +971,10 @@ fn normalize_inputs(
     trips: Vec<(TripRun, Vec<super::source::CollectedVisit>)>,
 ) -> anyhow::Result<Vec<(TripRun, Vec<super::source::CollectedVisit>)>> {
     let mut seen = HashMap::<RunId, Vec<(TripRun, Vec<super::source::CollectedVisit>)>>::new();
-    let mut partition_anchor = HashMap::<RunId, chrono::NaiveDate>::new();
+    let mut partition_anchor = HashMap::<RunId, jiff::civil::Date>::new();
     for (mut trip, stops) in trips {
-        trip.created_at = trip.created_at.trunc_subsecs(6);
-        trip.updated_at = trip.updated_at.trunc_subsecs(6);
+        trip.created_at = trunc_micros(trip.created_at);
+        trip.updated_at = trunc_micros(trip.updated_at);
         trip.route_id = trip.route_id.to_uppercase();
         let anchor = partition_anchor
             .entry(trip.id)

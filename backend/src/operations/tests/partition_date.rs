@@ -5,12 +5,13 @@ use crate::operations::active::{ActiveState, PreparedPoll, apply_prepared, prepa
 use crate::operations::identity::RunId;
 use crate::operations::types::trip::{NjtBusData, TripData, TripRun};
 use crate::source::Source;
-use chrono::{NaiveDate, TimeZone, Utc};
 
 #[test]
 fn metadata_corrections_preserve_gtfs_partition_and_run_identity() {
-    let service_day = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
-    let created = Utc.with_ymd_and_hms(2026, 3, 2, 3, 0, 0).unwrap();
+    let service_day = jiff::civil::date(2026, 3, 1);
+    let created = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 3, 2).at(3, 0, 0, 0))
+        .unwrap();
     let run_id = RunId::scheduled_bus(Source::NjtBus, "27h", service_day);
     let mut trip = TripRun {
         id: run_id,
@@ -47,7 +48,7 @@ fn metadata_corrections_preserve_gtfs_partition_and_run_identity() {
     apply_prepared(&mut state, frame);
     assert_eq!(state.get_trip(&run_id).unwrap().partition_date, service_day);
     assert_eq!(state.get_trip(&run_id).unwrap().id, run_id);
-    trip.created_at += chrono::Duration::minutes(1);
+    trip.created_at += jiff::SignedDuration::from_mins(1);
     trip.direction = 1;
     let PreparedPoll {
         trips: published,

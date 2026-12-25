@@ -8,18 +8,17 @@ use crate::operations::{
     tests::support::{njt_sample, njt_series},
     types::trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
 };
-use chrono::TimeZone;
 
-fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
+fn run(number: usize, at: Timestamp) -> ArchivedRun {
     let id = RunId::scheduled_bus(
         Source::NjtBus,
         &format!("bounded-{number}"),
-        at.date_naive(),
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
     );
     let mut samples = SampleSeries::<NjtBus>::default();
     for sample in 0..80 {
         samples.insert(njt_sample(GpsSample {
-            observed_at: at + chrono::Duration::seconds(sample),
+            observed_at: at + jiff::SignedDuration::from_secs(sample),
             point: geo::Point::new(-74.0 + number as f64 / 100.0, 40.0 + sample as f64 / 1000.0),
         }));
     }
@@ -33,7 +32,7 @@ fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
             direction: 0,
             created_at: at,
             updated_at: at,
-            partition_date: at.date_naive(),
+            partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
             data: TripData::NjtBus(NjtBusData {
                 deviation: None,
                 headsign: "Bounded".into(),
@@ -44,7 +43,7 @@ fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
             stop_id: "stop".into(),
             stop_sequence: 1,
             arrival: at,
-            departure: at + chrono::Duration::minutes(1),
+            departure: at + jiff::SignedDuration::from_mins(1),
             updated_at: at,
             data: StopTimeData::NjtBus(BusStopTimeData::default()),
         }],
@@ -54,7 +53,7 @@ fn run(number: usize, at: DateTime<Utc>) -> ArchivedRun {
             asset_id: ContentId::hash(b"asset"),
         }],
         min_call: at,
-        max_call: at + chrono::Duration::minutes(1),
+        max_call: at + jiff::SignedDuration::from_mins(1),
     }
 }
 
@@ -95,18 +94,20 @@ fn load_head_page(store: &ArchiveStore, date: &str) -> anyhow::Result<Option<Ser
 #[test]
 fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let dir = std::env::temp_dir().join(format!("archive-reuse-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let mut original = run(0, at);
     original.samples = njt_series(
         &store.sample_store,
         (0..300).map(|offset| GpsSample {
-            observed_at: at + chrono::Duration::seconds(offset),
+            observed_at: at + jiff::SignedDuration::from_secs(offset),
             point: geo::Point::new(-74.0, 40.0 + offset as f64 / 1000.0),
         }),
     );
     let id = original.trip.id;
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     store.append_batch(batch(vec![original.clone()])).unwrap();
     let first = load_head_page(&store, &date)
         .unwrap()
@@ -142,7 +143,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
         panic!("expected NJT samples");
     };
     original_series.insert(njt_sample(GpsSample {
-        observed_at: at + chrono::Duration::seconds(300),
+        observed_at: at + jiff::SignedDuration::from_secs(300),
         point: geo::Point::new(-73.0, 41.0),
     }));
     store.append_batch(batch(vec![original.clone()])).unwrap();
@@ -159,7 +160,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     assert_ne!(before, after);
     let selected = store
         .gps_anchors(
-            at + chrono::Duration::seconds(300),
+            at + jiff::SignedDuration::from_secs(300),
             &[original.trip.clone()],
         )
         .unwrap();
@@ -167,8 +168,8 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let pinned = store
         .read_sample_window(
             &baseline,
-            at + chrono::Duration::seconds(299),
-            at + chrono::Duration::seconds(300),
+            at + jiff::SignedDuration::from_secs(299),
+            at + jiff::SignedDuration::from_secs(300),
         )
         .unwrap();
     assert_eq!(
@@ -176,7 +177,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
             .iter()
             .map(|sample| sample.observed_at)
             .collect::<Vec<_>>(),
-        [at + chrono::Duration::seconds(299)]
+        [at + jiff::SignedDuration::from_secs(299)]
     );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -185,14 +186,16 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
 #[test]
 fn records_preserve_pinned_history_and_failed_publication() {
     let dir = std::env::temp_dir().join(format!("archive-bounds-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     store
         .append_batch_bounded(batch(vec![run(0, at)]), 32_768)
         .unwrap();
     let pinned = store.clone();
     let first_id = run(0, at).trip.id;
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     let original_locators = HashMap::from([(date.clone(), vec![first_id])]);
     let (reference, _) = store
         .shadow_runs_with_refs(&original_locators)
@@ -204,20 +207,20 @@ fn records_preserve_pinned_history_and_failed_publication() {
         panic!("expected NJT samples");
     };
     first_samples.insert(njt_sample(GpsSample {
-        observed_at: at + chrono::Duration::seconds(90),
+        observed_at: at + jiff::SignedDuration::from_secs(90),
         point: geo::Point::new(-72.0, 42.0),
     }));
-    replacement[0].trip.updated_at = at + chrono::Duration::minutes(3);
+    replacement[0].trip.updated_at = at + jiff::SignedDuration::from_mins(3);
     let expected = replacement.clone();
     store
         .append_batch_bounded(batch(replacement), 32_768)
         .unwrap();
     let old = pinned
-        .gps_anchors(at + chrono::Duration::seconds(90), &[run(0, at).trip])
+        .gps_anchors(at + jiff::SignedDuration::from_secs(90), &[run(0, at).trip])
         .unwrap();
     assert_eq!(
         old[&first_id].observed_at,
-        at + chrono::Duration::seconds(79)
+        at + jiff::SignedDuration::from_secs(79)
     );
     let locators = HashMap::from([(
         date.clone(),
@@ -260,7 +263,7 @@ fn records_preserve_pinned_history_and_failed_publication() {
     assert_eq!(
         reopened
             .gps_anchors(
-                at + chrono::Duration::seconds(90),
+                at + jiff::SignedDuration::from_secs(90),
                 &[expected[0].trip.clone()]
             )
             .unwrap()[&first_id]
@@ -279,7 +282,7 @@ fn records_preserve_pinned_history_and_failed_publication() {
             .last()
             .unwrap()
             .observed_at,
-        at + chrono::Duration::seconds(79)
+        at + jiff::SignedDuration::from_secs(79)
     );
     drop(reopened);
     drop(pinned);
@@ -289,7 +292,9 @@ fn records_preserve_pinned_history_and_failed_publication() {
 #[test]
 fn post_rename_root_error_reconciles_publication_before_retry() {
     let dir = std::env::temp_dir().join(format!("archive-root-error-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     store
         .append_batch_bounded(batch(vec![run(0, at)]), 32_768)
@@ -315,7 +320,7 @@ fn post_rename_root_error_reconciles_publication_before_retry() {
         .unwrap();
     assert_eq!(store.manifest_seq(), sequence + 1);
     let locators = HashMap::from([(
-        partition_key(at.date_naive()),
+        partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date()),
         vec![run(0, at).trip.id, run(1, at).trip.id],
     )]);
     let selected = store.shadow_runs(&locators).unwrap();
@@ -328,11 +333,13 @@ fn post_rename_root_error_reconciles_publication_before_retry() {
 #[test]
 fn live_blocks_include_pinned_roots_until_reader_drops() {
     let dir = std::env::temp_dir().join(format!("archive-pins-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let mut original = run(0, at);
     let id = original.trip.id;
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     store.append_batch(batch(vec![original.clone()])).unwrap();
     let old_block = load_head_page(&store, &date).unwrap().unwrap().runs[&id]
         .passenger
@@ -353,11 +360,13 @@ fn live_blocks_include_pinned_roots_until_reader_drops() {
 #[test]
 fn locator_reads_only_its_bounded_head_page() {
     let dir = std::env::temp_dir().join(format!("archive-pages-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let runs: Vec<_> = (0..130).map(|n| run(n, at)).collect();
     store.append_batch(batch(runs)).unwrap();
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     let root = &store.manifest.partitions[&date].root;
     let HeadNode::Branch(children) = store.blocks.read::<HeadNode>(&root.record).unwrap() else {
         panic!("expected multiple head leaves")
@@ -384,11 +393,13 @@ fn locator_reads_only_its_bounded_head_page() {
 #[test]
 fn updating_one_head_reuses_unrelated_tree_branch() {
     let dir = std::env::temp_dir().join(format!("archive-cow-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let runs: Vec<_> = (0..130).map(|n| run(n, at)).collect();
     store.append_batch(batch(runs.clone())).unwrap();
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     let HeadNode::Branch(before) = store
         .blocks
         .read::<HeadNode>(&store.manifest.partitions[&date].root.record)
@@ -417,17 +428,22 @@ fn updating_one_head_reuses_unrelated_tree_branch() {
 #[test]
 fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
     let dir = std::env::temp_dir().join(format!("archive-projection-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let original = run(0, at);
     let id = original.trip.id;
     store.append_batch(batch(vec![original])).unwrap();
-    let entry = load_head_page(&store, &partition_key(at.date_naive()))
-        .unwrap()
-        .unwrap()
-        .runs
-        .remove(&id)
-        .unwrap();
+    let entry = load_head_page(
+        &store,
+        &partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date()),
+    )
+    .unwrap()
+    .unwrap()
+    .runs
+    .remove(&id)
+    .unwrap();
     std::fs::remove_file(
         store
             .blocks
@@ -464,7 +480,9 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
 #[test]
 fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
     let dir = std::env::temp_dir().join(format!("archive-dictionary-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let mut original = run(0, at);
     let mut second = original.visits[0].clone();
@@ -482,7 +500,7 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
         ),
     );
     store.append_batch(input.clone()).unwrap();
-    let date = partition_key(at.date_naive());
+    let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     let first = load_head_page(&store, &date).unwrap().unwrap().runs[&original.trip.id]
         .dictionary
         .clone();
@@ -510,11 +528,14 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
 #[test]
 fn actual_calls_not_interval_overlap_control_inclusive_selection() {
     let dir = std::env::temp_dir().join(format!("archive-calls-{}", uuid::Uuid::new_v4()));
-    let at = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
+        .unwrap();
     let mut store = open(&dir);
     let mut original = run(0, at);
-    original.visits[0].arrival = at - chrono::Duration::seconds(1);
-    original.visits[0].departure = at + chrono::Duration::hours(4) + chrono::Duration::seconds(1);
+    original.visits[0].arrival = at - jiff::SignedDuration::from_secs(1);
+    original.visits[0].departure =
+        at + jiff::SignedDuration::from_hours(4) + jiff::SignedDuration::from_secs(1);
     original.min_call = original.visits[0].arrival;
     original.max_call = original.visits[0].departure;
     store.append_batch(batch(vec![original.clone()])).unwrap();
@@ -526,7 +547,7 @@ fn actual_calls_not_interval_overlap_control_inclusive_selection() {
             .is_empty()
     );
     original.visits[0].arrival = at;
-    original.visits[0].departure = at + chrono::Duration::hours(4);
+    original.visits[0].departure = at + jiff::SignedDuration::from_hours(4);
     original.min_call = original.visits[0].arrival;
     original.max_call = original.visits[0].departure;
     store.append_batch(batch(vec![original])).unwrap();
@@ -535,7 +556,10 @@ fn actual_calls_not_interval_overlap_control_inclusive_selection() {
         .unwrap();
     assert_eq!(trips.len(), 1);
     assert_eq!(visits[0].arrival, at);
-    assert_eq!(visits[0].departure, at + chrono::Duration::hours(4));
+    assert_eq!(
+        visits[0].departure,
+        at + jiff::SignedDuration::from_hours(4)
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

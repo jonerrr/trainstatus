@@ -12,46 +12,43 @@ use crate::{
     utils::clock::Clock,
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 pub struct Window {
-    pub warmup_from: DateTime<Utc>,
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
+    pub warmup_from: Timestamp,
+    pub from: Timestamp,
+    pub to: Timestamp,
 }
 
 impl Window {
     pub fn resolve(
         spool: &Path,
         sources: &[Source],
-        start: Option<DateTime<Utc>>,
-        warmup: TimeDelta,
-        length: TimeDelta,
+        start: Option<Timestamp>,
+        warmup: SignedDuration,
+        length: SignedDuration,
     ) -> Result<Self> {
         ensure!(!sources.is_empty(), "select at least one source");
         ensure!(
-            warmup >= TimeDelta::zero() && length > TimeDelta::zero(),
+            warmup >= SignedDuration::ZERO && length > SignedDuration::ZERO,
             "warm-up must be nonnegative and length must be positive"
         );
         let pinned = start
-            .map(|at| {
-                at.checked_sub_signed(warmup)
-                    .context("warm-up out of range")
-            })
+            .map(|at| at.checked_sub(warmup).context("warm-up out of range"))
             .transpose()?;
         let total = warmup
-            .checked_add(&length)
+            .checked_add(length)
             .context("window duration out of range")?;
         for (first, last) in shared_coverage(spool, sources)?.spans {
             let warmup_from = pinned.unwrap_or(first);
-            if warmup_from < first || last - warmup_from < total {
+            if warmup_from < first || last.duration_since(warmup_from) < total {
                 continue;
             }
             let from = warmup_from
-                .checked_add_signed(warmup)
+                .checked_add(warmup)
                 .context("warm-up out of range")?;
             let to = from
-                .checked_add_signed(length)
+                .checked_add(length)
                 .context("window end out of range")?;
             if to <= last {
                 return Ok(Self {

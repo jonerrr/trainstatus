@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::utils::clock::trunc_micros;
 use anyhow::{Result, ensure};
-use chrono::SubsecRound;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::active::{ArchivedRun, ShapeBinding, choose_shapes};
@@ -266,9 +266,9 @@ pub fn prepare<S: SamplePageCodec>(
         for visit in visits {
             let mut visit = visit.clone().with_trip_id(trip.id);
             visit.stop_id = visit.stop_id.to_uppercase();
-            visit.arrival = visit.arrival.trunc_subsecs(6);
-            visit.departure = visit.departure.trunc_subsecs(6);
-            visit.updated_at = visit.updated_at.trunc_subsecs(6);
+            visit.arrival = trunc_micros(visit.arrival);
+            visit.departure = trunc_micros(visit.departure);
+            visit.updated_at = trunc_micros(visit.updated_at);
             let _ = Visit::<S>::from_edge(visit.clone(), trip.id, trip.updated_at)?;
             match seen.entry((trip.id, visit.stop_sequence)) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
@@ -397,7 +397,7 @@ pub fn prepare<S: SamplePageCodec>(
     }
     let mut unique = HashMap::new();
     for mut position in positions {
-        position.updated_at = position.updated_at.trunc_subsecs(6);
+        position.updated_at = trunc_micros(position.updated_at);
         position.stop_id = position.stop_id.map(|stop| stop.to_uppercase());
         if let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|geom| &geom.0)
             && PointE7::from_point(*point).is_none()

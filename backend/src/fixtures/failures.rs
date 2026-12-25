@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -64,8 +64,8 @@ pub struct FailureEntry {
     pub outcome: AttemptOutcome,
     pub stage: Option<FailureStage>,
     pub failed_input: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
     pub repeat_count: u64,
     pub retry_of: Option<Uuid>,
     pub available_inputs: Vec<InputSummary>,
@@ -82,9 +82,9 @@ pub struct ExtractedCase {
     pub outcome: AttemptOutcome,
     pub stage: Option<FailureStage>,
     pub failed_input: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
-    pub clock: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
+    pub clock: Timestamp,
     pub static_binding: Option<StaticBinding>,
     pub retry_chain: Vec<Uuid>,
     pub available_inputs: Vec<InputSummary>,
@@ -95,8 +95,8 @@ pub struct ExtractedCase {
 pub fn list_failures(
     root: &Path,
     sources: &[Source],
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Vec<FailureEntry>> {
     let mut entries: Vec<FailureEntry> = Vec::new();
     let mut groups: HashMap<_, usize> = HashMap::new();
@@ -183,7 +183,7 @@ pub fn extract_event(
     root: &Path,
     event_id: Uuid,
     output: &Path,
-    warmup_from: Option<DateTime<Utc>>,
+    warmup_from: Option<Timestamp>,
 ) -> Result<ExtractedCase> {
     let stage = Staging::new(output)?;
     let mut found = None;
@@ -360,7 +360,7 @@ fn inspect_attempt_dependencies(
 
 struct RetryLink {
     parent: Option<Uuid>,
-    at: DateTime<Utc>,
+    at: Timestamp,
 }
 
 fn build_retry_chain(by_id: &BTreeMap<Uuid, RetryLink>, target_id: Uuid) -> Vec<Uuid> {

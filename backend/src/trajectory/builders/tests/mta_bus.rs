@@ -32,7 +32,7 @@ fn make_trip(stops: Vec<TrajectoryStop>, shape_length_m: f64) -> TripSnapshot {
         geo::Coord { x: -73.9, y: 40.8 },
     ];
     TripSnapshot {
-        started_at: chrono::DateTime::from_timestamp(900, 0).unwrap(),
+        started_at: jiff::Timestamp::from_second(900).unwrap(),
         trip_id: crate::operations::identity::RunId::ZERO,
         route_id: "M15".to_string(),
         route_color: "FF0000".to_string(),
@@ -46,7 +46,7 @@ fn make_trip(stops: Vec<TrajectoryStop>, shape_length_m: f64) -> TripSnapshot {
         stops,
         positions: vec![],
         recorded_anchor: None,
-        as_of: chrono::Utc::now(),
+        as_of: jiff::Timestamp::now(),
     }
 }
 
@@ -92,7 +92,7 @@ fn make_position(stop_id: &str, lon: f64, lat: f64) -> VehicleObservation {
         vehicle_id: "v1".to_string(),
         trip_id: None,
         stop_id: Some(stop_id.to_string()),
-        updated_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
         data: PositionData::MtaBus(MtaBusPositionData {
             bearing: 0.0,
             passengers: None,
@@ -110,14 +110,14 @@ fn does_not_overshoot_reported_next_stop() {
     // is A (s≈100). Downstream stops B/C carry optimistic (early) predicted
     // arrivals that would otherwise let PCHIP race the marker past A. The
     // reported-next-stop clamp must trim every knot beyond A.
-    let now = chrono::Utc::now().timestamp() as f64;
+    let now = jiff::Timestamp::now().as_second() as f64;
     let stops = vec![
         make_stop("A", now + 20.0, 100.0),
         make_stop("B", now + 25.0, 300.0), // absurdly early -> would overshoot
         make_stop("C", now + 30.0, 500.0),
     ];
     let mut trip = make_trip(stops, 600.0);
-    trip.as_of = chrono::Utc::now();
+    trip.as_of = jiff::Timestamp::now();
     // Project near the very start of the shape (well behind stop A).
     trip.positions = vec![make_position("A", -74.0, 40.7)];
     trip.positions[0].updated_at = trip.as_of;
@@ -143,13 +143,13 @@ fn live_anchor_is_kept_when_the_next_stop_is_already_late() {
     // Stop A was due a minute ago, but the bus is still at the start of the
     // shape. Keeping that past, spatially-ahead knot sorts it before the GPS
     // fix, and collapse then discards the fix as backtracking.
-    let now = chrono::Utc::now().timestamp() as f64;
+    let now = jiff::Timestamp::now().as_second() as f64;
     let stops = vec![
         make_stop("A", now - 60.0, 100.0),
         make_stop("B", now + 180.0, 400.0),
     ];
     let mut trip = make_trip(stops, 600.0);
-    trip.as_of = chrono::Utc::now();
+    trip.as_of = jiff::Timestamp::now();
     trip.positions = vec![make_position("B", -74.0, 40.7)];
     trip.positions[0].updated_at = trip.as_of;
 
@@ -157,7 +157,7 @@ fn live_anchor_is_kept_when_the_next_stop_is_already_late() {
     let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
     let result = builder.generate_knots(&trip, &shape_geom).unwrap();
 
-    let anchor_t = trip.positions[0].updated_at.timestamp_micros() as f64 / 1e6;
+    let anchor_t = trip.positions[0].updated_at.as_microsecond() as f64 / 1e6;
     let anchor = result
         .knots
         .iter()

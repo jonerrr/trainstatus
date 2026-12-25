@@ -4,7 +4,7 @@ use crate::feed::{
     trip_update::{StopTimeEvent, StopTimeUpdate},
 };
 use crate::operations::types::trip::{BusStopTimeData, StopScheduleRelationship, StopTimeData};
-use chrono::DateTime;
+use jiff::Timestamp;
 
 #[test]
 fn origin_centiminutes_preserve_minutes_fraction_and_overnight_offset() {
@@ -26,7 +26,7 @@ fn origin_centiminutes_preserve_minutes_fraction_and_overnight_offset() {
 
 #[test]
 fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
-    let observed_at = DateTime::from_timestamp(1_791_340_700, 0).unwrap();
+    let observed_at = Timestamp::from_second(1_791_340_700).unwrap();
     let stop_update = |seq, rel| StopTimeUpdate {
         stop_sequence: Some(seq),
         stop_id: Some(format!("50000{seq}")),
@@ -50,7 +50,7 @@ fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
             id: Some("MTA NYCT_7113".into()),
             ..Default::default()
         }),
-        timestamp: Some(observed_at.timestamp() as u64),
+        timestamp: Some(observed_at.as_second() as u64),
         stop_time_update: vec![
             stop_update(1, None),
             stop_update(2, Some(1)),

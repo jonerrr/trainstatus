@@ -21,8 +21,8 @@ use backend::{
     source::Source,
     utils::clock::Clock,
 };
-use chrono::{Duration, Utc};
 use http::StatusCode;
+use jiff::SignedDuration;
 use serde_json::Value;
 use std::sync::Arc;
 use std::task::{Context, Waker};
@@ -144,7 +144,7 @@ fn dataset(source: Source) -> NetworkDataset {
     d
 }
 
-fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
+fn generation(source: Source, now: jiff::Timestamp) -> CollectedSnapshot {
     let mut s = CollectedSnapshot {
         source,
         network_revision: None,
@@ -164,7 +164,7 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
             direction: 0,
             created_at: now,
             updated_at: now,
-            partition_date: crate::support::fixtures::eastern_service_date(now),
+            partition_date: backend::operations::identity::service_date(source, now),
             data: serde_json::from_value(serde_json::json!({"source": tag, "deviation": null,
                 "headsign": "Terminal", "consist": null, "consist_cars": []}))
             .unwrap(),
@@ -176,8 +176,8 @@ fn generation(source: Source, now: chrono::DateTime<Utc>) -> CollectedSnapshot {
                 trip_id: id,
                 stop_sequence: i as i32,
                 stop_id: stop_id.into(),
-                arrival: now + Duration::minutes(10),
-                departure: now + Duration::minutes(11),
+                arrival: now + SignedDuration::from_mins(10),
+                departure: now + SignedDuration::from_mins(11),
                 updated_at: now,
                 data: match source {
                     Source::MtaSubway => StopTimeData::MtaSubway(MtaSubwayStopTimeData {
@@ -303,7 +303,7 @@ async fn membership_case() {
         );
         assert_eq!(membership(&body, "B").1, ["KEEP", "DROP"]);
 
-        let history = service(&server, source, Some(now.timestamp())).await;
+        let history = service(&server, source, Some(now.as_second())).await;
         let (trips, calls, statuses) = membership(&history, "A");
         assert_eq!(
             trips,

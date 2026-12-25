@@ -1,4 +1,4 @@
-use chrono::{Duration, TimeZone, Utc};
+use jiff::SignedDuration;
 use std::collections::HashMap;
 
 use crate::network::assets::ShapeAssets;
@@ -17,7 +17,9 @@ use crate::source::Source;
 
 #[test]
 fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
-    let at = Utc.with_ymd_and_hms(2026, 10, 6, 12, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 10, 6).at(12, 0, 0, 0))
+        .unwrap();
     let root = std::env::temp_dir().join(format!("ops-time-index-{}", uuid::Uuid::new_v4()));
     let mut state = ActiveState::new(
         Source::NjtBus,
@@ -26,7 +28,11 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
     let trips: Vec<_> = ["corrected", "untouched"]
         .into_iter()
         .map(|provider| TripRun {
-            id: RunId::scheduled_bus(Source::NjtBus, provider, at.date_naive()),
+            id: RunId::scheduled_bus(
+                Source::NjtBus,
+                provider,
+                at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+            ),
             original_id: provider.into(),
             vehicle_id: provider.into(),
             route_id: "1".into(),
@@ -34,7 +40,7 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
             direction: 0,
             created_at: at,
             updated_at: at,
-            partition_date: at.date_naive(),
+            partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
             data: TripData::NjtBus(NjtBusData {
                 deviation: None,
                 headsign: "Terminal".into(),
@@ -75,7 +81,7 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
             &state,
             &[(
                 trips[0].clone(),
-                vec![visit(&trips[0], at + Duration::seconds(seconds))],
+                vec![visit(&trips[0], at + SignedDuration::from_secs(seconds))],
             )],
             vec![],
             &revision,
@@ -96,7 +102,7 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
         expected
     );
 
-    let corrected_at = at + Duration::hours(5);
+    let corrected_at = at + SignedDuration::from_hours(5);
     let PreparedPoll { frame, .. } = prepare_poll(
         &state,
         &[(trips[0].clone(), vec![visit(&trips[0], corrected_at)])],

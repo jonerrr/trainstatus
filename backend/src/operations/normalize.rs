@@ -1,8 +1,8 @@
 //! Shared provider identity rules. Missing or ambiguous identities are isolated.
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 /// GTFS permits hours beyond 24:00; preserve the service-date day offset.
-pub fn gtfs_start(date: NaiveDate, time: &str) -> Option<DateTime<Utc>> {
+pub fn gtfs_start(date: Date, time: &str, tz: &TimeZone) -> Option<Timestamp> {
     let mut parts = time.split(':');
     let hours = parts.next()?.parse::<u32>().ok()?;
     let minutes = parts.next()?.parse::<u32>().ok()?;
@@ -14,7 +14,7 @@ pub fn gtfs_start(date: NaiveDate, time: &str) -> Option<DateTime<Utc>> {
         .checked_mul(3600)?
         .checked_add(minutes.checked_mul(60)?)?
         .checked_add(seconds)?;
-    crate::network::expansion::gtfs_datetime(date, elapsed)
+    crate::network::expansion::gtfs_datetime(date, elapsed, tz)
 }
 
 // NJT sometimes omits stop_sequence. Scheduled occurrence matching is required

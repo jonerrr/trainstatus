@@ -14,12 +14,12 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use crate::support::{TestContext, fixture_root};
 
-fn base_time() -> DateTime<Utc> {
+fn base_time() -> Timestamp {
     "2026-10-07T00:00:00Z".parse().unwrap()
 }
 
@@ -40,7 +40,7 @@ fn seed_failure_spool(root: &Path) -> (Uuid, Uuid, Uuid) {
     let session = Uuid::now_v7();
     let rev1 = Uuid::now_v7();
     let t0 = base_time();
-    let static_at = t0 - TimeDelta::seconds(120);
+    let static_at = t0 - SignedDuration::from_secs(120);
     let mut spool = Spool::open(root, 256 * 1024 * 1024).unwrap();
     let infra = read_fixture("infrastructure", "static/basic/raw/infrastructure.json");
     let exits = read_fixture("exit_strategy", "static/basic/raw/exit_strategy.json");
@@ -82,7 +82,7 @@ fn seed_failure_spool(root: &Path) -> (Uuid, Uuid, Uuid) {
     let payload_digest = spool.stage_payload(source, &[trips]).unwrap();
     let decode_event_id = Uuid::now_v7();
     for (offset, id) in [(0, decode_event_id), (15, Uuid::now_v7())] {
-        let at = t0 + TimeDelta::seconds(offset);
+        let at = t0 + SignedDuration::from_secs(offset);
         spool
             .append(
                 source,
@@ -108,7 +108,7 @@ fn seed_failure_spool(root: &Path) -> (Uuid, Uuid, Uuid) {
     }
 
     let status_event_id = Uuid::now_v7();
-    let at_503 = t0 + TimeDelta::seconds(30);
+    let at_503 = t0 + SignedDuration::from_secs(30);
     spool
         .append(
             source,
@@ -137,7 +137,7 @@ fn seed_failure_spool(root: &Path) -> (Uuid, Uuid, Uuid) {
         .unwrap();
 
     // Failed static candidate carrying valid bytes — retry must isolate it from rev1.
-    let at_cand = t0 + TimeDelta::seconds(45);
+    let at_cand = t0 + SignedDuration::from_secs(45);
     let cand_infra = read_fixture("infrastructure", "static/basic/raw/infrastructure.json");
     let cand_exits = read_fixture("exit_strategy", "static/basic/raw/exit_strategy.json");
     let cand_digest = spool
@@ -205,7 +205,7 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
         &spool,
         decode_event_id,
         &extract_dir,
-        Some(base_time() - TimeDelta::seconds(120)),
+        Some(base_time() - SignedDuration::from_secs(120)),
     )
     .unwrap();
     assert_eq!(extracted.event_id, decode_event_id);
@@ -311,7 +311,7 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
     let reopened = backend::app::LocalApplication::open(
         Storage::open(&retry_data).unwrap(),
         Clock::Recorded(std::sync::Arc::new(std::sync::Mutex::new(
-            base_time() + TimeDelta::seconds(60),
+            base_time() + SignedDuration::from_secs(60),
         ))),
     )
     .unwrap();
@@ -320,7 +320,7 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
         .history()
         .load(
             Source::MtaSubway,
-            base_time() + TimeDelta::seconds(15),
+            base_time() + SignedDuration::from_secs(15),
             None,
         )
         .await
@@ -330,7 +330,7 @@ async fn failure_archive_extract_and_retry_recovers_realtime_and_isolates_static
         .iter()
         .find(|trip| trip.original_id == "06 2236  MOT/BBR")
         .expect("recovered trip must survive reopen");
-    assert_eq!(trip.updated_at.timestamp(), 1_791_340_598);
+    assert_eq!(trip.updated_at.as_second(), 1_791_340_598);
 }
 
 #[tokio::test]
@@ -346,9 +346,9 @@ async fn extract_with_blob_warmup_preserves_all_referenced_blobs() {
         .register_static_at(
             source,
             rev,
-            t0 - TimeDelta::seconds(120),
-            t0 - TimeDelta::seconds(120),
-            t0 - TimeDelta::seconds(120),
+            t0 - SignedDuration::from_secs(120),
+            t0 - SignedDuration::from_secs(120),
+            t0 - SignedDuration::from_secs(120),
             &[
                 read_fixture("infrastructure", "static/basic/raw/infrastructure.json"),
                 read_fixture("exit_strategy", "static/basic/raw/exit_strategy.json"),
@@ -363,9 +363,9 @@ async fn extract_with_blob_warmup_preserves_all_referenced_blobs() {
                 session_id: session,
                 mode: backend::recording::policy::CaptureMode::All,
                 kind: StreamKind::Static,
-                started_at: t0 - TimeDelta::seconds(120),
-                completed_at: t0 - TimeDelta::seconds(120),
-                captured_at: t0 - TimeDelta::seconds(120),
+                started_at: t0 - SignedDuration::from_secs(120),
+                completed_at: t0 - SignedDuration::from_secs(120),
+                captured_at: t0 - SignedDuration::from_secs(120),
                 outcome: AttemptOutcome::Success,
                 failure_stage: None,
                 failed_input: None,
@@ -391,9 +391,9 @@ async fn extract_with_blob_warmup_preserves_all_referenced_blobs() {
                 session_id: session,
                 mode: backend::recording::policy::CaptureMode::All,
                 kind: StreamKind::Realtime,
-                started_at: t0 - TimeDelta::seconds(30),
-                completed_at: t0 - TimeDelta::seconds(30),
-                captured_at: t0 - TimeDelta::seconds(30),
+                started_at: t0 - SignedDuration::from_secs(30),
+                completed_at: t0 - SignedDuration::from_secs(30),
+                captured_at: t0 - SignedDuration::from_secs(30),
                 outcome: AttemptOutcome::Failed,
                 failure_stage: Some(FailureStage::Decode),
                 failed_input: Some("trips".into()),
@@ -445,7 +445,7 @@ async fn extract_with_blob_warmup_preserves_all_referenced_blobs() {
         &spool,
         target_id,
         &extract_dir,
-        Some(t0 - TimeDelta::seconds(120)),
+        Some(t0 - SignedDuration::from_secs(120)),
     )
     .unwrap();
     assert_eq!(case.warmup_events, 2);
@@ -463,7 +463,7 @@ async fn replay_keeps_new_catalog_while_deriving_trajectories_for_an_older_pinne
     let old_revision = Uuid::now_v7();
     let active_revision = Uuid::now_v7();
     let t0 = base_time();
-    let static_at = t0 - TimeDelta::seconds(60);
+    let static_at = t0 - SignedDuration::from_secs(60);
 
     let mut writer = Spool::open(&spool, 256 * 1024 * 1024).unwrap();
     let static_responses = [
@@ -472,14 +472,14 @@ async fn replay_keeps_new_catalog_while_deriving_trajectories_for_an_older_pinne
     ];
     for (revision, at) in [
         (old_revision, static_at),
-        (active_revision, t0 - TimeDelta::seconds(10)),
+        (active_revision, t0 - SignedDuration::from_secs(10)),
     ] {
         let binding = writer
             .register_static_at(
                 source,
                 revision,
                 if revision == active_revision {
-                    static_at - TimeDelta::seconds(1)
+                    static_at - SignedDuration::from_secs(1)
                 } else {
                     static_at
                 },
@@ -519,7 +519,7 @@ async fn replay_keeps_new_catalog_while_deriving_trajectories_for_an_older_pinne
                 session_id: session,
                 mode: backend::recording::policy::CaptureMode::All,
                 kind: StreamKind::Realtime,
-                started_at: t0 - TimeDelta::seconds(20),
+                started_at: t0 - SignedDuration::from_secs(20),
                 completed_at: t0,
                 captured_at: t0,
                 outcome: AttemptOutcome::Success,

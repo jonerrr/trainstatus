@@ -13,11 +13,11 @@ fn schedule_index_shares_equivalent_imported_templates() {
         start_seconds: 90_000,
         stop_times: vec![],
     };
-    let expires_at = Utc::now() + chrono::Duration::hours(48);
+    let expires_at = Timestamp::now() + jiff::SignedDuration::from_hours(48);
     let entries = [8, 9].map(|day| ScheduledTripEntry {
         trip: ScheduledTrip {
             template: Arc::new(template.clone()),
-            start_date: chrono::NaiveDate::from_ymd_opt(2026, 3, day).unwrap(),
+            start_date: jiff::civil::date(2026, 3, day),
         },
         expires_at,
     });
@@ -117,10 +117,8 @@ fn dataset_revision_uses_the_same_canonical_keys_and_colors_as_persistence() {
 
 #[test]
 fn schedules_expire_at_the_explicit_observation_clock() {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
-    let expires_at = chrono::DateTime::parse_from_rfc3339("2026-05-28T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let date = jiff::civil::date(2026, 5, 28);
+    let expires_at = "2026-05-28T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
     let mut dataset = NetworkDataset::new(Source::NjtBus);
     let mut route = subway_route();
     route.id = "87".into();
@@ -151,7 +149,7 @@ fn schedules_expire_at_the_explicit_observation_clock() {
             .scheduled_trip(
                 "schedule-restart",
                 "20260528",
-                expires_at - chrono::Duration::seconds(1)
+                expires_at - jiff::SignedDuration::from_secs(1)
             )
             .is_some()
     );

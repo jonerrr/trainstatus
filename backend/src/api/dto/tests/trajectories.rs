@@ -47,8 +47,8 @@ fn shares_dictionaries_preserves_motion_precision_and_caches_live_bytes() {
         gps_fix: None,
     });
     let hot = HotSnapshot {
-        generated_at: chrono::Utc::now(),
-        committed_at: Some(chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap()),
+        generated_at: jiff::Timestamp::now(),
+        committed_at: Some(jiff::Timestamp::from_second(1_780_000_000).unwrap()),
         trips: vec![
             TripRender {
                 trip_id: "trip-1".into(),

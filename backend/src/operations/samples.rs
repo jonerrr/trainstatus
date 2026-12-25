@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::SerializeSeq};
 
@@ -155,7 +155,7 @@ impl<S: SourceSpec> SampleSeries<S> {
     /// Inserts a sample into the tail, keeping first-wins semantics at equal timestamps.
     pub fn insert(&mut self, sample: RunSample<S>) {
         self.tail
-            .entry(sample.observed_at.timestamp_micros())
+            .entry(sample.observed_at.as_microsecond())
             .or_insert_with(|| TailEntry {
                 point: sample.point,
                 vehicle_id: sample.vehicle_id,
@@ -1087,9 +1087,9 @@ impl SampleStore {
     pub fn contains<S: SourceSpec>(
         &self,
         series: &SampleSeries<S>,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> anyhow::Result<bool> {
-        let time = time.timestamp_micros();
+        let time = time.as_microsecond();
         if series.tail.contains_key(&time) {
             return Ok(true);
         }
@@ -1104,9 +1104,9 @@ impl SampleStore {
     pub fn latest_anchor<S: SourceSpec>(
         &self,
         series: &SampleSeries<S>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Option<GpsSample>> {
-        let end = at.timestamp_micros();
+        let end = at.as_microsecond();
         let start = end.saturating_sub(300_000_000);
         let mut best: Option<(i64, PointE7)> = series
             .tail
@@ -1116,7 +1116,7 @@ impl SampleStore {
         self.visit_latest_anchor(series.root.as_deref(), start, end, &mut best)?;
         best.map(|(time, point)| {
             Ok(GpsSample {
-                observed_at: DateTime::from_timestamp_micros(time)
+                observed_at: Timestamp::from_microsecond(time)
                     .context("sample anchor instant out of range")?,
                 point: point.to_point(),
             })
@@ -1128,15 +1128,15 @@ impl SampleStore {
     pub fn latest_anchor_sealed(
         &self,
         root: Option<&SampleRoot>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Option<GpsSample>> {
-        let end = at.timestamp_micros();
+        let end = at.as_microsecond();
         let start = end.saturating_sub(300_000_000);
         let mut best: Option<(i64, PointE7)> = None;
         self.visit_latest_anchor(root, start, end, &mut best)?;
         best.map(|(time, point)| {
             Ok(GpsSample {
-                observed_at: DateTime::from_timestamp_micros(time)
+                observed_at: Timestamp::from_microsecond(time)
                     .context("sample anchor instant out of range")?,
                 point: point.to_point(),
             })
@@ -1148,7 +1148,7 @@ impl SampleStore {
     pub fn latest_observation<S: SamplePageCodec>(
         &self,
         series: &SampleSeries<S>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Option<ObservationSample>> {
         self.latest_observation_typed(series.root.as_deref(), Some(&series.tail), at)
     }
@@ -1158,7 +1158,7 @@ impl SampleStore {
         &self,
         source: Source,
         root: Option<&SampleRoot>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Option<ObservationSample>> {
         match source {
             Source::MtaBus => self.latest_observation_typed::<MtaBus>(root, None, at),
@@ -1171,9 +1171,9 @@ impl SampleStore {
         &self,
         root: Option<&SampleRoot>,
         tail: Option<&BTreeMap<i64, TailEntry<S>>>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Option<ObservationSample>> {
-        let end = at.timestamp_micros();
+        let end = at.as_microsecond();
         let start = end.saturating_sub(300_000_000);
         let mut best: Option<(i64, TailEntry<S>)> = tail
             .and_then(|tail| tail.range(start..=end).next_back())
@@ -1195,7 +1195,7 @@ impl SampleStore {
         })?;
         best.map(|(time, entry)| {
             Ok(ObservationSample {
-                observed_at: DateTime::from_timestamp_micros(time)
+                observed_at: Timestamp::from_microsecond(time)
                     .context("sample observation instant out of range")?,
                 point: entry.point.map(PointE7::to_point),
                 vehicle_id: entry.vehicle_id,
@@ -1248,7 +1248,7 @@ impl SampleStore {
                     .or_else(|| baselines.get(run).map(|series| series.tail.clone()))
                     .unwrap_or_default()
             });
-            tail.entry(sample.observed_at.timestamp_micros())
+            tail.entry(sample.observed_at.as_microsecond())
                 .or_insert_with(|| TailEntry {
                     point: sample.point,
                     vehicle_id: sample.vehicle_id.clone(),
@@ -1517,15 +1517,15 @@ impl SampleStore {
     pub fn window<S: SamplePageCodec>(
         &self,
         series: &SampleSeries<S>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         ensure!(start <= end, "invalid sample window");
         self.samples(
             series.root.as_deref(),
             Some(&series.tail),
-            start.timestamp_micros(),
-            end.timestamp_micros(),
+            start.as_microsecond(),
+            end.as_microsecond(),
         )
     }
 
@@ -1547,12 +1547,12 @@ impl SampleStore {
         &self,
         source: Source,
         root: Option<&SampleRoot>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         ensure!(start <= end, "invalid sample window");
-        let start = start.timestamp_micros();
-        let end = end.timestamp_micros();
+        let start = start.as_microsecond();
+        let end = end.as_microsecond();
         self.samples_sealed(source, root, start, end)
     }
 
@@ -1604,7 +1604,7 @@ impl SampleStore {
             .into_iter()
             .map(|(time, entry)| {
                 Ok(ObservationSample {
-                    observed_at: DateTime::from_timestamp_micros(time)
+                    observed_at: Timestamp::from_microsecond(time)
                         .context("sample instant out of range")?,
                     point: entry.point.map(PointE7::to_point),
                     vehicle_id: entry.vehicle_id,

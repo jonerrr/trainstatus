@@ -30,8 +30,8 @@ pub async fn fetch_vehicles(
 pub struct Response {
     // pub code: u16,
     // pub text: String,
-    // #[serde(with = "chrono::serde::ts_milliseconds")]
-    // pub current_time: DateTime<Utc>,
+    // #[serde(with = "jiff::fmt::serde::timestamp::millisecond::required")]
+    // pub current_time: Timestamp,
     pub data: VehicleData,
 }
 
@@ -47,10 +47,10 @@ pub struct VehicleData {
 #[serde(rename_all = "camelCase")]
 pub struct VehicleStatus {
     // last_location_update_time is always the same as last_update_time
-    // #[serde(with = "chrono::serde::ts_milliseconds")]
-    // pub last_location_update_time: DateTime<Utc>,
-    // #[serde(with = "chrono::serde::ts_milliseconds")]
-    // pub last_update_time: DateTime<Utc>,
+    // #[serde(with = "jiff::fmt::serde::timestamp::millisecond::required")]
+    // pub last_location_update_time: Timestamp,
+    // #[serde(with = "jiff::fmt::serde::timestamp::millisecond::required")]
+    // pub last_update_time: Timestamp,
     // pub location: Location,
     pub occupancy_capacity: Option<i32>,
     pub occupancy_count: Option<i32>,

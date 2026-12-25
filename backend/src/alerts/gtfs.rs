@@ -7,7 +7,7 @@ use crate::integrations::provider::Inputs;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
 use crate::utils::clock::Clock;
-use chrono::DateTime;
+use jiff::Timestamp;
 use tracing::{info, warn};
 
 /// MTA uses a language suffix to distinguish HTML from plain translations.
@@ -41,10 +41,10 @@ pub fn active_periods(alert: &Alert) -> Vec<ActivePeriod> {
         .active_period
         .iter()
         .filter_map(|period| {
-            let start = DateTime::from_timestamp(period.start? as i64, 0)?;
+            let start = Timestamp::from_second(period.start? as i64).ok()?;
             let end = period
                 .end
-                .and_then(|end| DateTime::from_timestamp(end as i64, 0));
+                .and_then(|end| Timestamp::from_second(end as i64).ok());
             Some(ActivePeriod {
                 start_time: start,
                 end_time: end,
@@ -58,11 +58,11 @@ pub fn mta_alert<T: GtfsAlertSource>(
     adapter: &T,
     entity_id: String,
     alert: Alert,
-    at: DateTime<chrono::Utc>,
+    at: Timestamp,
 ) -> Option<MtaAlert> {
     let mercury = alert.mercury_alert.as_ref()?;
-    let created_at = DateTime::from_timestamp(mercury.created_at as i64, 0)?;
-    let updated_at = DateTime::from_timestamp(mercury.updated_at as i64, 0)?;
+    let created_at = Timestamp::from_second(mercury.created_at as i64).ok()?;
+    let updated_at = Timestamp::from_second(mercury.updated_at as i64).ok()?;
     Some(MtaAlert {
         data: MtaAlertData {
             display_before_active: mercury.display_before_active.unwrap_or(0) as i32,
@@ -120,12 +120,7 @@ pub trait GtfsAlertSource: Send + Sync {
     /// Process a GTFS-RT alert into our internal Alert representation.
     /// Returns None if the alert should be skipped (e.g., missing mercury extension).
     /// The entity_id is the original entity ID from the feed.
-    fn process_alert(
-        &self,
-        entity_id: String,
-        alert: Alert,
-        at: DateTime<chrono::Utc>,
-    ) -> Option<Self::Alert>;
+    fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert>;
 
     /// Parse route_id for this source (e.g., convert "SS" to "SI" for subway)
     fn parse_route_id(&self, route_id: String) -> Option<String> {

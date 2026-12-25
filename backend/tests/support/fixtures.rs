@@ -65,11 +65,6 @@ pub fn fixture_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-pub fn fixed_time() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap()
-}
-
-/// Eastern service calendar date for a fixture timestamp (not wall-clock `now`).
-pub fn eastern_service_date(at: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
-    backend::operations::identity::eastern_service_date(at)
+pub fn fixed_time() -> jiff::Timestamp {
+    jiff::Timestamp::from_second(1_780_000_000).unwrap()
 }

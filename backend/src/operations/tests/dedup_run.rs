@@ -5,13 +5,13 @@ use crate::operations::types::trip::{
     BusStopTimeData, NjtBusData, StopTimeData, TripData, TripRun,
 };
 use crate::source::Source;
-use chrono::{NaiveDate, TimeZone, Utc};
+use jiff::{Timestamp, civil::Date};
 
 fn trip(
     id: RunId,
-    updated_at: chrono::DateTime<Utc>,
+    updated_at: jiff::Timestamp,
     vehicle: &str,
-    partition: NaiveDate,
+    partition: Date,
 ) -> (TripRun, Vec<CollectedVisit>) {
     (
         TripRun {
@@ -43,10 +43,18 @@ fn trip(
 
 #[test]
 fn duplicate_run_id_picks_latest_updated_at_first_wins_on_tie() {
-    let id = RunId::scheduled_bus(Source::NjtBus, "dup", Utc::now().date_naive());
-    let day = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
-    let older = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
-    let newer = older + chrono::Duration::minutes(5);
+    let id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "dup",
+        Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .date(),
+    );
+    let day = jiff::civil::date(2026, 3, 1);
+    let older = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 3, 1).at(10, 0, 0, 0))
+        .unwrap();
+    let newer = older + jiff::SignedDuration::from_mins(5);
 
     let winner = select_poll_run_winner(vec![
         trip(id, older, "first-on-tie", day),

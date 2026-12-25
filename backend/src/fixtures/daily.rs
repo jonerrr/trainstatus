@@ -7,7 +7,7 @@ use std::{
 
 use super::Staging;
 use anyhow::{Context, Result, ensure};
-use chrono::{NaiveDate, NaiveTime};
+use jiff::{civil::Date, tz::TimeZone};
 
 use crate::{
     recording::{
@@ -18,17 +18,17 @@ use crate::{
     source::Source,
 };
 
-pub fn export_day(root: &Path, date: NaiveDate, output: &Path) -> Result<()> {
+pub fn export_day(root: &Path, date: Date, output: &Path) -> Result<()> {
     ensure!(
         root.join(SPOOL_VERSION_DIR).is_dir(),
         "recording spool ({SPOOL_VERSION_DIR}) is missing"
     );
-    let from = date.and_time(NaiveTime::MIN).and_utc();
-    let to = date
-        .succ_opt()
-        .context("capture date has no following day")?
-        .and_time(NaiveTime::MIN)
-        .and_utc();
+    let from = TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0))?;
+    let to = TimeZone::UTC.to_timestamp(
+        date.tomorrow()
+            .context("capture date has no following day")?
+            .at(0, 0, 0, 0),
+    )?;
     let stage = Staging::new(output)?;
     let mut found = false;
     for source in Source::ALL {

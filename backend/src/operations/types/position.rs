@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -15,7 +15,7 @@ pub struct VehicleObservation<I = RunId> {
     pub vehicle_id: String,
     pub trip_id: Option<I>,
     pub stop_id: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub data: PositionData,
     pub geom: Option<Geom>,
 }

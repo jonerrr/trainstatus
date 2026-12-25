@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -85,7 +85,7 @@ struct SourceSpool {
     active: Option<Active>,
     bindings: BTreeMap<Uuid, StaticBinding>,
     unclean_previous: bool,
-    last_at: Option<DateTime<Utc>>,
+    last_at: Option<Timestamp>,
 }
 
 struct Active {
@@ -96,8 +96,8 @@ struct Active {
 }
 
 struct SegmentBounds {
-    first: DateTime<Utc>,
-    last: DateTime<Utc>,
+    first: Timestamp,
+    last: Timestamp,
 }
 
 impl Spool {
@@ -204,7 +204,7 @@ impl Spool {
         self.sources[source.index()].unclean_previous
     }
 
-    pub fn last_at(&self, source: Source) -> Option<DateTime<Utc>> {
+    pub fn last_at(&self, source: Source) -> Option<Timestamp> {
         self.sources[source.index()].last_at
     }
 
@@ -237,9 +237,9 @@ impl Spool {
         &mut self,
         source: Source,
         revision_id: Uuid,
-        imported_at: DateTime<Utc>,
-        expanded_at: DateTime<Utc>,
-        activated_at: DateTime<Utc>,
+        imported_at: Timestamp,
+        expanded_at: Timestamp,
+        activated_at: Timestamp,
         responses: &[CapturedResponse],
     ) -> Result<StaticBinding> {
         let digest = self.blob_stager().stage_static(source, responses)?;
@@ -715,8 +715,8 @@ impl Drop for Sealer {
     }
 }
 
-fn hour(at: DateTime<Utc>) -> i64 {
-    at.timestamp().div_euclid(3600)
+fn hour(at: Timestamp) -> i64 {
+    at.as_second().div_euclid(3600)
 }
 
 fn close_active(path: &Path, segments: &Path, bounds: &SegmentBounds) -> Result<PathBuf> {
@@ -724,8 +724,8 @@ fn close_active(path: &Path, segments: &Path, bounds: &SegmentBounds) -> Result<
     let id = Uuid::now_v7();
     let name = format!(
         "{}_{}-{id}.cbor",
-        bounds.first.format(SEGMENT_TIMESTAMP),
-        bounds.last.format(SEGMENT_TIMESTAMP),
+        bounds.first.strftime(SEGMENT_TIMESTAMP),
+        bounds.last.strftime(SEGMENT_TIMESTAMP),
     );
     let closed = segments.join(name);
     fs::rename(path, &closed)?;
@@ -743,7 +743,10 @@ fn segment_bounds(path: &Path) -> Result<SegmentBounds> {
     let (first, last) = range
         .split_once('_')
         .context("missing capture segment time range")?;
-    let parse = |at| NaiveDateTime::parse_from_str(at, SEGMENT_TIMESTAMP).map(|at| at.and_utc());
+    let parse = |at| {
+        jiff::civil::DateTime::strptime(SEGMENT_TIMESTAMP, at)
+            .and_then(|at| jiff::tz::TimeZone::UTC.to_timestamp(at))
+    };
     let first = parse(first)?;
     let last = parse(last)?;
     ensure!(first <= last, "invalid capture segment time range");
@@ -916,8 +919,8 @@ pub struct Summary {
     pub coverage: Coverage,
     pub segments: usize,
     pub compressed_bytes: u64,
-    pub first_at: Option<DateTime<Utc>>,
-    pub last_at: Option<DateTime<Utc>>,
+    pub first_at: Option<Timestamp>,
+    pub last_at: Option<Timestamp>,
     pub sessions_started: u64,
     pub sessions_ended: u64,
     pub unclean_sessions: u64,
@@ -930,7 +933,7 @@ pub struct Summary {
     pub realtime_without_static: u64,
     pub static_revisions: usize,
     pub payload_blobs: usize,
-    pub activations: Vec<(DateTime<Utc>, StaticBinding)>,
+    pub activations: Vec<(Timestamp, StaticBinding)>,
     pub static_compressed_bytes: u64,
     pub payload_compressed_bytes: u64,
 }
@@ -942,7 +945,7 @@ pub struct StreamSummary {
     pub degraded: u64,
     pub failed: u64,
     pub cancelled: u64,
-    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<Timestamp>,
 }
 
 impl Summary {
@@ -1125,16 +1128,16 @@ fn read_blob(dir: &Path, subdir: &str, id: &str) -> Result<(Vec<CapturedResponse
 pub struct PollReader {
     files: std::vec::IntoIter<PathBuf>,
     segment: Option<SegmentReader>,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 }
 
 impl PollReader {
     pub fn open(
         root: &Path,
         source: Source,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
+        from: Option<Timestamp>,
+        to: Option<Timestamp>,
     ) -> Result<Self> {
         let files: Vec<_> = sealed_segments(root, source)?
             .into_iter()
@@ -1214,7 +1217,7 @@ struct SegmentReader {
     path: PathBuf,
     decoder: zstd::Decoder<'static, BufReader<File>>,
     bounds: SegmentBounds,
-    last_at: Option<DateTime<Utc>>,
+    last_at: Option<Timestamp>,
 }
 
 impl SegmentReader {
@@ -1254,13 +1257,13 @@ impl SegmentReader {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct SegmentIndex {
-    pub first_at: Option<DateTime<Utc>>,
-    pub last_at: Option<DateTime<Utc>>,
+    pub first_at: Option<Timestamp>,
+    pub last_at: Option<Timestamp>,
     pub static_ids: BTreeSet<String>,
     pub payload_ids: BTreeSet<String>,
     pub bindings: BTreeMap<Uuid, StaticBinding>,
     pub coverage: Coverage,
-    pub activations: Vec<(DateTime<Utc>, StaticBinding)>,
+    pub activations: Vec<(Timestamp, StaticBinding)>,
     pub failed: u64,
     pub degraded: u64,
     pub gaps: u64,
@@ -1337,8 +1340,8 @@ fn read_index(path: &Path, mut summary: Option<&mut Summary>) -> Result<SegmentI
 
 pub struct SealedSegment {
     pub path: PathBuf,
-    pub first_at: DateTime<Utc>,
-    pub last_at: DateTime<Utc>,
+    pub first_at: Timestamp,
+    pub last_at: Timestamp,
     pub index: SegmentIndex,
 }
 
@@ -1355,8 +1358,8 @@ pub fn scan_segments(root: &Path, source: Source) -> Result<Vec<SealedSegment>> 
 pub fn scan_segments_in_range(
     root: &Path,
     source: Source,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Vec<SealedSegment>> {
     let mut segments = Vec::new();
     for (bounds, path) in sealed_segments(root, source)? {
@@ -1391,11 +1394,11 @@ pub fn write_sealed_segment(root: &Path, source: Source, records: &[Record]) -> 
     let id = Uuid::now_v7();
     let final_path = segments.join(format!(
         "{}_{}-{id}.cbor.zst",
-        first.format(SEGMENT_TIMESTAMP),
-        last.format(SEGMENT_TIMESTAMP),
+        first.strftime(SEGMENT_TIMESTAMP),
+        last.strftime(SEGMENT_TIMESTAMP),
     ));
     let mut index = SegmentIndex::default();
-    let mut prev: Option<DateTime<Utc>> = None;
+    let mut prev: Option<Timestamp> = None;
     replace_file(&final_path, |file| {
         let mut encoder = zstd::Encoder::new(file, 3)?;
         for record in records {

@@ -1,4 +1,4 @@
-use crate::support::{eastern_service_date, fixed_time, njt_bus_dataset};
+use crate::support::{fixed_time, njt_bus_dataset};
 use backend::{
     integrations::gtfs_realtime::remap_realtime_stop_ids,
     network::index::NetworkRevision,
@@ -22,7 +22,7 @@ fn trip() -> TripRun {
         direction: 0,
         created_at: now,
         updated_at: now,
-        partition_date: eastern_service_date(now),
+        partition_date: backend::operations::identity::service_date(Source::NjtBus, now),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "Fixture".to_string(),

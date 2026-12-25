@@ -2,7 +2,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::{
     alerts::types::AlertCollection,
@@ -22,7 +22,7 @@ struct Input {
     source: Source,
     reader: PollReader,
     next: Option<AttemptRecord>,
-    active_static_at: Option<DateTime<Utc>>,
+    active_static_at: Option<Timestamp>,
 }
 
 pub struct Workload {
@@ -51,8 +51,8 @@ impl Workload {
     pub fn open(
         root: &Path,
         sources: &[Source],
-        start: Option<DateTime<Utc>>,
-        end: Option<DateTime<Utc>>,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
     ) -> Result<Self> {
         ensure!(
             root.join(SPOOL_VERSION_DIR).is_dir(),

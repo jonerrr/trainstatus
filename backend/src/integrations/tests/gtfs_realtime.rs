@@ -64,7 +64,7 @@ fn stop_events_preserve_absolute_time_fallbacks() {
         (Some(event(Some(i64::MAX))), None, None),
     ] {
         assert_eq!(
-            stop_event_times(arrival, departure).map(|(a, d)| (a.timestamp(), d.timestamp())),
+            stop_event_times(arrival, departure).map(|(a, d)| (a.as_second(), d.as_second())),
             expected
         );
     }

@@ -54,7 +54,7 @@ pub async fn fetch_feeds(
 pub fn stop_event_times(
     arrival: Option<crate::feed::trip_update::StopTimeEvent>,
     departure: Option<crate::feed::trip_update::StopTimeEvent>,
-) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
     let arrival_time = match &arrival {
         Some(event) => event.time?,
         None => departure.as_ref()?.time?,
@@ -64,8 +64,8 @@ pub fn stop_event_times(
         None => arrival.as_ref()?.time?,
     };
     Some((
-        chrono::DateTime::from_timestamp(arrival_time, 0)?,
-        chrono::DateTime::from_timestamp(departure_time, 0)?,
+        jiff::Timestamp::from_second(arrival_time).ok()?,
+        jiff::Timestamp::from_second(departure_time).ok()?,
     ))
 }
 

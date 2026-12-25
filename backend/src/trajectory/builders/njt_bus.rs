@@ -68,7 +68,7 @@ impl TrajectoryBuilder for NjtBusBuilder {
             knots.push(anchor);
         }
         if live_anchor.is_none() && trip.recorded_anchor.is_none() {
-            let started = trip.started_at.timestamp_micros() as f64 / 1e6;
+            let started = trip.started_at.as_microsecond() as f64 / 1e6;
             if let Some(first) = knots.first()
                 && first.s_m > 1.0
                 && first.t_event > started

@@ -1,9 +1,9 @@
 use super::{AlertId, RunId};
 use crate::source::Source;
-use chrono::{NaiveDate, TimeZone, Utc};
+use jiff::civil::Date;
 
-fn date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2026, 11, 13).unwrap()
+fn date() -> Date {
+    jiff::civil::date(2026, 11, 13)
 }
 
 #[test]
@@ -16,7 +16,7 @@ fn rerouting_short_turns_and_type_changes_preserve_subway_identity() {
         assert_ne!(RunId::mta_subway(id, date()), Some(original));
     }
     assert_ne!(
-        RunId::mta_subway("07 0808 34H/MST", date().succ_opt().unwrap()),
+        RunId::mta_subway("07 0808 34H/MST", date().tomorrow().ok().unwrap()),
         Some(original)
     );
 }
@@ -44,7 +44,7 @@ fn scheduled_bus_identity_separates_sources_dates_and_provider_trips() {
     assert_ne!(id, RunId::scheduled_bus(Source::NjtBus, "trip-1", date()));
     assert_ne!(
         id,
-        RunId::scheduled_bus(Source::MtaBus, "trip-1", date().succ_opt().unwrap())
+        RunId::scheduled_bus(Source::MtaBus, "trip-1", date().tomorrow().ok().unwrap())
     );
     assert_ne!(id, RunId::scheduled_bus(Source::MtaBus, "trip-2", date()));
     let encoded = serde_json::to_string(&id).unwrap();
@@ -54,7 +54,9 @@ fn scheduled_bus_identity_separates_sources_dates_and_provider_trips() {
 
 #[test]
 fn alert_occurrences_separate_creation_time_and_source() {
-    let created = Utc.with_ymd_and_hms(2026, 11, 13, 10, 0, 0).unwrap();
+    let created = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 11, 13).at(10, 0, 0, 0))
+        .unwrap();
     let id = AlertId::new(Source::MtaBus, "alert-1", created);
     assert_ne!(id, AlertId::new(Source::MtaSubway, "alert-1", created));
     assert_ne!(
@@ -62,7 +64,7 @@ fn alert_occurrences_separate_creation_time_and_source() {
         AlertId::new(
             Source::MtaBus,
             "alert-1",
-            created + chrono::Duration::microseconds(1)
+            created + jiff::SignedDuration::from_micros(1)
         )
     );
     let encoded = serde_json::to_string(&id).unwrap();
@@ -81,7 +83,9 @@ fn binary_identifiers_survive_source_adts_and_reject_invalid_widths() {
         alert: AlertId::new(
             Source::MtaBus,
             "alert-1",
-            Utc.with_ymd_and_hms(2026, 11, 13, 10, 0, 0).unwrap(),
+            jiff::tz::TimeZone::UTC
+                .to_timestamp(jiff::civil::date(2026, 11, 13).at(10, 0, 0, 0))
+                .unwrap(),
         ),
     };
     let mut bytes = Vec::new();

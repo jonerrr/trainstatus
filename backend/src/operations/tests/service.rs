@@ -11,11 +11,11 @@ use super::super::{
 };
 use super::*;
 use crate::network::index::{IndexedRoute, NetworkRevision};
-use chrono::TimeZone;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
-fn at(seconds: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(1_780_000_000 + seconds, 0).unwrap()
+fn at(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_second(1_780_000_000 + seconds).unwrap()
 }
 
 fn trip(route_id: &str, vehicle_id: &str) -> TripRun {
@@ -28,7 +28,7 @@ fn trip(route_id: &str, vehicle_id: &str) -> TripRun {
         direction: 1,
         created_at: at(0),
         updated_at: at(0),
-        partition_date: at(0).date_naive(),
+        partition_date: at(0).to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::MtaBus(MtaBusData {
             deviation: Some(90),
         }),
@@ -68,7 +68,7 @@ fn revision(route_ids: &[&str]) -> Arc<NetworkRevision> {
     Arc::new(NetworkRevision {
         source: Source::MtaBus,
         revision_id: uuid::Uuid::nil(),
-        imported_at: chrono::DateTime::UNIX_EPOCH,
+        imported_at: Timestamp::UNIX_EPOCH,
         catalog: None,
         routes: route_ids
             .iter()
@@ -109,7 +109,7 @@ fn live_case() -> Case {
     ];
     let persisted = Arc::new(SourceSnapshot {
         source: Source::MtaBus,
-        committed_at: chrono::Utc::now(),
+        committed_at: jiff::Timestamp::now(),
         trips: vec![linked.clone(), vehicle_only.clone()],
         stop_times,
         positions: vec![
@@ -172,8 +172,8 @@ fn requested_routes_contain_ordered_visits_status_and_explicit_empty_routes() {
     assert_eq!(
         route["trips"][0]["partition_date"],
         at(0)
-            .with_timezone(&chrono_tz::America::New_York)
-            .date_naive()
+            .to_zoned_datetime(Source::MtaBus.timezone())
+            .date()
             .to_string()
     );
     assert_eq!(route["trips"][0]["vehicle_id"], "bus-1");

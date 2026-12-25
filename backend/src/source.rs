@@ -1,3 +1,4 @@
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr, time::Duration};
 use utoipa::ToSchema;
@@ -27,6 +28,13 @@ impl Source {
     pub const ALL: [Self; 3] = [Self::MtaSubway, Self::MtaBus, Self::NjtBus];
     pub const REALTIME_INTERVAL: Duration = Duration::from_secs(30);
     pub const ALERTS_INTERVAL: Duration = Duration::from_secs(60);
+
+    pub fn timezone(self) -> TimeZone {
+        let name = match self {
+            Self::MtaSubway | Self::MtaBus | Self::NjtBus => "America/New_York",
+        };
+        TimeZone::get(name).expect("bundled IANA timezone")
+    }
 
     pub const fn static_refresh_interval(self) -> Duration {
         let days = match self {

@@ -15,7 +15,7 @@ use crate::storage::store::Storage;
 use crate::storage::sync::create_dir_durable;
 use crate::utils::clock::Clock;
 use bytes::Bytes;
-use chrono::{DateTime, Datelike, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ fn alert_content_weight(content: &AlertContent) -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AlertKey {
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     original_id: String,
 }
 
@@ -75,10 +75,10 @@ struct PersistedAlert {
     id: AlertId,
     source: Source,
     original_id: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
     #[serde(default)]
-    recorded_at: DateTime<Utc>,
+    recorded_at: Timestamp,
     data: AlertData,
     translations: Vec<AlertTranslation>,
     active_periods: Vec<ActivePeriod>,
@@ -91,7 +91,7 @@ struct AlertContent {
     id: AlertId,
     source: Source,
     original_id: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     data: AlertData,
     translations: Vec<AlertTranslation>,
     active_periods: Vec<ActivePeriod>,
@@ -103,7 +103,7 @@ struct AlertContentRef<'a> {
     id: AlertId,
     source: Source,
     original_id: &'a str,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     data: &'a AlertData,
     translations: &'a [AlertTranslation],
     active_periods: &'a [ActivePeriod],
@@ -131,8 +131,8 @@ struct HeadIndexEntry {
     record_path: RecordRef,
     content_hash: ContentId,
     bucket: String,
-    updated_at: DateTime<Utc>,
-    recorded_at: DateTime<Utc>,
+    updated_at: Timestamp,
+    recorded_at: Timestamp,
     periods: Vec<ActivePeriod>,
     #[serde(default)]
     inferred_presence: Vec<InferredPresenceWindow>,
@@ -143,8 +143,8 @@ struct BucketDescriptor {
     bucket: String,
     page_path: String,
     record_paths: Vec<RecordRef>,
-    earliest_start: DateTime<Utc>,
-    max_end: Option<DateTime<Utc>>,
+    earliest_start: Timestamp,
+    max_end: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,8 +166,8 @@ struct CurrentAlertRef {
     record_path: RecordRef,
     content_hash: ContentId,
     id: AlertId,
-    updated_at: DateTime<Utc>,
-    recorded_at: DateTime<Utc>,
+    updated_at: Timestamp,
+    recorded_at: Timestamp,
     periods: Vec<ActivePeriod>,
     #[serde(default)]
     inferred_presence: Vec<InferredPresenceWindow>,
@@ -323,7 +323,7 @@ impl Alerts {
     pub async fn get_all(
         &self,
         source: Source,
-        at: Option<DateTime<Utc>>,
+        at: Option<Timestamp>,
     ) -> anyhow::Result<Vec<Alert>> {
         if let Some(at) = at {
             let guard = self.manifest.read().await;
@@ -380,7 +380,7 @@ impl Alerts {
         &self,
         manifest: &Arc<AlertsManifest>,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Vec<Alert>> {
         if !manifest.sources.contains_key(&source) {
             return Ok(Vec::new());
@@ -412,7 +412,7 @@ impl Alerts {
         &self,
         manifest: &Arc<AlertsManifest>,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<Vec<Alert>> {
         if !manifest.sources.contains_key(&source) {
             return Ok(Vec::new());
@@ -595,8 +595,8 @@ fn alert_from_persisted(persisted: &PersistedAlert) -> Alert {
 
 fn alert_from_content(
     content: &AlertContent,
-    updated_at: DateTime<Utc>,
-    recorded_at: DateTime<Utc>,
+    updated_at: Timestamp,
+    recorded_at: Timestamp,
 ) -> Alert {
     Alert {
         details: super::types::AlertDetails {
@@ -649,10 +649,11 @@ fn rel_path(root: &Path, absolute: &Path) -> anyhow::Result<String> {
 /// inferred `first_seen`); declared periods use earliest `start_time`.
 fn period_bucket(
     periods: &[ActivePeriod],
-    anchor: DateTime<Utc>,
-) -> anyhow::Result<(String, DateTime<Utc>, Option<DateTime<Utc>>)> {
+    anchor: Timestamp,
+) -> anyhow::Result<(String, Timestamp, Option<Timestamp>)> {
     if periods.is_empty() {
-        let bucket = format!("{:04}-{:02}", anchor.year(), anchor.month());
+        let anchor_utc = anchor.to_zoned_datetime(TimeZone::UTC);
+        let bucket = format!("{:04}-{:02}", anchor_utc.year(), anchor_utc.month());
         return Ok((bucket, anchor, None));
     }
     let earliest_start = periods
@@ -665,11 +666,12 @@ fn period_bucket(
     } else {
         periods.iter().filter_map(|period| period.end_time).max()
     };
-    let bucket = format!("{:04}-{:02}", earliest_start.year(), earliest_start.month());
+    let earliest_utc = earliest_start.to_zoned_datetime(TimeZone::UTC);
+    let bucket = format!("{:04}-{:02}", earliest_utc.year(), earliest_utc.month());
     Ok((bucket, earliest_start, max_end))
 }
 
-fn relevant_buckets(index: &SourceHeadIndex, at: DateTime<Utc>) -> Vec<&BucketDescriptor> {
+fn relevant_buckets(index: &SourceHeadIndex, at: Timestamp) -> Vec<&BucketDescriptor> {
     index
         .buckets
         .iter()
@@ -750,7 +752,7 @@ fn materialize_current_live(
     manifest: &AlertsManifest,
     source: Source,
     persisted: &[PersistedAlert],
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> Vec<Alert> {
     let Some(publication) = manifest.sources.get(&source) else {
         return Vec::new();
@@ -798,13 +800,13 @@ fn uses_inferred_presence(periods: &[ActivePeriod]) -> bool {
     periods.is_empty()
 }
 
-fn active_at_inferred(windows: &[InferredPresenceWindow], at: DateTime<Utc>) -> bool {
+fn active_at_inferred(windows: &[InferredPresenceWindow], at: Timestamp) -> bool {
     windows
         .iter()
         .any(|window| window.first_seen <= at && window.ended_at.is_none_or(|end| at < end))
 }
 
-fn membership_active_at(reference: &CurrentAlertRef, at: DateTime<Utc>) -> bool {
+fn membership_active_at(reference: &CurrentAlertRef, at: Timestamp) -> bool {
     if uses_inferred_presence(&reference.periods) {
         active_at_inferred(&reference.inferred_presence, at)
     } else {
@@ -812,7 +814,7 @@ fn membership_active_at(reference: &CurrentAlertRef, at: DateTime<Utc>) -> bool 
     }
 }
 
-fn membership_active_at_entry(_key: &AlertKey, entry: &HeadIndexEntry, at: DateTime<Utc>) -> bool {
+fn membership_active_at_entry(_key: &AlertKey, entry: &HeadIndexEntry, at: Timestamp) -> bool {
     if uses_inferred_presence(&entry.periods) {
         active_at_inferred(&entry.inferred_presence, at)
     } else {
@@ -820,7 +822,7 @@ fn membership_active_at_entry(_key: &AlertKey, entry: &HeadIndexEntry, at: DateT
     }
 }
 
-fn active_at_declared(periods: &[ActivePeriod], at: DateTime<Utc>) -> bool {
+fn active_at_declared(periods: &[ActivePeriod], at: Timestamp) -> bool {
     periods
         .iter()
         .any(|period| period.start_time <= at && period.end_time.is_none_or(|end| end >= at))
@@ -828,7 +830,7 @@ fn active_at_declared(periods: &[ActivePeriod], at: DateTime<Utc>) -> bool {
 
 fn extend_inferred_presence(
     previous: &[InferredPresenceWindow],
-    recorded_at: DateTime<Utc>,
+    recorded_at: Timestamp,
 ) -> Vec<InferredPresenceWindow> {
     let mut windows = previous.to_vec();
     if let Some(open) = windows.iter_mut().find(|window| window.ended_at.is_none()) {
@@ -845,7 +847,7 @@ fn extend_inferred_presence(
 
 fn close_inferred_presence(
     previous: &[InferredPresenceWindow],
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Vec<InferredPresenceWindow> {
     let mut windows = previous.to_vec();
     if let Some(open) = windows.iter_mut().find(|window| window.ended_at.is_none()) {
@@ -854,7 +856,7 @@ fn close_inferred_presence(
     windows
 }
 
-fn initial_inferred_presence(recorded_at: DateTime<Utc>) -> Vec<InferredPresenceWindow> {
+fn initial_inferred_presence(recorded_at: Timestamp) -> Vec<InferredPresenceWindow> {
     vec![InferredPresenceWindow {
         first_seen: recorded_at,
         last_seen: recorded_at,
@@ -862,7 +864,7 @@ fn initial_inferred_presence(recorded_at: DateTime<Utc>) -> Vec<InferredPresence
     }]
 }
 
-fn entry_index_anchor(key: &AlertKey, entry: &HeadIndexEntry) -> DateTime<Utc> {
+fn entry_index_anchor(key: &AlertKey, entry: &HeadIndexEntry) -> Timestamp {
     if uses_inferred_presence(&entry.periods) {
         entry
             .inferred_presence
@@ -947,7 +949,7 @@ fn source_needs_publish(
         );
     };
 
-    let mut next: HashMap<AlertKey, (ContentId, DateTime<Utc>)> = HashMap::new();
+    let mut next: HashMap<AlertKey, (ContentId, Timestamp)> = HashMap::new();
     for alert in persisted {
         let key = AlertKey {
             created_at: alert.created_at,
@@ -1116,7 +1118,7 @@ fn prepare_closed_presence(
     previous: &AlertsManifest,
     source: Source,
     alerts: &[CurrentAlertRef],
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Vec<(AlertKey, Vec<InferredPresenceWindow>)> {
     let present: HashSet<&AlertKey> = alerts.iter().map(|alert| &alert.key).collect();
     previous
@@ -1388,9 +1390,9 @@ fn publish_manifest(
     })
 }
 
-fn bucket_bounds(page: &HeadBucketPage) -> anyhow::Result<(DateTime<Utc>, Option<DateTime<Utc>>)> {
-    let mut earliest = None::<DateTime<Utc>>;
-    let mut max_end = None::<DateTime<Utc>>;
+fn bucket_bounds(page: &HeadBucketPage) -> anyhow::Result<(Timestamp, Option<Timestamp>)> {
+    let mut earliest = None::<Timestamp>;
+    let mut max_end = None::<Timestamp>;
     let mut open_ended = false;
     for (key, entry) in &page.entries {
         let anchor = entry_index_anchor(key, entry);

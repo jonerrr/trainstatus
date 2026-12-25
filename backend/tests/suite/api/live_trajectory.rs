@@ -16,7 +16,6 @@ use backend::{
     },
     source::Source,
 };
-use chrono::TimeZone;
 use http::StatusCode;
 use std::sync::Arc;
 
@@ -37,7 +36,7 @@ async fn trajectory_live_hot_miss_returns_503_without_ingested_data() {
 async fn trajectory_responses_keep_commit_time_and_support_etag_revalidation() {
     let ctx = TestContext::new();
     let state = app_state(ctx.storage());
-    let committed_at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let committed_at = jiff::Timestamp::from_second(1_780_000_000).unwrap();
     let hot = state
         .trajectories
         .derive(Arc::new(SourceSnapshot {
@@ -121,7 +120,9 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
         geom: Geom::from(line),
     });
 
-    let at = chrono::Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 1, 15).at(12, 0, 0, 0))
+        .unwrap();
     let trip_id = RunId::arbitrary("shape-test");
     let hot = state
         .trajectories
@@ -137,15 +138,15 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
                 direction: 0,
                 created_at: at,
                 updated_at: at,
-                partition_date: at.date_naive(),
+                partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
                 data: TripData::MtaBus(MtaBusData { deviation: None }),
             }],
             stop_times: vec![StopVisit {
                 trip_id,
                 stop_sequence: 1,
                 stop_id: "S1".into(),
-                arrival: at + chrono::Duration::seconds(30),
-                departure: at + chrono::Duration::seconds(30),
+                arrival: at + jiff::SignedDuration::from_secs(30),
+                departure: at + jiff::SignedDuration::from_secs(30),
                 updated_at: at,
                 data: StopTimeData::MtaBus(BusStopTimeData {
                     schedule_relationship: StopScheduleRelationship::Scheduled,

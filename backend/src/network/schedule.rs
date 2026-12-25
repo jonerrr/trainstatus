@@ -1,6 +1,7 @@
-use chrono::{DateTime, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
+
+use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use serde::{Deserialize, Serialize};
 
 use super::artifact::ScheduledTripRecord;
 use super::expansion::gtfs_datetime;
@@ -27,14 +28,14 @@ pub struct TripTemplate {
 #[derive(Debug, Clone)]
 pub struct ScheduledTrip {
     pub template: Arc<TripTemplate>,
-    pub start_date: NaiveDate,
+    pub start_date: Date,
 }
 
 /// A borrowed dated view; absolute times use the GTFS noon-minus-twelve-hours origin.
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduledOccurrence<'a> {
     pub template: &'a TripTemplate,
-    pub start_date: NaiveDate,
+    pub start_date: Date,
 }
 
 impl ScheduledTrip {
@@ -47,16 +48,16 @@ impl ScheduledTrip {
 }
 
 impl ScheduledOccurrence<'_> {
-    pub fn start_time(&self) -> Option<DateTime<Utc>> {
-        gtfs_datetime(self.start_date, self.template.start_seconds)
+    pub fn start_time(&self, tz: &TimeZone) -> Option<Timestamp> {
+        gtfs_datetime(self.start_date, self.template.start_seconds, tz)
     }
 
-    pub fn arrival(&self, call: &ScheduledStopTime) -> Option<DateTime<Utc>> {
-        gtfs_datetime(self.start_date, call.arrival)
+    pub fn arrival(&self, call: &ScheduledStopTime, tz: &TimeZone) -> Option<Timestamp> {
+        gtfs_datetime(self.start_date, call.arrival, tz)
     }
 
-    pub fn departure(&self, call: &ScheduledStopTime) -> Option<DateTime<Utc>> {
-        gtfs_datetime(self.start_date, call.departure)
+    pub fn departure(&self, call: &ScheduledStopTime, tz: &TimeZone) -> Option<Timestamp> {
+        gtfs_datetime(self.start_date, call.departure, tz)
     }
 }
 
@@ -64,15 +65,15 @@ impl ScheduledOccurrence<'_> {
 #[derive(Debug, Clone)]
 pub struct ScheduledTripEntry {
     pub trip: ScheduledTrip,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
-pub const SCHEDULE_RETENTION: chrono::Duration = chrono::Duration::hours(48);
+pub const SCHEDULE_RETENTION: SignedDuration = SignedDuration::from_hours(48);
 
 pub fn merge_schedules_on_import(
     existing: &[ScheduledTripRecord],
     imported: &[ScheduledTrip],
-    imported_at: DateTime<Utc>,
+    imported_at: Timestamp,
 ) -> Vec<ScheduledTripRecord> {
     let expires_at = imported_at + SCHEDULE_RETENTION;
     let service_dates: HashSet<_> = imported.iter().map(|trip| trip.start_date).collect();

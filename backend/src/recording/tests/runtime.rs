@@ -59,7 +59,7 @@ fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
         done: None,
     };
     let source = Source::MtaSubway;
-    let floor = DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(10);
+    let floor = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(10);
     queue.sources[source.index()].last_at = Some(floor);
     let poll = |kind, completed_at| QueuedAttempt {
         source,
@@ -68,9 +68,9 @@ fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
             session_id: Uuid::nil(),
             mode: CaptureMode::All,
             kind,
-            started_at: DateTime::UNIX_EPOCH,
+            started_at: Timestamp::UNIX_EPOCH,
             completed_at,
-            captured_at: DateTime::UNIX_EPOCH,
+            captured_at: Timestamp::UNIX_EPOCH,
             outcome: AttemptOutcome::Success,
             failure_stage: None,
             failed_input: None,
@@ -84,8 +84,8 @@ fn admission_preserves_completion_time_and_places_loss_between_queued_polls() {
         static_activate: None,
         gap: None,
     };
-    let earlier = floor - chrono::TimeDelta::seconds(2);
-    let later = floor - chrono::TimeDelta::seconds(1);
+    let earlier = floor - jiff::SignedDuration::from_secs(2);
+    let later = floor - jiff::SignedDuration::from_secs(1);
     let (full, admitted) = queue.submit(poll(StreamKind::Alerts, later), later);
     assert!(!full && admitted);
 
@@ -205,7 +205,7 @@ async fn writer_fault_releases_queued_binding_check() {
                 static_activate: None,
                 gap: None,
             },
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(admitted);
         queue.commands.push_back(WriterCommand::CheckBinding {
@@ -239,7 +239,7 @@ async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
     assert!(runtime.is_active());
 
     let rev_id = Uuid::now_v7();
-    let imported_at = Utc::now();
+    let imported_at = Timestamp::now();
     // Large semi-incompressible payload so static compression takes noticeable work on capture-static.
     let mut big = Vec::with_capacity(4 * 1024 * 1024);
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;

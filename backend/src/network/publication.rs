@@ -14,7 +14,7 @@ use super::retired::{
 use crate::network::types::stop::Stop;
 use crate::source::Source;
 use crate::storage::store::Storage;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,20 +28,20 @@ pub const PUBLICATION_MANIFEST: &str = "publication.trst";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkCurrentPointer {
     pub publication_id: String,
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourcePublicationRef {
     pub relative_dir: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub catalog_etag: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkPublication {
     pub id: String,
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
     pub sources: HashMap<Source, SourcePublicationRef>,
     pub retired_routes: HashMap<Source, HashMap<String, RetiredRoute>>,
     pub retired_stop_chunks: Vec<String>,
@@ -371,7 +371,7 @@ fn write_publication_tree(
         append_retired_shape_chunks(storage_root, prev_shape_ids, retired_delta, retired)?;
     let publication = NetworkPublication {
         id: draft_id,
-        published_at: Utc::now(),
+        published_at: Timestamp::now(),
         sources: refs,
         retired_routes: retired.routes.clone(),
         retired_stop_chunks,

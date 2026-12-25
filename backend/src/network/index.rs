@@ -11,7 +11,7 @@ use super::{
 };
 use crate::geometry::Geom;
 use crate::source::Source;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub struct NetworkRevision {
     pub source: Source,
     /// Per-source import revision identity; preserved across cross-source `with_stops` updates.
     pub revision_id: uuid::Uuid,
-    pub imported_at: DateTime<Utc>,
+    pub imported_at: Timestamp,
     /// Installed by import/restore before publishing; absent on dataset-only revisions.
     pub catalog: Option<Arc<CatalogResponse>>,
     pub routes: Arc<HashMap<String, IndexedRoute>>,
@@ -60,7 +60,7 @@ impl NetworkRevision {
     /// Build a new revision with fresh schedule expiration. Import/restore use
     /// persisted entries instead so earlier service dates keep their own expiry.
     pub fn from_dataset(dataset: &NetworkDataset) -> Self {
-        let expires_at = chrono::Utc::now() + SCHEDULE_RETENTION;
+        let expires_at = jiff::Timestamp::now() + SCHEDULE_RETENTION;
         Self::from_dataset_with_schedules(
             dataset,
             dataset
@@ -131,7 +131,7 @@ impl NetworkRevision {
         Self {
             source: dataset.source,
             revision_id: uuid::Uuid::now_v7(),
-            imported_at: Utc::now(),
+            imported_at: Timestamp::now(),
             catalog: None,
             routes: Arc::new(routes),
             stops: Arc::new(stops),
@@ -190,7 +190,7 @@ impl NetworkRevision {
         &self,
         trip_id: &str,
         service_date: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Option<ScheduledOccurrence<'_>> {
         let entry = self.scheduled_trips.get(trip_id)?.get(service_date)?;
         (entry.expires_at > at).then(|| entry.trip.occurrence())
@@ -257,7 +257,7 @@ impl NetworkRevision {
         Some(Self {
             source,
             revision_id: uuid::Uuid::now_v7(),
-            imported_at: Utc::now(),
+            imported_at: Timestamp::now(),
             catalog: None,
             routes: Arc::new(routes),
             stops: Arc::new(stops),
@@ -290,7 +290,7 @@ fn schedule_index(
         index
             .entry(trip.template.trip_id.clone())
             .or_default()
-            .insert(trip.start_date.format("%Y%m%d").to_string(), entry);
+            .insert(trip.start_date.strftime("%Y%m%d").to_string(), entry);
     }
     index
 }
@@ -299,7 +299,7 @@ fn schedule_index(
 struct NetworkRegistry {
     revisions: HashMap<Source, Arc<NetworkRevision>>,
     retired: RetiredNetworkIndex,
-    source_updated_at: HashMap<Source, DateTime<Utc>>,
+    source_updated_at: HashMap<Source, Timestamp>,
 }
 
 #[derive(Clone)]
@@ -357,7 +357,7 @@ impl NetworkIndex {
             .collect();
     }
 
-    pub fn source_updated_at(&self, source: Source) -> Option<DateTime<Utc>> {
+    pub fn source_updated_at(&self, source: Source) -> Option<Timestamp> {
         self.registry
             .read()
             .unwrap()

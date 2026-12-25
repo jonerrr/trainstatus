@@ -10,7 +10,7 @@ use backend::{
     source::Source,
     storage::codec,
 };
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use super::{TempDir, attempt, body_resp};
@@ -25,8 +25,8 @@ fn export_and_restore_preserves_static_and_payload_blobs_across_midnight() {
     let source = Source::MtaSubway;
     let session = Uuid::now_v7();
     let rev_id = Uuid::now_v7();
-    let before: DateTime<Utc> = "2026-10-06T23:59:00Z".parse().unwrap();
-    let after: DateTime<Utc> = "2026-10-07T00:01:00Z".parse().unwrap();
+    let before: Timestamp = "2026-10-06T23:59:00Z".parse().unwrap();
+    let after: Timestamp = "2026-10-07T00:01:00Z".parse().unwrap();
 
     let mut spool = Spool::open(&src.0, 64 * 1024 * 1024).unwrap();
     let binding = spool
@@ -65,7 +65,7 @@ fn export_and_restore_preserves_static_and_payload_blobs_across_midnight() {
     let mut retry_rec = attempt(
         session,
         StreamKind::Realtime,
-        after + chrono::Duration::seconds(1),
+        after + jiff::SignedDuration::from_secs(1),
         AttemptOutcome::Success,
         Some(rev_id),
         PayloadRef::Blob(payload_digest.clone()),
@@ -74,12 +74,7 @@ fn export_and_restore_preserves_static_and_payload_blobs_across_midnight() {
     spool.append(source, Record::Attempt(retry_rec)).unwrap();
     spool.finish().unwrap();
 
-    daily::export_day(
-        &src.0,
-        NaiveDate::from_ymd_opt(2026, 10, 7).unwrap(),
-        &export_dir,
-    )
-    .unwrap();
+    daily::export_day(&src.0, jiff::civil::date(2026, 10, 7), &export_dir).unwrap();
     daily::restore_days(&[export_dir], &restored_dir).unwrap();
 
     let mut workload = Workload::open(&restored_dir, &[source], Some(after), None).unwrap();
@@ -103,15 +98,15 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
     let source = Source::MtaBus;
     let session = Uuid::now_v7();
     let rev_id = Uuid::now_v7();
-    let start: DateTime<Utc> = "2026-10-07T02:00:00Z".parse().unwrap();
+    let start: Timestamp = "2026-10-07T02:00:00Z".parse().unwrap();
     let mut spool = Spool::open(&root.0, 64 * 1024 * 1024).unwrap();
     spool
         .register_static_at(
             source,
             rev_id,
-            start - TimeDelta::seconds(60),
-            start - TimeDelta::seconds(60),
-            start - TimeDelta::seconds(60),
+            start - SignedDuration::from_secs(60),
+            start - SignedDuration::from_secs(60),
+            start - SignedDuration::from_secs(60),
             &[body_resp("infrastructure", None, b"{}")],
         )
         .unwrap();
@@ -129,7 +124,7 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
                 Record::Attempt(attempt(
                     session,
                     kind,
-                    start + TimeDelta::seconds(offset),
+                    start + SignedDuration::from_secs(offset),
                     outcome,
                     Some(rev_id),
                     PayloadRef::Inline(vec![]),
@@ -147,18 +142,24 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
             &root.0,
             &[source],
             at,
-            TimeDelta::zero(),
-            TimeDelta::minutes(2),
+            SignedDuration::ZERO,
+            SignedDuration::from_mins(2),
         )
     };
     assert!(resolve(Some(start)).is_err());
-    assert_eq!(resolve(None).unwrap().from, start + TimeDelta::seconds(180));
+    assert_eq!(
+        resolve(None).unwrap().from,
+        start + SignedDuration::from_secs(180)
+    );
     assert_eq!(
         segments.into_iter().next().unwrap().index.coverage.report()["gaps"][0]["seconds"],
         180
     );
     fs::write(&index_path, b"damaged cache").unwrap();
-    assert_eq!(resolve(None).unwrap().from, start + TimeDelta::seconds(180));
+    assert_eq!(
+        resolve(None).unwrap().from,
+        start + SignedDuration::from_secs(180)
+    );
     let summary = inspect(&root.0, source, true).unwrap();
     assert_eq!(
         codec::read::<SegmentIndex>(&index_path)
@@ -179,9 +180,9 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
         .register_static_at(
             sub,
             sub_rev,
-            start - TimeDelta::seconds(60),
-            start - TimeDelta::seconds(60),
-            start - TimeDelta::seconds(60),
+            start - SignedDuration::from_secs(60),
+            start - SignedDuration::from_secs(60),
+            start - SignedDuration::from_secs(60),
             &[body_resp("infrastructure", None, b"{}")],
         )
         .unwrap();
@@ -204,7 +205,7 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
             Record::Attempt(attempt(
                 session,
                 StreamKind::Realtime,
-                start + TimeDelta::days(1),
+                start + SignedDuration::from_hours(24),
                 AttemptOutcome::Success,
                 Some(sub_rev),
                 PayloadRef::Inline(vec![]),
@@ -215,12 +216,22 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
     let files = scan_segments(&day_root.0, sub).unwrap();
     fs::write(&files[1].path, b"broken").unwrap();
     let output = day_root.0.join("export");
-    daily::export_day(&day_root.0, start.date_naive(), &output).unwrap();
+    daily::export_day(
+        &day_root.0,
+        start.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+        &output,
+    )
+    .unwrap();
     assert_eq!(inspect(&output, sub, false).unwrap().realtime.successful, 1);
     assert!(
         daily::export_day(
             &day_root.0,
-            start.date_naive().succ_opt().unwrap(),
+            start
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .date()
+                .tomorrow()
+                .ok()
+                .unwrap(),
             &day_root.0.join("bad")
         )
         .is_err()
@@ -235,8 +246,8 @@ fn benchmark_coverage_splits_captured_gaps_and_excludes_failures_mode() {
     let rev = Uuid::now_v7();
     let failures = Uuid::now_v7();
     let all = Uuid::now_v7();
-    let start: DateTime<Utc> = "2026-10-07T00:57:50Z".parse().unwrap();
-    let at = |seconds| start + TimeDelta::seconds(seconds);
+    let start: Timestamp = "2026-10-07T00:57:50Z".parse().unwrap();
+    let at = |seconds| start + SignedDuration::from_secs(seconds);
     spool
         .register_static_at(
             source,
@@ -289,8 +300,8 @@ fn benchmark_coverage_splits_captured_gaps_and_excludes_failures_mode() {
         &dir.0,
         &[source],
         None,
-        TimeDelta::zero(),
-        TimeDelta::minutes(1),
+        SignedDuration::ZERO,
+        SignedDuration::from_mins(1),
     )
     .unwrap();
     assert_eq!(window.from, at(150));

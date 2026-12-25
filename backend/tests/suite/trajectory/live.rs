@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::support;
 use backend::{
@@ -30,7 +30,7 @@ use backend::{
 };
 
 fn fixture() -> SourceSnapshot {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let id = RunId::arbitrary("live-fixture-trip");
     let mut revision = NetworkRevision::from_dataset(&support::mta_bus_dataset());
     let stop_ids = ["504409", "901701"];
@@ -46,7 +46,7 @@ fn fixture() -> SourceSnapshot {
     )]));
     SourceSnapshot {
         source: Source::MtaBus,
-        committed_at: chrono::Utc::now(),
+        committed_at: jiff::Timestamp::now(),
         trips: vec![TripRun {
             id,
             original_id: "test".into(),
@@ -56,7 +56,7 @@ fn fixture() -> SourceSnapshot {
             direction: 0,
             created_at: now,
             updated_at: now,
-            partition_date: support::fixtures::eastern_service_date(now),
+            partition_date: backend::operations::identity::service_date(Source::MtaBus, now),
             data: TripData::MtaBus(MtaBusData { deviation: None }),
         }],
         stop_times: stop_ids
@@ -66,8 +66,8 @@ fn fixture() -> SourceSnapshot {
                 trip_id: id,
                 stop_sequence: i as i32,
                 stop_id: (*stop).into(),
-                arrival: now + Duration::seconds(i as i64 * 180),
-                departure: now + Duration::seconds(i as i64 * 180),
+                arrival: now + SignedDuration::from_secs(i as i64 * 180),
+                departure: now + SignedDuration::from_secs(i as i64 * 180),
                 updated_at: now,
                 data: StopTimeData::MtaBus(BusStopTimeData::default()),
             })
@@ -126,7 +126,7 @@ async fn trajectory_uses_pinned_stop_geometry_and_color() {
         vec![],
         &snapshot.network_revision,
         &cache,
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .unwrap();
@@ -145,7 +145,7 @@ async fn trajectory_uses_pinned_stop_geometry_and_color() {
         vec![],
         &replacement,
         &cache,
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .unwrap();
@@ -197,7 +197,7 @@ async fn gps_reconciles_reachable_previous_state_and_discards_unreachable_backwa
     // the expected position between derivations.
     snapshot.stop_times.clear();
     for position in &mut snapshot.positions {
-        position.updated_at -= Duration::seconds(20);
+        position.updated_at -= SignedDuration::from_secs(20);
     }
     let id = snapshot.trips[0].id;
     let cache = Arc::new(TrajectoryCache::new());
@@ -233,7 +233,7 @@ async fn gps_reconciles_reachable_previous_state_and_discards_unreachable_backwa
 
 #[tokio::test]
 async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut trip = fixture().trips.remove(0);
     trip.route_id = "A".into();
     trip.direction = 1;
@@ -287,8 +287,8 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
             trip_id: trip.id,
             stop_sequence: i as i32,
             stop_id: (*id).into(),
-            arrival: now + Duration::seconds(i as i64 * 180),
-            departure: now + Duration::seconds(i as i64 * 180 + 30),
+            arrival: now + SignedDuration::from_secs(i as i64 * 180),
+            departure: now + SignedDuration::from_secs(i as i64 * 180 + 30),
             updated_at: now,
             data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
                 status: SubwayStopStatus::EnRoute,
@@ -318,7 +318,7 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
     assert_eq!(data.platform_edges, ["pinned-edge"]);
     let snapshot = SourceSnapshot {
         source: Source::MtaSubway,
-        committed_at: chrono::Utc::now(),
+        committed_at: jiff::Timestamp::now(),
         trips: vec![trip],
         stop_times,
         positions: vec![],
@@ -357,7 +357,7 @@ async fn trajectory_disconnected_subway_segments_are_rejected() {
         vec![],
         &revision,
         &TrajectoryCache::new(),
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .err()
@@ -375,7 +375,7 @@ async fn trajectory_bus_uses_one_resolved_whole_route_shape() {
         vec![],
         &snapshot.network_revision,
         &TrajectoryCache::new(),
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .err()
@@ -441,7 +441,7 @@ async fn trajectory_subway_preserves_ordered_segment_junctions_and_gaps() {
         vec![],
         &revision,
         &TrajectoryCache::new(),
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .unwrap();
@@ -495,7 +495,7 @@ async fn trajectory_subway_rejects_unrelated_topological_legs_even_with_shared_c
         vec![],
         &revision,
         &TrajectoryCache::new(),
-        Utc::now(),
+        Timestamp::now(),
     )
     .await;
     assert!(
@@ -511,7 +511,7 @@ async fn captured_subway_trajectories_stay_below_speed_limit_over_ten_minutes() 
         load_manifest_for(&root, Source::MtaSubway, FixtureKind::Realtime, "basic").unwrap();
     let collected =
         build_realtime_from_fixture(read_json_payload(&root, &manifest, "trips").unwrap()).unwrap();
-    let at = chrono::DateTime::from_timestamp(1783352000, 0).unwrap();
+    let at = jiff::Timestamp::from_second(1783352000).unwrap();
     let revision = NetworkRevision::from_dataset(&support::mta_subway_dataset());
     let cache = TrajectoryCache::new();
     let engine = TrajectoryCalculator::new();
@@ -530,7 +530,7 @@ async fn captured_subway_trajectories_stay_below_speed_limit_over_ten_minutes() 
         };
         let motion = &computed.trajectory.motion;
         for frame in 0..18_000 {
-            let time = at.timestamp() as f64 + frame as f64 / 30.0;
+            let time = at.as_second() as f64 + frame as f64 / 30.0;
             let index = motion
                 .partition_point(|p| p.t1 <= time)
                 .min(motion.len() - 1);

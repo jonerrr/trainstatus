@@ -22,7 +22,7 @@ impl Drop for TestRoot {
     }
 }
 
-fn at(value: &str) -> DateTime<Utc> {
+fn at(value: &str) -> Timestamp {
     value.parse().unwrap()
 }
 fn alert(id: &str, start: &str, end: Option<&str>) -> AlertDetails {

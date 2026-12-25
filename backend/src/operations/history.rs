@@ -9,23 +9,23 @@ use super::{
 use crate::network::index::IndexedStop;
 use crate::network::shape_index::ShapeIndex;
 use crate::source::Source;
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Recorded coordinates have no vehicle status or provider payload.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GpsSample {
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub observed_at: Timestamp,
     pub point: geo::Point<f64>,
 }
 
 /// Full historical vehicle observation sample retained per run.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObservationSample {
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub observed_at: Timestamp,
     pub point: Option<geo::Point<f64>>,
     pub vehicle_id: String,
     pub stop_id: Option<String>,
@@ -80,7 +80,7 @@ impl History {
     pub async fn load(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
         route_ids: Option<&[String]>,
     ) -> anyhow::Result<RetainedService> {
         self.owner.load_service(source, at, route_ids).await
@@ -89,7 +89,7 @@ impl History {
     pub async fn load_trajectories(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> anyhow::Result<RetainedTrajectories> {
         self.owner.load_trajectories(source, at).await
     }
@@ -99,9 +99,9 @@ impl History {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        partition_date: Date,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         self.owner
             .load_run_samples(source, run_id, partition_date, start, end)
@@ -113,7 +113,7 @@ impl History {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
+        partition_date: Date,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         self.owner
             .load_all_run_samples(source, run_id, partition_date)

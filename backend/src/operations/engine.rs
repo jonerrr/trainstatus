@@ -237,7 +237,7 @@ pub async fn trajectory_worker<F, Fut>(
         let Some(snapshot) = snapshot else {
             continue;
         };
-        let committed_at = snapshot.committed_at.timestamp_micros();
+        let committed_at = snapshot.committed_at.as_microsecond();
         let _ = operation(source, Operation::TrajectoryRefresh, async {
             Span::current().record("trainstatus.snapshot.committed_at", committed_at);
             match derive(snapshot).await {

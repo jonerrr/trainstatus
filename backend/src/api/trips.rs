@@ -3,8 +3,8 @@ use axum::{
     extract::{Path, Query, State},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, NaiveDate, Utc};
 use http::header;
+use jiff::{Timestamp, civil::Date};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
@@ -16,22 +16,23 @@ use crate::source::Source;
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TripSamplesQuery {
-    /// Eastern service partition date (`YYYY-MM-DD`) returned by `ServiceTrip.partition_date`.
-    pub partition_date: NaiveDate,
+    /// Agency-local service partition date (`YYYY-MM-DD`) returned by `ServiceTrip.partition_date`.
+    #[param(value_type = String, format = Date)]
+    pub partition_date: Date,
     /// Optional inclusive window start in Unix seconds. Must be paired with `end`.
     #[serde(
         default,
-        deserialize_with = "chrono::serde::ts_seconds_option::deserialize"
+        deserialize_with = "jiff::fmt::serde::timestamp::second::optional::deserialize"
     )]
     #[param(value_type = Option<i64>)]
-    pub start: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
     /// Optional inclusive window end in Unix seconds. Must be paired with `start`.
     #[serde(
         default,
-        deserialize_with = "chrono::serde::ts_seconds_option::deserialize"
+        deserialize_with = "jiff::fmt::serde::timestamp::second::optional::deserialize"
     )]
     #[param(value_type = Option<i64>)]
-    pub end: Option<DateTime<Utc>>,
+    pub end: Option<Timestamp>,
 }
 
 #[utoipa::path(
@@ -39,7 +40,7 @@ pub struct TripSamplesQuery {
     path = "/trips/{source}/{run_id}/samples",
     tag = "REALTIME",
     summary = "Get retained vehicle samples for a run",
-    description = "Returns full-resolution retained vehicle telemetry and GPS observations for a single scheduled run on its Eastern `partition_date`, ordered chronologically. Supply both `start` and `end` Unix timestamps to bound the sample window, or omit both to load every retained sample for the run.",
+    description = "Returns full-resolution retained vehicle telemetry and GPS observations for a single scheduled run on its agency-local `partition_date`, ordered chronologically. Supply both `start` and `end` Unix timestamps to bound the sample window, or omit both to load every retained sample for the run.",
     params(
         ("source" = Source, Path, description = "Data source"),
         ("run_id" = RunId, Path, description = "64-character hex RunId"),

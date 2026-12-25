@@ -1,6 +1,6 @@
 // Matched geometry inputs for output contracts. Adapter normalization has separate coverage.
 
-use chrono::Duration;
+use jiff::SignedDuration;
 
 use backend::{
     geometry::Geom,
@@ -102,8 +102,8 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 trip_id: id,
                 stop_sequence: i as i32,
                 stop_id: stop_id.clone(),
-                arrival: now + Duration::seconds(30 + i as i64 * 180),
-                departure: now + Duration::seconds(40 + i as i64 * 180),
+                arrival: now + SignedDuration::from_secs(30 + i as i64 * 180),
+                departure: now + SignedDuration::from_secs(40 + i as i64 * 180),
                 updated_at: now,
                 data: stop_data.clone(),
             }
@@ -118,7 +118,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
         direction: 1,
         created_at: now,
         updated_at: now,
-        partition_date: super::fixtures::eastern_service_date(now),
+        partition_date: backend::operations::identity::service_date(source, now),
         data: trip_data,
     };
     (

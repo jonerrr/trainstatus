@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::operations::identity::AlertId;
 use crate::source::Source;
 
-pub fn resolve_alert_id(source: Source, original_id: &str, created_at: DateTime<Utc>) -> AlertId {
+pub fn resolve_alert_id(source: Source, original_id: &str, created_at: Timestamp) -> AlertId {
     AlertId::new(source, original_id, created_at)
 }
 
@@ -14,9 +14,9 @@ pub fn resolve_alert_id(source: Source, original_id: &str, created_at: DateTime<
 pub struct AlertDetails {
     pub id: AlertId,
     pub original_id: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub recorded_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub recorded_at: Timestamp,
     pub translations: Vec<AlertTranslation>,
     pub active_periods: Vec<ActivePeriod>,
     pub entities: Vec<AffectedEntity>,
@@ -130,8 +130,8 @@ pub enum AlertData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivePeriod {
-    pub start_time: DateTime<Utc>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Timestamp,
+    pub end_time: Option<Timestamp>,
 }
 
 /// Feed-presence history for alerts with no provider-declared `active_period` windows.
@@ -141,9 +141,9 @@ pub struct ActivePeriod {
 /// successful membership snapshot for its source. A reappearance after absence starts a new window.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InferredPresenceWindow {
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
+    pub ended_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

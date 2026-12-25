@@ -1,18 +1,18 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_GAP: TimeDelta = TimeDelta::minutes(2);
+pub const MAX_GAP: SignedDuration = SignedDuration::from_mins(2);
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Coverage {
-    pub spans: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    pub spans: Vec<(Timestamp, Timestamp)>,
     first_session: Option<uuid::Uuid>,
     last_session: Option<uuid::Uuid>,
     has_break: bool,
 }
 
 impl Coverage {
-    pub fn observe(&mut self, at: DateTime<Utc>, session: uuid::Uuid) {
+    pub fn observe(&mut self, at: Timestamp, session: uuid::Uuid) {
         if self.last_session == Some(session)
             && let Some((_, end)) = self.spans.last_mut()
             && at - *end <= MAX_GAP
@@ -89,12 +89,12 @@ impl Coverage {
             .map(|pair| {
                 let from = pair[0].1;
                 let to = pair[1].0;
-                serde_json::json!({"from": from, "to": to, "seconds": (to - from).num_seconds()})
+                serde_json::json!({"from": from, "to": to, "seconds": (to - from).as_secs()})
             })
             .collect();
         serde_json::json!({
             "longest": longest,
-            "longest_seconds": longest.map(|(a, b)| (*b - *a).num_seconds()),
+            "longest_seconds": longest.map(|(a, b)| (*b - *a).as_secs()),
             "gaps": gaps,
         })
     }

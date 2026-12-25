@@ -4,7 +4,7 @@ use crate::operations::{
     types::position::SampleData,
 };
 use crate::source::Source;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -20,7 +20,7 @@ impl RunSamples {
     pub fn new(
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
+        partition_date: Date,
         samples: Vec<ObservationSample>,
     ) -> Self {
         Self {
@@ -52,7 +52,7 @@ pub struct ApiObservationSample {
 impl From<ObservationSample> for ApiObservationSample {
     fn from(sample: ObservationSample) -> Self {
         Self {
-            observed_at: sample.observed_at.timestamp(),
+            observed_at: sample.observed_at.as_second(),
             lat: sample.point.map(|point| super::round_e7(point.y())),
             lon: sample.point.map(|point| super::round_e7(point.x())),
             vehicle_id: sample.vehicle_id,

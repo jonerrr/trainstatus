@@ -12,7 +12,7 @@ use super::{
     },
 };
 use crate::source::Source;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,7 +22,7 @@ pub const MANIFEST_NAME: &str = "manifest.trst";
 #[derive(Debug, Clone)]
 pub struct ScheduledTripRecord {
     pub trip: ScheduledTrip,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// In-memory aggregate for publishing an imported source.
@@ -30,7 +30,7 @@ pub struct ScheduledTripRecord {
 pub struct NetworkBundle {
     pub source: Source,
     pub revision_id: uuid::Uuid,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub routes: Vec<Route>,
     pub stops: Vec<Stop>,
     pub route_stops: Vec<RouteStop>,
@@ -46,7 +46,7 @@ pub struct NetworkBundle {
 pub struct NetworkManifest {
     pub source: Source,
     pub revision_id: uuid::Uuid,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub trip_patterns: Vec<String>,
     pub stop_remap: Vec<String>,
     pub catalog_etag: String,
@@ -93,8 +93,8 @@ pub struct ShapeRecord {
 #[derive(Serialize, Deserialize)]
 struct ScheduleOccurrence {
     template: u32,
-    start_date: chrono::NaiveDate,
-    expires_at: DateTime<Utc>,
+    start_date: jiff::civil::Date,
+    expires_at: Timestamp,
 }
 
 pub fn read_schedules(

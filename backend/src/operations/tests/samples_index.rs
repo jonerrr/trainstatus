@@ -8,8 +8,8 @@ use crate::operations::{
     },
 };
 
-fn instant(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+fn instant(seconds: i64) -> Timestamp {
+    Timestamp::from_second(1_700_000_000 + seconds).unwrap()
 }
 
 fn njt_sample(seconds: i64) -> RunSample<NjtBus> {
@@ -130,10 +130,10 @@ fn recent_anchor_does_not_read_an_unrelated_corrupt_history_subtree() {
     let last_pt = njt_sample(20_000 + PAGE_SAMPLES as i64 - 1).point.unwrap();
     assert_eq!(anchor.point, last_pt.to_point());
     let before = reader
-        .latest_anchor(&series, at - chrono::Duration::microseconds(1))
+        .latest_anchor(&series, at - jiff::SignedDuration::from_micros(1))
         .unwrap()
         .unwrap();
-    assert_eq!(before.observed_at, at - chrono::Duration::seconds(1));
+    assert_eq!(before.observed_at, at - jiff::SignedDuration::from_secs(1));
     assert!(reader.latest_anchor(&series, instant(10)).is_err());
 }
 
@@ -265,7 +265,7 @@ fn columnar_roundtrip_preserves_lossless_telemetry_for_all_sources() {
     let bus_inputs: Vec<_> = (0..260)
         .map(|i| {
             let us = if i % 7 == 0 { 123_456 } else { 0 };
-            let observed_at = DateTime::from_timestamp(1_700_000_000 + i * 15, us * 1000).unwrap();
+            let observed_at = Timestamp::new(1_700_000_000 + i * 15, us * 1000).unwrap();
             let point = (i % 5 != 0).then(|| {
                 PointE7::from_degrees(
                     -73.987654321 + i as f64 * 0.000137,
@@ -459,7 +459,7 @@ fn latest_anchor_skips_unlocated_samples_and_respects_five_minute_window() {
 fn corrupt_columnar_page_fails_closed() {
     let context = TempStore::new();
     let store = SampleStore::from_blocks(context.blocks.clone());
-    let t0 = instant(0).timestamp_micros();
+    let t0 = instant(0).as_microsecond();
     let page_meta = |last_us, record| SamplePage {
         first_us: t0,
         last_us,
@@ -489,7 +489,7 @@ fn corrupt_columnar_page_fails_closed() {
     let r1 = context.blocks.write(&[bad_rle]).unwrap().pop().unwrap();
     assert!(
         store
-            .read_full_page::<NjtBus>(&page_meta(instant(1).timestamp_micros(), r1))
+            .read_full_page::<NjtBus>(&page_meta(instant(1).as_microsecond(), r1))
             .is_err()
     );
 

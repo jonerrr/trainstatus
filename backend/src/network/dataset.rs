@@ -17,7 +17,7 @@ pub struct NetworkDataset {
     pub stops: Vec<Stop>,
     pub route_stops: Vec<RouteStop>,
     pub shapes: Vec<Shape>,
-    pub schedule_expanded_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub schedule_expanded_at: Option<jiff::Timestamp>,
     pub scheduled_trips: Vec<ScheduledTrip>,
     pub trip_patterns: std::collections::HashMap<String, TripPattern>,
     pub stop_remap: std::collections::HashMap<String, String>,

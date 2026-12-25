@@ -37,7 +37,7 @@ pub async fn collect(inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<Networ
     // remap used to rewrite route_stops, cached trips, and realtime feeds.
     let (stops, stop_remap) = collapse_stops(&gtfs);
     let expanded_at = clock.now();
-    let scheduled_trips = expand_gtfs(&gtfs, expanded_at, |template| {
+    let scheduled_trips = expand_gtfs(&gtfs, expanded_at, &Source::NjtBus.timezone(), |template| {
         prepare_schedule_template(template, &stop_remap);
     });
 

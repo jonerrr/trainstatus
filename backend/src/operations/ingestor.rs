@@ -11,7 +11,7 @@ use crate::network::index::{NetworkIndex, NetworkRevision};
 use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -38,7 +38,7 @@ pub struct IngestionChanges {
 /// added to this snapshot. The pinned revision also drives trajectory derivation.
 pub struct SourceSnapshot {
     pub source: Source,
-    pub committed_at: DateTime<Utc>,
+    pub committed_at: Timestamp,
     pub trips: Vec<TripRun>,
     pub stop_times: Vec<StopVisit>,
     pub positions: Vec<VehicleObservation>,

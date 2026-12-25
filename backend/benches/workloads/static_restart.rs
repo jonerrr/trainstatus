@@ -13,8 +13,8 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
-use chrono::{DateTime, Duration};
 use gtfs_structures::{Gtfs, GtfsReader};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, time::Instant};
 
@@ -23,9 +23,9 @@ fn rss_kib() -> u64 {
 }
 
 fn shift_service_dates(dataset: &mut NetworkDataset, days: i64) {
-    let offset = Duration::days(days);
+    let offset = jiff::ToSpan::days(days);
     for trip in &mut dataset.scheduled_trips {
-        trip.start_date += offset;
+        trip.start_date = trip.start_date.checked_add(offset).expect("valid date");
     }
 }
 
@@ -40,10 +40,11 @@ pub async fn run() -> Result<Value> {
     let features: Vec<PatternFeature> =
         serde_json::from_slice(&fs::read(root.join("operating_patterns.json"))?)?;
     let mut dataset = build_static_dataset_from_patterns(&gtfs, features).dataset;
-    let captured_at = DateTime::from_timestamp(1_791_340_688, 0).context("capture timestamp")?;
-    dataset.scheduled_trips = expand_gtfs(&gtfs, captured_at, |template| {
-        prepare_schedule_template(template, &dataset.stop_remap);
-    });
+    let captured_at = Timestamp::from_second(1_791_340_688).context("capture timestamp")?;
+    dataset.scheduled_trips =
+        expand_gtfs(&gtfs, captured_at, &Source::NjtBus.timezone(), |template| {
+            prepare_schedule_template(template, &dataset.stop_remap);
+        });
     let expanded = dataset.scheduled_trips.len();
     ensure!(
         expanded > 0,

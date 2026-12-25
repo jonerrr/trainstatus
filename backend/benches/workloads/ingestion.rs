@@ -7,7 +7,7 @@ use backend::{
     fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
     operations::{
-        identity::{RunId, RunRef, eastern_service_date},
+        identity::{RunId, RunRef, service_date},
         source::CollectedSnapshot,
         types::position::{MtaBusPositionData, PositionData, VehicleObservation},
     },
@@ -65,7 +65,7 @@ pub async fn run() -> Result<Value> {
     let mut warmup_trip = template.0.clone();
     warmup_trip.id = RunId::arbitrary("bench-warmup");
     warmup_trip.original_id = "bench-warmup-trip".into();
-    warmup_trip.partition_date = eastern_service_date(warmup_trip.created_at);
+    warmup_trip.partition_date = service_date(Source::MtaBus, warmup_trip.created_at);
     let warmup_stops = template
         .1
         .iter()
@@ -96,7 +96,7 @@ pub async fn run() -> Result<Value> {
         trip.id = RunId::arbitrary(&format!("bench-{n}"));
         trip.original_id = format!("bench-trip-{n}");
         trip.vehicle_id = format!("bench-veh-{n}");
-        trip.partition_date = eastern_service_date(trip.created_at);
+        trip.partition_date = service_date(Source::MtaBus, trip.created_at);
         let stops = template
             .1
             .iter()

@@ -58,15 +58,16 @@ async fn static_controller_initializes_empty_index_from_storage() {
 }
 
 fn restart_schedule() -> backend::network::schedule::ScheduledTrip {
-    let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
-    let origin = backend::network::expansion::gtfs_datetime(date, 0).unwrap();
+    let date = jiff::civil::date(2026, 5, 28);
+    let origin =
+        backend::network::expansion::gtfs_datetime(date, 0, &Source::NjtBus.timezone()).unwrap();
     backend::network::schedule::ScheduledTrip {
         template: Arc::new(backend::network::schedule::TripTemplate {
             trip_id: "restart-trip".into(),
             route_id: "87".into(),
             headsign: "Recovered terminal".into(),
             direction_id: 1,
-            start_seconds: u32::try_from((crate::support::fixed_time() - origin).num_seconds())
+            start_seconds: u32::try_from((crate::support::fixed_time() - origin).as_secs())
                 .unwrap(),
             stop_times: vec![],
         }),

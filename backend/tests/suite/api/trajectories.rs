@@ -18,7 +18,7 @@ async fn assert_trajectory(source: Source, expected_units: usize) {
     let response = server
         .get(&format!(
             "/trajectories/{source}?at={}",
-            fixed_time().timestamp()
+            fixed_time().as_second()
         ))
         .await;
     response.assert_status_ok();

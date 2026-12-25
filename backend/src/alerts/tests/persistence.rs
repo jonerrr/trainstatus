@@ -8,15 +8,15 @@ use crate::network::index::NetworkIndex;
 use crate::operations::identity::AlertId;
 use crate::source::Source;
 use crate::utils::clock::Clock;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 fn open_alerts(dir: &TestDir) -> Alerts {
     Alerts::new(dir.storage(), NetworkIndex::new(), Clock::System).expect("open alerts")
 }
 
 async fn seed(store: &Alerts) -> AlertDetails {
-    let now = Utc::now();
-    let created_at = now - chrono::Duration::hours(1);
+    let now = Timestamp::now();
+    let created_at = now - SignedDuration::from_hours(1);
     let mut alert = AlertDetails {
         id: resolve_alert_id(Source::NjtBus, "cache-test", created_at),
         original_id: "cache-test".into(),
@@ -80,7 +80,7 @@ async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_decla
     let mut obsolete = alert.translations[0].clone();
     obsolete.language = "es".into();
     let future_period = ActivePeriod {
-        start_time: alert.created_at + chrono::Duration::days(3),
+        start_time: alert.created_at + SignedDuration::from_hours(72),
         end_time: None,
     };
     let original = alert.clone();
@@ -111,7 +111,7 @@ async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_decla
     let historical = owner
         .get_all(
             Source::NjtBus,
-            Some(original.recorded_at + chrono::Duration::days(2)),
+            Some(original.recorded_at + SignedDuration::from_hours(48)),
         )
         .await
         .unwrap();
@@ -120,8 +120,8 @@ async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_decla
 
 fn empty_period_alert(
     original_id: &str,
-    created_at: DateTime<Utc>,
-    recorded_at: DateTime<Utc>,
+    created_at: Timestamp,
+    recorded_at: Timestamp,
     text: &str,
 ) -> AlertDetails {
     AlertDetails {
@@ -145,10 +145,8 @@ fn empty_period_alert(
 async fn inferred_presence_reappearance_opens_new_window() {
     let dir = TestDir::new();
     let store = open_alerts(&dir);
-    let first_seen = DateTime::parse_from_rfc3339("2025-02-03T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let created_at = first_seen - chrono::Duration::hours(1);
+    let first_seen: Timestamp = "2025-02-03T12:00:00Z".parse().unwrap();
+    let created_at = first_seen - SignedDuration::from_hours(1);
     let alert = empty_period_alert("presence", created_at, first_seen, "Round one");
     store
         .save_all(AlertCollection::NjtBus(vec![alert.clone()]))
@@ -158,7 +156,7 @@ async fn inferred_presence_reappearance_opens_new_window() {
         .save_all(AlertCollection::NjtBus(vec![]))
         .await
         .unwrap();
-    let gap = Utc::now();
+    let gap = Timestamp::now();
     assert!(
         store
             .get_all(Source::NjtBus, Some(gap))
@@ -166,7 +164,7 @@ async fn inferred_presence_reappearance_opens_new_window() {
             .unwrap()
             .is_empty()
     );
-    let second_seen = Utc::now();
+    let second_seen = Timestamp::now();
     let mut again = alert;
     again.recorded_at = second_seen;
     again.updated_at = second_seen;
@@ -208,10 +206,8 @@ async fn inferred_presence_reappearance_opens_new_window() {
 async fn inferred_presence_survives_store_restart() {
     let dir = TestDir::new();
     let storage = dir.storage();
-    let recorded_at = DateTime::parse_from_rfc3339("2025-02-03T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let created_at = recorded_at - chrono::Duration::hours(1);
+    let recorded_at: Timestamp = "2025-02-03T12:00:00Z".parse().unwrap();
+    let created_at = recorded_at - SignedDuration::from_hours(1);
     {
         let store = Alerts::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
         let alert = empty_period_alert("presence", created_at, recorded_at, "Restart");
@@ -233,7 +229,7 @@ async fn inferred_presence_survives_store_restart() {
         reopened
             .get_all(
                 Source::NjtBus,
-                Some(recorded_at - chrono::Duration::minutes(5))
+                Some(recorded_at - SignedDuration::from_mins(5))
             )
             .await
             .unwrap()

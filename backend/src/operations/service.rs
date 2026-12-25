@@ -28,7 +28,7 @@ use super::{
 use crate::network::index::NetworkIndex;
 use crate::source::Source;
 use bytes::Bytes;
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -249,7 +249,7 @@ impl ServiceSnapshot {
         (self.encoder.service)(ServiceInputs {
             source: self.source,
             updated_at: match &self.inputs {
-                Inputs::Live(snapshot) => Some(snapshot.committed_at.timestamp()),
+                Inputs::Live(snapshot) => Some(snapshot.committed_at.as_second()),
                 Inputs::Historical { .. } => None,
             },
             at: self.at,
@@ -371,7 +371,7 @@ impl Operations {
     pub async fn historical(
         &self,
         source: Source,
-        at: DateTime<Utc>,
+        at: Timestamp,
         selection: &RouteSelection,
     ) -> Result<Bytes, ServiceError> {
         let known: HashSet<String> = self
@@ -393,7 +393,7 @@ impl Operations {
         if matches!(selection, RouteSelection::Routes(_)) && route_ids.is_empty() {
             let empty = ServiceSnapshot::new(
                 source,
-                Some(at.timestamp()),
+                Some(at.as_second()),
                 Inputs::Historical {
                     trips: vec![],
                     stop_times: vec![],
@@ -419,7 +419,7 @@ impl Operations {
             .collect();
         let snapshot = ServiceSnapshot::new(
             source,
-            Some(at.timestamp()),
+            Some(at.as_second()),
             Inputs::Historical {
                 trips: retained.trips,
                 stop_times: retained.stop_times,
@@ -439,8 +439,8 @@ impl Operations {
         &self,
         source: Source,
         run_id: RunId,
-        partition_date: NaiveDate,
-        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        partition_date: Date,
+        window: Option<(Timestamp, Timestamp)>,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         match window {
             Some((start, end)) => {

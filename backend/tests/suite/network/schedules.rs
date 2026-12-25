@@ -13,16 +13,17 @@ fn scheduled_trip() -> ScheduledTrip {
             start_seconds: u32::try_from(
                 (fixed_time()
                     - backend::network::expansion::gtfs_datetime(
-                        chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap(),
+                        jiff::civil::date(2026, 5, 28),
                         0,
+                        &Source::NjtBus.timezone(),
                     )
                     .unwrap())
-                .num_seconds(),
+                .as_secs(),
             )
             .unwrap(),
             stop_times: vec![],
         }),
-        start_date: chrono::NaiveDate::from_ymd_opt(2026, 5, 28).unwrap(),
+        start_date: jiff::civil::date(2026, 5, 28),
     }
 }
 
@@ -56,7 +57,10 @@ async fn schedules_restore_after_restart_and_empty_import_replaces_them() {
         .unwrap();
     assert_eq!(trip.template.headsign, "Journal Square");
     assert_eq!(trip.template.direction_id, 1);
-    assert_eq!(trip.start_time(), Some(fixed_time()));
+    assert_eq!(
+        trip.start_time(&Source::NjtBus.timezone()),
+        Some(fixed_time())
+    );
     assert!(
         revision
             .scheduled_trip("schedule-restart", "20260529", fixed_time())
@@ -89,12 +93,12 @@ async fn rollover_retains_previous_service_day_while_importing_new_dates() {
     let mut dataset = njt_bus_dataset();
     let trip = scheduled_trip();
     let mut tomorrow = trip.clone();
-    tomorrow.start_date = chrono::NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
+    tomorrow.start_date = jiff::civil::date(2026, 5, 29);
     dataset.scheduled_trips = vec![trip, tomorrow.clone()];
     stores.network.persist(dataset.clone()).await.unwrap();
     std::sync::Arc::make_mut(&mut tomorrow.template).headsign = "Updated next day".into();
     let mut next_day = tomorrow.clone();
-    next_day.start_date = chrono::NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+    next_day.start_date = jiff::civil::date(2026, 5, 30);
     dataset.scheduled_trips = vec![tomorrow, next_day];
     stores.network.persist(dataset).await.unwrap();
     let published = stores.network.network_index().get(Source::NjtBus).unwrap();
@@ -131,7 +135,7 @@ async fn rollover_retains_previous_service_day_while_importing_new_dates() {
         restored
             .scheduled_trip("schedule-restart", "20260528", fixed_time())
             .unwrap()
-            .start_time(),
+            .start_time(&Source::NjtBus.timezone()),
         Some(fixed_time())
     );
 }

@@ -40,7 +40,7 @@ async fn realtime_infers_missing_service_date_from_schedule() {
         )
         .and_then(gtfs_structures::Gtfs::try_from)
         .unwrap();
-    let service_date = chrono::NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();
+    let service_date = jiff::civil::date(2026, 10, 13);
     let scheduled_trips = fixture
         .entity
         .iter()
@@ -118,12 +118,17 @@ async fn realtime_infers_missing_service_date_from_schedule() {
         .iter()
         .find(|scheduled| scheduled.template.trip_id == trip.original_id)
         .unwrap();
-    assert_eq!(Some(trip.created_at), scheduled.occurrence().start_time());
+    assert_eq!(
+        Some(trip.created_at),
+        scheduled
+            .occurrence()
+            .start_time(&Source::NjtBus.timezone())
+    );
     assert_eq!(trip.route_id, scheduled.template.route_id);
     assert_eq!(trip.direction, scheduled.template.direction_id);
     let prediction = &times[0];
     assert_eq!(prediction.stop_id, "31717");
-    assert_eq!(prediction.arrival.timestamp(), 1_791_896_115);
+    assert_eq!(prediction.arrival.as_second(), 1_791_896_115);
     assert_eq!(prediction.updated_at, trip.updated_at);
     assert!(matches!(
         prediction.data,

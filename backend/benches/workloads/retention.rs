@@ -7,7 +7,7 @@ use backend::{
     fixtures::{self, FixtureKind},
     network::{dataset::NetworkDataset, expansion::expand_gtfs},
     operations::{
-        identity::{RunId, eastern_service_date},
+        identity::{RunId, service_date},
         source::CollectedSnapshot,
         types::trip::{StopVisit, TripRun},
     },
@@ -22,8 +22,8 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
-use chrono::{DateTime, Duration, Utc};
 use gtfs_structures::{Gtfs, GtfsReader};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -41,7 +41,7 @@ fn mta_bus_dataset() -> Result<NetworkDataset> {
     mta_bus_static::build_static_dataset_from_fixtures(infrastructure, oba)
 }
 
-fn njt_dataset_at(at: DateTime<Utc>) -> Result<NetworkDataset> {
+fn njt_dataset_at(at: Timestamp) -> Result<NetworkDataset> {
     let root = fixture_root().join("njt_bus/static/basic/raw");
     let gtfs = GtfsReader::default()
         .read_shapes(false)
@@ -51,7 +51,7 @@ fn njt_dataset_at(at: DateTime<Utc>) -> Result<NetworkDataset> {
     let features: Vec<PatternFeature> =
         serde_json::from_slice(&fs::read(root.join("operating_patterns.json"))?)?;
     let mut dataset = build_static_dataset_from_patterns(&gtfs, features).dataset;
-    dataset.scheduled_trips = expand_gtfs(&gtfs, at, |template| {
+    dataset.scheduled_trips = expand_gtfs(&gtfs, at, &Source::NjtBus.timezone(), |template| {
         prepare_schedule_template(template, &dataset.stop_remap);
     });
     Ok(dataset)
@@ -61,10 +61,10 @@ fn build_batch(
     template: &(TripRun, Vec<StopVisit>),
     label: &str,
     count: usize,
-    at: DateTime<Utc>,
+    at: Timestamp,
     revision: Option<Arc<backend::network::index::NetworkRevision>>,
 ) -> CollectedSnapshot {
-    let partition_date = eastern_service_date(at);
+    let partition_date = service_date(Source::MtaBus, at);
     let trips = (0..count)
         .map(|n| {
             let mut trip = template.0.clone();
@@ -81,7 +81,7 @@ fn build_batch(
                 .map(|(i, s)| {
                     let mut stop = s.clone();
                     stop.trip_id = trip.id;
-                    let ts = at + Duration::minutes(i as i64 * 2);
+                    let ts = at + SignedDuration::from_mins(i as i64 * 2);
                     stop.arrival = ts;
                     stop.departure = ts;
                     stop
@@ -104,15 +104,15 @@ pub async fn run() -> Result<Value> {
     let initial_writes = process_write_bytes()?;
 
     // Controlled clock spanning 3+ days across Eastern midnight and NJT 48h expiry.
-    let t0: DateTime<Utc> = "2026-10-06T01:00:00Z".parse()?;
-    let t1: DateTime<Utc> = "2026-10-06T06:00:00Z".parse()?; // +5h, crosses Eastern midnight (04:00Z) and outside [t0, t0+4h]
-    let t2: DateTime<Utc> = "2026-10-07T06:00:00Z".parse()?; // +29h
-    let t3: DateTime<Utc> = "2026-10-08T02:00:00Z".parse()?; // +49h, past 48h NJT schedule expiry
+    let t0: Timestamp = "2026-10-06T01:00:00Z".parse()?;
+    let t1: Timestamp = "2026-10-06T06:00:00Z".parse()?; // +5h, crosses Eastern midnight (04:00Z) and outside [t0, t0+4h]
+    let t2: Timestamp = "2026-10-07T06:00:00Z".parse()?; // +29h
+    let t3: Timestamp = "2026-10-08T02:00:00Z".parse()?; // +49h, past 48h NJT schedule expiry
 
-    let njt_capture_at = DateTime::from_timestamp(1_791_340_688, 0).context("capture timestamp")?;
+    let njt_capture_at = Timestamp::from_second(1_791_340_688).context("capture timestamp")?;
     let mut njt_day0 = njt_dataset_at(njt_capture_at)?;
     for trip in &mut njt_day0.scheduled_trips {
-        trip.start_date = t0.date_naive();
+        trip.start_date = t0.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     }
     let initial_njt_keys: HashSet<_> = njt_day0
         .scheduled_trips
@@ -120,7 +120,7 @@ pub async fn run() -> Result<Value> {
         .map(|trip| {
             (
                 trip.template.trip_id.clone(),
-                trip.start_date.format("%Y%m%d").to_string(),
+                trip.start_date.strftime("%Y%m%d").to_string(),
             )
         })
         .collect();
@@ -131,7 +131,7 @@ pub async fn run() -> Result<Value> {
 
     let mut njt_day3 = njt_day0.clone();
     for trip in &mut njt_day3.scheduled_trips {
-        trip.start_date = t3.date_naive();
+        trip.start_date = t3.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     }
 
     let root = fixture_root();

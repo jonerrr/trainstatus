@@ -7,7 +7,7 @@ use backend::sources::mta_subway::alerts::MtaSubwayAlerts;
 
 #[test]
 fn mercury_alert_preserves_formats_periods_and_affected_routes() {
-    let observed_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let observed_at = jiff::Timestamp::from_second(1_800_000_000).unwrap();
     let (entity_id, input) = fixture_alert_where(Source::MtaSubway, |alert| {
         alert.mercury_alert.is_some()
             && !alert.active_period.is_empty()
@@ -49,7 +49,7 @@ fn mercury_alert_preserves_formats_periods_and_affected_routes() {
 
 #[test]
 fn non_mercury_alert_is_skipped() {
-    let observed_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let observed_at = jiff::Timestamp::from_second(1_800_000_000).unwrap();
     let (_, mut input) =
         fixture_alert_where(Source::MtaSubway, |alert| alert.mercury_alert.is_some());
     input.mercury_alert = None;

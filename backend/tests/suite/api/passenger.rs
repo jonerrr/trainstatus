@@ -1,15 +1,14 @@
 use axum_test::TestServer;
 use backend::operations::identity::RunId;
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use http::{
     StatusCode,
     header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH},
 };
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 use crate::support::{
-    TestContext, TestOwners, app_state_from_owners, eastern_service_date, mta_bus_dataset,
-    mta_subway_dataset,
+    TestContext, TestOwners, app_state_from_owners, mta_bus_dataset, mta_subway_dataset,
 };
 use backend::{
     operations::{
@@ -30,8 +29,8 @@ fn server_with(stores: TestOwners) -> TestServer {
 }
 
 fn subway_trip(
-    at: DateTime<Utc>,
-    offsets: &[(&str, Duration)],
+    at: Timestamp,
+    offsets: &[(&str, SignedDuration)],
 ) -> (CollectedTrip, Vec<CollectedVisit>) {
     let trip = CollectedTrip {
         id: RunId::arbitrary("service-trip"),
@@ -42,7 +41,7 @@ fn subway_trip(
         direction: 1,
         created_at: at,
         updated_at: at,
-        partition_date: eastern_service_date(at),
+        partition_date: backend::operations::identity::service_date(Source::MtaSubway, at),
         data: TripData::MtaSubway(MtaSubwayTripData {
             consist: None,
             consist_cars: vec![],
@@ -67,7 +66,7 @@ fn subway_trip(
     (trip, stops)
 }
 
-fn subway_position(trip: &CollectedTrip, at: DateTime<Utc>) -> CollectedObservation {
+fn subway_position(trip: &CollectedTrip, at: Timestamp) -> CollectedObservation {
     CollectedObservation {
         vehicle_id: trip.vehicle_id.clone(),
         trip_id: Some(trip.into()),
@@ -143,13 +142,13 @@ async fn live_subway_service_joins_status_and_lists_every_route() {
     let ctx = TestContext::new();
     let stores = ctx.owners();
     stores.network.persist(mta_subway_dataset()).await.unwrap();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (trip, stops) = subway_trip(
         now,
         &[
-            ("101", Duration::minutes(1)),
-            ("102", Duration::minutes(3)),
-            ("101", Duration::minutes(9)),
+            ("101", SignedDuration::from_mins(1)),
+            ("102", SignedDuration::from_mins(3)),
+            ("101", SignedDuration::from_mins(9)),
         ],
     );
     let position = subway_position(&trip, now);
@@ -206,7 +205,7 @@ async fn live_subway_service_joins_status_and_lists_every_route() {
     let base_time = route["calls"]["base_time"].as_i64().unwrap();
     assert_eq!(
         base_time + route["calls"]["arrival"][2].as_i64().unwrap(),
-        (now + Duration::minutes(9)).timestamp()
+        (now + SignedDuration::from_mins(9)).as_second()
     );
 
     let filtered: Value = server.get("/service/mta_subway?route_ids=A").await.json();
@@ -225,18 +224,23 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
     let ctx = TestContext::new();
     let stores = ctx.owners();
     stores.network.persist(mta_subway_dataset()).await.unwrap();
-    let at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).single().unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 1, 1).at(12, 0, 0, 0))
+        .unwrap();
     let (inside, inside_stops) = subway_trip(
         at,
-        &[("101", Duration::minutes(20)), ("102", Duration::hours(6))],
+        &[
+            ("101", SignedDuration::from_mins(20)),
+            ("102", SignedDuration::from_hours(6)),
+        ],
     );
-    let (outside, outside_stops) = subway_trip(at, &[("101", Duration::hours(5))]);
+    let (outside, outside_stops) = subway_trip(at, &[("101", SignedDuration::from_hours(5))]);
     let outside = CollectedTrip {
         original_id: "outside".into(),
         vehicle_id: "outside-vehicle".into(),
         ..outside
     };
-    let position = subway_position(&inside, at - Duration::seconds(25));
+    let position = subway_position(&inside, at - SignedDuration::from_secs(25));
     let committed = stores
         .ingestor
         .ingest(CollectedSnapshot {
@@ -251,12 +255,12 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
     let server = server_with(stores);
 
     let response = server
-        .get(&format!("/service/mta_subway?at={}", at.timestamp()))
+        .get(&format!("/service/mta_subway?at={}", at.as_second()))
         .await;
     response.assert_status_ok();
     assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=3600");
     let body: Value = response.json();
-    assert_eq!(body["at"], at.timestamp());
+    assert_eq!(body["at"], at.as_second());
     let route = &body["routes"]["A"];
     assert_eq!(route["trips"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -272,7 +276,7 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
     assert_eq!(
         route["trips"][0]["status"],
         json!({
-            "updated_at": (at - Duration::seconds(25)).timestamp(),
+            "updated_at": (at - SignedDuration::from_secs(25)).as_second(),
             "stop_id": "102",
             "data": {"source": "mta_subway", "assigned": false, "status": "EN_ROUTE"}
         })
@@ -286,8 +290,8 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
             .map(|v| base_time + v.as_i64().unwrap())
             .collect::<Vec<_>>(),
         vec![
-            (at + Duration::minutes(20)).timestamp(),
-            (at + Duration::hours(6)).timestamp()
+            (at + SignedDuration::from_mins(20)).as_second(),
+            (at + SignedDuration::from_hours(6)).as_second()
         ],
         "calls outside the selection window are included"
     );
@@ -296,7 +300,7 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
     let after_window: Value = server
         .get(&format!(
             "/service/mta_subway?at={}",
-            (at + Duration::minutes(6)).timestamp()
+            (at + SignedDuration::from_mins(6)).as_second()
         ))
         .await
         .json();
@@ -311,7 +315,9 @@ async fn historical_service_selects_by_arrival_or_departure_in_an_inclusive_wind
     let ctx = TestContext::new();
     let stores = ctx.owners();
     stores.network.persist(mta_subway_dataset()).await.unwrap();
-    let at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).single().unwrap();
+    let at = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 1, 1).at(12, 0, 0, 0))
+        .unwrap();
     // Removing departure relevance, either inclusive boundary, or restoring an
     // updated_at predicate must break these retained-data assertions.
     let trips = [
@@ -323,14 +329,14 @@ async fn historical_service_selects_by_arrival_or_departure_in_an_inclusive_wind
     ]
     .into_iter()
     .map(|(name, arrival, departure)| {
-        let (trip, mut stops) = subway_trip(at, &[("101", Duration::minutes(arrival))]);
-        stops[0].departure = at + Duration::minutes(departure);
+        let (trip, mut stops) = subway_trip(at, &[("101", SignedDuration::from_mins(arrival))]);
+        stops[0].departure = at + SignedDuration::from_mins(departure);
         let trip = CollectedTrip {
             id: RunId::arbitrary(name),
             original_id: name.into(),
             vehicle_id: name.into(),
-            created_at: at - Duration::hours(9),
-            updated_at: at - Duration::hours(8),
+            created_at: at - SignedDuration::from_hours(9),
+            updated_at: at - SignedDuration::from_hours(8),
             ..trip
         };
         stops[0].trip_id = trip.id;
@@ -351,7 +357,7 @@ async fn historical_service_selects_by_arrival_or_departure_in_an_inclusive_wind
     let server = server_with(stores);
 
     let body: Value = server
-        .get(&format!("/service/mta_subway?at={}", at.timestamp()))
+        .get(&format!("/service/mta_subway?at={}", at.as_second()))
         .await
         .json();
     let mut names = body["routes"]["A"]["trips"]
@@ -369,13 +375,12 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
     let ctx = TestContext::new();
     let stores = ctx.owners();
     stores.network.persist(mta_subway_dataset()).await.unwrap();
-    let base = Utc
-        .with_ymd_and_hms(2026, 1, 2, 4, 59, 30)
-        .single()
+    let base = jiff::tz::TimeZone::UTC
+        .to_timestamp(jiff::civil::date(2026, 1, 2).at(4, 59, 30, 0))
         .unwrap();
-    let (trip, stops) = subway_trip(base, &[("101", Duration::minutes(5))]);
+    let (trip, stops) = subway_trip(base, &[("101", SignedDuration::from_mins(5))]);
     for offset in [0_i32, 30, 60] {
-        let mut obs = subway_position(&trip, base + Duration::seconds(i64::from(offset)));
+        let mut obs = subway_position(&trip, base + SignedDuration::from_secs(i64::from(offset)));
         obs.geom = Some(geo::Point::new(-73.98 + f64::from(offset) * 0.0001, 40.75).into());
         stores
             .ingestor
@@ -390,7 +395,7 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
             .unwrap();
     }
     let server = server_with(stores);
-    let partition_date = eastern_service_date(base);
+    let partition_date = backend::operations::identity::service_date(Source::MtaSubway, base);
     let run_id = trip.id.to_hex();
 
     let all = server
@@ -412,9 +417,9 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
             .map(|s| s["observed_at"].as_i64().unwrap())
             .collect::<Vec<_>>(),
         vec![
-            base.timestamp(),
-            base.timestamp() + 30,
-            base.timestamp() + 60
+            base.as_second(),
+            base.as_second() + 30,
+            base.as_second() + 60
         ]
     );
     assert_eq!(samples[0]["data"]["source"], "mta_subway");
@@ -424,8 +429,8 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
     let windowed = server
         .get(&format!(
             "/trips/mta_subway/{run_id}/samples?partition_date={partition_date}&start={}&end={}",
-            base.timestamp() + 15,
-            base.timestamp() + 45
+            base.as_second() + 15,
+            base.as_second() + 45
         ))
         .await;
     windowed.assert_status_ok();
@@ -433,10 +438,10 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
     assert_eq!(windowed_body["samples"].as_array().unwrap().len(), 1);
     assert_eq!(
         windowed_body["samples"][0]["observed_at"],
-        base.timestamp() + 30
+        base.as_second() + 30
     );
 
-    let wrong_date = partition_date.succ_opt().unwrap();
+    let wrong_date = partition_date.tomorrow().ok().unwrap();
     let wrong_partition = server
         .get(&format!(
             "/trips/mta_subway/{run_id}/samples?partition_date={wrong_date}"

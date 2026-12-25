@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -111,10 +111,10 @@ impl GapReason {
 pub struct StaticBinding {
     pub revision_id: Uuid,
     pub blob_digest: String,
-    pub imported_at: DateTime<Utc>,
-    pub expanded_at: DateTime<Utc>,
+    pub imported_at: Timestamp,
+    pub expanded_at: Timestamp,
     /// Lets replay identify the newer baseline even after a wall-clock correction.
-    pub activated_at: DateTime<Utc>,
+    pub activated_at: Timestamp,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,9 +130,9 @@ pub struct AttemptRecord {
     pub session_id: Uuid,
     pub mode: super::policy::CaptureMode,
     pub kind: StreamKind,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
-    pub captured_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
+    pub captured_at: Timestamp,
     pub outcome: AttemptOutcome,
     pub failure_stage: Option<FailureStage>,
     pub failed_input: Option<String>,
@@ -146,7 +146,7 @@ pub struct AttemptRecord {
 }
 
 impl AttemptRecord {
-    pub fn event_at(&self) -> DateTime<Utc> {
+    pub fn event_at(&self) -> Timestamp {
         self.captured_at
     }
 
@@ -172,17 +172,17 @@ impl AttemptRecord {
 pub enum Record {
     SessionStarted {
         id: Uuid,
-        at: DateTime<Utc>,
+        at: Timestamp,
         mode: CaptureMode,
         unclean_previous: bool,
     },
     SessionEnded {
         id: Uuid,
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     Gap {
         kind: Option<StreamKind>,
-        at: DateTime<Utc>,
+        at: Timestamp,
         dropped_events: u64,
         dropped_bytes: u64,
         reason: GapReason,
@@ -191,7 +191,7 @@ pub enum Record {
 }
 
 impl Record {
-    pub fn event_at(&self) -> DateTime<Utc> {
+    pub fn event_at(&self) -> Timestamp {
         match self {
             Self::SessionStarted { at, .. }
             | Self::SessionEnded { at, .. }
@@ -201,8 +201,8 @@ impl Record {
     }
 }
 
-pub fn next_capture_at(last_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
+pub fn next_capture_at(last_at: Option<Timestamp>, now: Timestamp) -> Timestamp {
     last_at.map_or(now, |last| {
-        now.max(last + chrono::TimeDelta::nanoseconds(1))
+        now.max(last + jiff::SignedDuration::from_nanos(1))
     })
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use anyhow::{Result, bail, ensure};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::active::{ArchivedRun, ShapeBinding};
@@ -215,11 +215,11 @@ pub struct RunMetadata<S: SourceSpec> {
     pub vehicle_id: String,
     pub route_id: String,
     pub direction: i16,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub created_at: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub updated_at: DateTime<Utc>,
-    pub partition_date: NaiveDate,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub created_at: Timestamp,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub updated_at: Timestamp,
+    pub partition_date: Date,
     pub data: S::Trip,
 }
 
@@ -294,9 +294,9 @@ impl RunGeometry {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RunBounds {
-    pub min_call: DateTime<Utc>,
-    pub max_call: DateTime<Utc>,
-    pub max_departure: DateTime<Utc>,
+    pub min_call: Timestamp,
+    pub max_call: Timestamp,
+    pub max_departure: Timestamp,
 }
 
 /// One typed aggregate owns its calls and accepted geometry, not relational rows.
@@ -431,10 +431,11 @@ fn passenger_into_archived<S: SourceSpec>(
     samples: SourceSampleSeries,
 ) -> ArchivedRun {
     run.refresh_bounds();
-    let (min_call, max_call) = run.bounds.map_or(
-        (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MIN_UTC),
-        |bounds| (bounds.min_call, bounds.max_call),
-    );
+    let (min_call, max_call) = run
+        .bounds
+        .map_or((Timestamp::MIN, Timestamp::MIN), |bounds| {
+            (bounds.min_call, bounds.max_call)
+        });
     let id = run.id;
     let run_updated_at = run.metadata.updated_at;
     let visits = std::mem::take(&mut run.visits)
@@ -460,8 +461,8 @@ fn passenger_into_archived<S: SourceSpec>(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenVisit {
     pub stop_sequence: i32,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub last_seen_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub last_seen_at: Timestamp,
 }
 
 /// Historical vehicle telemetry and GPS sample linked to one run.
@@ -471,8 +472,8 @@ pub struct FrozenVisit {
     deserialize = "S::Sample: DeserializeOwned"
 ))]
 pub struct RunSample<S: SourceSpec> {
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub observed_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<PointE7>,
     pub vehicle_id: String,
@@ -490,26 +491,22 @@ pub struct RunSample<S: SourceSpec> {
 pub struct Visit<S: SourceSpec> {
     pub stop_sequence: i32,
     pub stop_id: String,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub arrival: DateTime<Utc>,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub departure: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub arrival: Timestamp,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub departure: Timestamp,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "chrono::serde::ts_microseconds_option"
+        with = "jiff::fmt::serde::timestamp::microsecond::optional"
     )]
-    pub last_seen_at: Option<DateTime<Utc>>,
+    pub last_seen_at: Option<Timestamp>,
     #[serde(with = "super::compact")]
     pub data: S::Visit,
 }
 
 impl<S: SourceSpec> Visit<S> {
-    pub fn from_edge(
-        visit: StopVisit,
-        parent: RunId,
-        run_updated_at: DateTime<Utc>,
-    ) -> Result<Self> {
+    pub fn from_edge(visit: StopVisit, parent: RunId, run_updated_at: Timestamp) -> Result<Self> {
         if visit.trip_id != parent {
             bail!("visit belongs to a different run");
         }
@@ -523,7 +520,7 @@ impl<S: SourceSpec> Visit<S> {
         })
     }
 
-    pub fn into_edge(self, parent: RunId, run_updated_at: DateTime<Utc>) -> StopVisit {
+    pub fn into_edge(self, parent: RunId, run_updated_at: Timestamp) -> StopVisit {
         StopVisit {
             trip_id: parent,
             stop_sequence: self.stop_sequence,
@@ -545,8 +542,8 @@ pub struct Observation<S: SourceSpec> {
     pub vehicle_id: String,
     pub run: Option<RunRef>,
     pub stop_id: Option<String>,
-    #[serde(with = "chrono::serde::ts_microseconds")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub updated_at: Timestamp,
     pub data: S::Position,
     pub geom: Option<Geom>,
 }

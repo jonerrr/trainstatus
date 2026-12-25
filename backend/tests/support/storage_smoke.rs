@@ -37,7 +37,7 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -278,7 +278,7 @@ async fn run_verify(root: &Path, started: Instant) -> anyhow::Result<()> {
             .sources
             .get(source.as_str())
             .with_context(|| format!("missing {source} entry in {ACK_FILE}"))?;
-        let at = DateTime::from_timestamp(expect.history_query_at_unix, 0)
+        let at = Timestamp::from_second(expect.history_query_at_unix)
             .context("history_query_at in ack")?;
         let query_started = Instant::now();
         let history = local.ingestor.history().load(source, at, None).await?;
@@ -537,7 +537,7 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
             let payload: Trajectories = response.json().await?;
             let at = if historical {
                 Some(
-                    DateTime::from_timestamp(expect.history_query_at_unix, 0)
+                    Timestamp::from_second(expect.history_query_at_unix)
                         .context("trajectory at")?,
                 )
             } else {
@@ -681,7 +681,7 @@ fn render_counts(hot: &backend::trajectory::types::HotSnapshot) -> HashMap<Strin
 fn history_query_at(
     snapshot: &backend::operations::ingestor::SourceSnapshot,
     trip_id: backend::operations::identity::RunId,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     snapshot
         .stop_times
         .iter()
@@ -745,8 +745,7 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
             .map(|v| v.stop_id.clone())
             .collect();
         let (alert_entity_id, alert_query_at_unix) = alert_marker(local, source).await?;
-        let alert_at =
-            DateTime::from_timestamp(alert_query_at_unix, 0).context("alert query at")?;
+        let alert_at = Timestamp::from_second(alert_query_at_unix).context("alert query at")?;
         let alerts = local.state.alerts.get_all(source, Some(alert_at)).await?;
         let alert = alerts
             .iter()
@@ -762,7 +761,7 @@ async fn build_ack(local: &LocalApplication) -> anyhow::Result<SmokeAck> {
                 original_id: trip.original_id.clone(),
                 provider_data: serde_json::to_value(&trip.data)?,
                 stop_ids,
-                history_query_at_unix: history_at.timestamp(),
+                history_query_at_unix: history_at.as_second(),
                 alert_entity_id,
                 alert_query_at_unix,
                 alert_payload,
@@ -787,7 +786,7 @@ async fn alert_marker(local: &LocalApplication, source: Source) -> anyhow::Resul
                         .alerts
                         .get_all(
                             source,
-                            Some(DateTime::from_timestamp(at, 0).context("alert period start")?),
+                            Some(Timestamp::from_second(at).context("alert period start")?),
                         )
                         .await?;
                     if matches.iter().any(|a| a.original_id == entity.id) {
@@ -808,7 +807,7 @@ async fn alert_marker(local: &LocalApplication, source: Source) -> anyhow::Resul
             .iter()
             .any(|a| a.original_id == alert.original_id)
         {
-            return Ok((alert.original_id.clone(), at.timestamp()));
+            return Ok((alert.original_id.clone(), at.as_second()));
         }
     }
     anyhow::bail!("{source} must retain a parsed alert at its declared period or recorded presence")
@@ -893,14 +892,18 @@ fn build_njt(root: &Path) -> anyhow::Result<NetworkDataset> {
     let mut dataset =
         backend::sources::njt_bus::static_data::build_static_dataset_from_patterns(&gtfs, patterns)
             .dataset;
-    let captured_at = DateTime::from_timestamp(1_791_340_688, 0).context("NJT capture time")?;
-    dataset.scheduled_trips =
-        backend::network::expansion::expand_gtfs(&gtfs, captured_at, |template| {
+    let captured_at = Timestamp::from_second(1_791_340_688).context("NJT capture time")?;
+    dataset.scheduled_trips = backend::network::expansion::expand_gtfs(
+        &gtfs,
+        captured_at,
+        &Source::NjtBus.timezone(),
+        |template| {
             backend::sources::njt_bus::static_data::prepare_schedule_template(
                 template,
                 &dataset.stop_remap,
             );
-        });
+        },
+    );
     anyhow::ensure!(
         !dataset.scheduled_trips.is_empty(),
         "NJT captured service calendar"
@@ -1007,8 +1010,8 @@ fn captured_gps(
                 return None;
             };
             let observed_at =
-                DateTime::from_timestamp_micros(position.updated_at.timestamp_micros())?;
-            let end = observed_at + chrono::Duration::hours(4);
+                Timestamp::from_microsecond(position.updated_at.as_microsecond()).ok()?;
+            let end = observed_at + jiff::SignedDuration::from_hours(4);
             if !visits.iter().any(|visit| {
                 (visit.arrival >= observed_at && visit.arrival < end)
                     || (visit.departure >= observed_at && visit.departure < end)
@@ -1060,7 +1063,7 @@ async fn verify_captured_gps(local: &LocalApplication) -> anyhow::Result<()> {
             .history()
             .load_trajectories(
                 source,
-                expected.observed_at - chrono::Duration::microseconds(1),
+                expected.observed_at - jiff::SignedDuration::from_micros(1),
             )
             .await?;
         anyhow::ensure!(
@@ -1120,8 +1123,8 @@ fn subway_snapshot_with_late_correction()
 -> anyhow::Result<backend::operations::source::CollectedSnapshot> {
     let mut snap = ingest_snapshot_subway(&fixture_root())?;
     let (trip, stops) = snap.trips.first_mut().context("subway fixture trip")?;
-    stops[0].arrival += chrono::Duration::seconds(30);
-    trip.updated_at += chrono::Duration::seconds(30);
+    stops[0].arrival += jiff::SignedDuration::from_secs(30);
+    trip.updated_at += jiff::SignedDuration::from_secs(30);
     Ok(snap)
 }
 

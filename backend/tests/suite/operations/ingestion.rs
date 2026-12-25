@@ -1,7 +1,7 @@
-use chrono::{Duration, SubsecRound, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::sync::{Arc, Mutex};
 
-use crate::support::{self, TestContext, eastern_service_date, mta_bus_dataset};
+use crate::support::{self, TestContext, mta_bus_dataset};
 use backend::{
     geometry::Geom,
     network::index::NetworkRevision,
@@ -37,15 +37,19 @@ async fn ingestor() -> (TestContext, OperationsIngestor, LiveSnapshots) {
     (ctx, stores.ingestor, stores.live_snapshots)
 }
 
-fn snapshot_now() -> chrono::DateTime<Utc> {
-    static NOW: std::sync::LazyLock<chrono::DateTime<Utc>> =
-        std::sync::LazyLock::new(|| Utc::now().trunc_subsecs(0));
+fn snapshot_now() -> jiff::Timestamp {
+    static NOW: std::sync::LazyLock<jiff::Timestamp> =
+        std::sync::LazyLock::new(|| backend::utils::clock::trunc_secs(Timestamp::now()));
     *NOW
 }
 
 fn snapshot() -> CollectedSnapshot {
     let now = snapshot_now();
-    let id = RunId::mta_subway("0A 0808 101/102", eastern_service_date(now)).unwrap();
+    let id = RunId::mta_subway(
+        "0A 0808 101/102",
+        backend::operations::identity::service_date(Source::MtaSubway, now),
+    )
+    .unwrap();
     let trip = TripRun {
         id,
         original_id: "0A 0808 101/102".into(),
@@ -55,7 +59,7 @@ fn snapshot() -> CollectedSnapshot {
         direction: 1,
         created_at: now,
         updated_at: now,
-        partition_date: eastern_service_date(now),
+        partition_date: backend::operations::identity::service_date(Source::MtaSubway, now),
         data: TripData::MtaSubway(MtaSubwayTripData {
             consist: None,
             consist_cars: vec![],
@@ -68,8 +72,8 @@ fn snapshot() -> CollectedSnapshot {
             trip_id: id,
             stop_sequence: i as i32,
             stop_id: stop_id.into(),
-            arrival: now + Duration::minutes(5),
-            departure: now + Duration::minutes(6),
+            arrival: now + SignedDuration::from_mins(5),
+            departure: now + SignedDuration::from_mins(6),
             updated_at: now,
             data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
                 status: SubwayStopStatus::EnRoute,
@@ -140,7 +144,7 @@ async fn commits_all_entities_with_persistent_linkage_and_duplicate_occurrences(
     duplicate.0.original_id = "$A 0808 101/103".into();
     duplicate.0.id =
         RunId::mta_subway(&duplicate.0.original_id, duplicate.0.partition_date).unwrap();
-    duplicate.0.updated_at += Duration::seconds(1);
+    duplicate.0.updated_at += SignedDuration::from_secs(1);
     for visit in &mut duplicate.1 {
         visit.trip_id = duplicate.0.id;
     }
@@ -151,7 +155,7 @@ async fn commits_all_entities_with_persistent_linkage_and_duplicate_occurrences(
     assert_eq!(saved.trips[0].original_id, "$A 0808 101/103");
     assert_eq!(
         saved.trips[0].updated_at,
-        snapshot_now() + Duration::seconds(1)
+        snapshot_now() + SignedDuration::from_secs(1)
     );
     assert_eq!(saved.stop_times.len(), 2);
     assert!(saved.stop_times.iter().all(|stop| stop.trip_id == id));
@@ -170,11 +174,11 @@ async fn unchanged_stops_replay_is_idempotent_and_one_arrival_changes_one_visit(
     assert_eq!(replay.positions, first.positions);
     let mut changed = snapshot();
     let stop_zero_before = changed.trips[0].1[0].arrival;
-    changed.trips[0].1[0].arrival += Duration::seconds(30);
+    changed.trips[0].1[0].arrival += SignedDuration::from_secs(30);
     let saved = ingestor.ingest(changed).await.unwrap();
     assert_eq!(
         saved.stop_times[0].arrival,
-        stop_zero_before + Duration::seconds(30)
+        stop_zero_before + SignedDuration::from_secs(30)
     );
     assert_eq!(saved.stop_times[1].arrival, stop_one_before);
 }
@@ -214,12 +218,12 @@ async fn repeated_stop_visits_persist_and_publish_by_sequence() {
     let mut input = snapshot();
     let mut revisit = input.trips[0].1[0].clone();
     revisit.stop_sequence = 2;
-    revisit.arrival += Duration::minutes(20);
-    revisit.departure += Duration::minutes(20);
+    revisit.arrival += SignedDuration::from_mins(20);
+    revisit.departure += SignedDuration::from_mins(20);
     input.trips[0].1.push(revisit);
     let saved = ingestor.ingest(input).await.unwrap();
-    let base = snapshot_now() + Duration::minutes(5);
-    let mut stored: Vec<(i32, String, chrono::DateTime<Utc>)> = saved
+    let base = snapshot_now() + SignedDuration::from_mins(5);
+    let mut stored: Vec<(i32, String, jiff::Timestamp)> = saved
         .stop_times
         .iter()
         .map(|stop| (stop.stop_sequence, stop.stop_id.clone(), stop.arrival))
@@ -230,7 +234,7 @@ async fn repeated_stop_visits_persist_and_publish_by_sequence() {
         [
             (0, "101".to_owned(), base),
             (1, "102".to_owned(), base),
-            (2, "101".to_owned(), base + Duration::minutes(20)),
+            (2, "101".to_owned(), base + SignedDuration::from_mins(20)),
         ]
     );
     let published = live.get(Source::MtaSubway).unwrap();
@@ -263,7 +267,7 @@ async fn older_position_returns_and_publishes_stored_state() {
     let (_ctx, ingestor, live) = ingestor().await;
     let first = ingestor.ingest(snapshot()).await.unwrap();
     let mut stale = snapshot();
-    stale.positions[0].updated_at -= Duration::minutes(1);
+    stale.positions[0].updated_at -= SignedDuration::from_mins(1);
     stale.positions[0].stop_id = Some("102".into());
     let saved = ingestor.ingest(stale).await.unwrap();
     assert_eq!(saved.positions[0].updated_at, first.positions[0].updated_at);
@@ -282,9 +286,9 @@ async fn position_failure_rolls_back_existing_trip_and_stop_changes() {
     let arrival_before = first.stop_times[0].arrival;
     let mut broken = snapshot();
     broken.trips[0].0.shape_ids = vec!["must-rollback".into()];
-    broken.trips[0].1[0].arrival += Duration::minutes(10);
+    broken.trips[0].1[0].arrival += SignedDuration::from_mins(10);
     broken.positions[0].stop_id = Some("missing-position-stop".into());
-    broken.positions[0].updated_at += Duration::seconds(1);
+    broken.positions[0].updated_at += SignedDuration::from_secs(1);
     assert!(ingestor.ingest(broken).await.is_err());
     let current = live.get(Source::MtaSubway).unwrap();
     assert!(
@@ -366,12 +370,13 @@ async fn resolves_shapes_by_membership_then_geometry_and_pins_revision() {
 async fn stop_time_shared_snapshot_matches_committed_microseconds_on_replay() {
     let (_ctx, ingestor, live) = ingestor().await;
     let mut input = snapshot();
-    input.trips[0].1[0].arrival += Duration::nanoseconds(123_456_789);
-    input.trips[0].1[0].departure += Duration::nanoseconds(987_654_321);
+    input.trips[0].1[0].arrival += SignedDuration::from_nanos(123_456_789);
+    input.trips[0].1[0].departure += SignedDuration::from_nanos(987_654_321);
     let saved = ingestor.ingest(input.clone()).await.unwrap();
-    let expected_arrival = snapshot_now() + Duration::minutes(5) + Duration::microseconds(123_456);
+    let expected_arrival =
+        snapshot_now() + SignedDuration::from_mins(5) + SignedDuration::from_micros(123_456);
     let expected_departure =
-        snapshot_now() + Duration::minutes(6) + Duration::microseconds(987_654);
+        snapshot_now() + SignedDuration::from_mins(6) + SignedDuration::from_micros(987_654);
     assert_eq!(saved.stop_times[0].arrival, expected_arrival);
     assert_eq!(saved.stop_times[0].departure, expected_departure);
     let arrival_before = saved.stop_times[0].arrival;
@@ -402,25 +407,28 @@ async fn gps_samples_are_atomic_deduplicated_stationary_and_time_scoped() {
         tied.positions[0].geom.as_ref().map(|geom| &geom.0),
         first.positions[0].geom.as_ref().map(|geom| &geom.0)
     );
-    input.positions[0].updated_at += Duration::seconds(60);
+    input.positions[0].updated_at += SignedDuration::from_secs(60);
     ingestor.ingest(input.clone()).await.unwrap();
     let accepted = live.get(Source::MtaSubway).unwrap();
     let past = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(30))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(30))
         .await
         .unwrap();
     assert_eq!(past.anchors[&id].observed_at, at);
     let later = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(90))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(90))
         .await
         .unwrap();
-    assert_eq!(later.anchors[&id].observed_at, at + Duration::seconds(60));
+    assert_eq!(
+        later.anchors[&id].observed_at,
+        at + SignedDuration::from_secs(60)
+    );
     let stale = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(361))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(361))
         .await
         .unwrap();
     assert!(!stale.anchors.contains_key(&id));
-    input.positions[0].updated_at = at + Duration::seconds(120);
+    input.positions[0].updated_at = at + SignedDuration::from_secs(120);
     input.positions[0].stop_id = Some("missing-position-stop".into());
     assert!(ingestor.ingest(input).await.is_err());
     assert!(std::sync::Arc::ptr_eq(
@@ -428,12 +436,12 @@ async fn gps_samples_are_atomic_deduplicated_stationary_and_time_scoped() {
         &live.get(Source::MtaSubway).unwrap()
     ));
     let after_failure = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(150))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(150))
         .await
         .unwrap();
     assert_eq!(
         after_failure.anchors[&id].observed_at,
-        at + Duration::seconds(60)
+        at + SignedDuration::from_secs(60)
     );
 }
 
@@ -490,7 +498,7 @@ async fn equal_time_oba_recovery_updates_status_without_replacing_gps() {
     let anchored = owners
         .ingestor
         .history()
-        .load_trajectories(Source::MtaBus, at + Duration::seconds(1))
+        .load_trajectories(Source::MtaBus, at + SignedDuration::from_secs(1))
         .await
         .unwrap();
     let sample = anchored.anchors.get(&first.trips[0].id).unwrap();
@@ -530,34 +538,38 @@ async fn vehicle_reassignment_keeps_run_identity_and_samples_belong_to_runs() {
     let first = ingestor.ingest(input.clone()).await.unwrap();
     input.trips[0].0.vehicle_id = "replacement".into();
     input.positions[0].vehicle_id = "replacement".into();
-    input.positions[0].updated_at += Duration::seconds(1);
+    input.positions[0].updated_at += SignedDuration::from_secs(1);
     let reassigned = ingestor.ingest(input.clone()).await.unwrap();
     assert_eq!(first.trips[0].id, reassigned.trips[0].id);
     assert_eq!(reassigned.trips[0].vehicle_id, "replacement");
     set_occurrence(&mut input, Source::MtaSubway, "0A 0809 101/102");
-    input.positions[0].updated_at += Duration::seconds(1);
+    input.positions[0].updated_at += SignedDuration::from_secs(1);
     let next = ingestor.ingest(input).await.unwrap();
     assert_ne!(first.trips[0].id, next.trips[0].id);
     assert_eq!(
         next.trips[0].id,
-        RunId::mta_subway("0A 0809 101/102", eastern_service_date(at)).unwrap()
+        RunId::mta_subway(
+            "0A 0809 101/102",
+            backend::operations::identity::service_date(Source::MtaSubway, at),
+        )
+        .unwrap()
     );
     assert_eq!(next.positions[0].trip_id, Some(next.trips[0].id));
     let early = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(2))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(2))
         .await
         .unwrap();
     assert_eq!(
         early.anchors[&first.trips[0].id].observed_at,
-        at + Duration::seconds(1)
+        at + SignedDuration::from_secs(1)
     );
     let reassigned_time = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(3))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(3))
         .await
         .unwrap();
     assert!(reassigned_time.anchors.contains_key(&first.trips[0].id));
     let next_time = history
-        .load_trajectories(Source::MtaSubway, at + Duration::seconds(5))
+        .load_trajectories(Source::MtaSubway, at + SignedDuration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(
@@ -565,7 +577,7 @@ async fn vehicle_reassignment_keeps_run_identity_and_samples_belong_to_runs() {
             .anchors
             .get(&next.trips[0].id)
             .map(|s| s.observed_at),
-        Some(at + Duration::seconds(2))
+        Some(at + SignedDuration::from_secs(2))
     );
 }
 
@@ -815,12 +827,12 @@ async fn reused_provider_shape_names_do_not_reinterpret_accepted_live_or_histori
 #[tokio::test]
 async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() {
     let ctx = TestContext::new();
-    let base = Utc::now().trunc_subsecs(0) - Duration::hours(4);
+    let base = backend::utils::clock::trunc_secs(Timestamp::now()) - SignedDuration::from_hours(4);
     let t1 = base;
-    let t2 = base + Duration::minutes(1);
-    let t3 = base + Duration::minutes(2);
+    let t2 = base + SignedDuration::from_mins(1);
+    let t3 = base + SignedDuration::from_mins(2);
     let source = Source::MtaBus;
-    let start = base + Duration::hours(4);
+    let start = base + SignedDuration::from_hours(4);
     let clock_state = Arc::new(Mutex::new(start));
     let clock = Clock::Recorded(Arc::clone(&clock_state));
 
@@ -831,7 +843,11 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
     let stop2 = dataset.stops[1].id.clone();
     stores.network.persist(dataset).await.unwrap();
 
-    let run_id = RunId::scheduled_bus(source, "freeze-e2e", eastern_service_date(t1));
+    let run_id = RunId::scheduled_bus(
+        source,
+        "freeze-e2e",
+        backend::operations::identity::service_date(source, t1),
+    );
     let make_snapshot = |updated_at, include_first: bool| {
         let trip = TripRun {
             id: run_id,
@@ -842,7 +858,7 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
             direction: 0,
             created_at: t1,
             updated_at,
-            partition_date: eastern_service_date(t1),
+            partition_date: backend::operations::identity::service_date(source, t1),
             data: TripData::MtaBus(MtaBusData { deviation: Some(0) }),
         };
         let mut stops = Vec::new();
@@ -861,8 +877,8 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
             trip_id: run_id,
             stop_sequence: 2,
             stop_id: stop2.clone(),
-            arrival: t1 + Duration::minutes(5),
-            departure: t1 + Duration::minutes(5),
+            arrival: t1 + SignedDuration::from_mins(5),
+            departure: t1 + SignedDuration::from_mins(5),
             updated_at,
             data: StopTimeData::MtaBus(BusStopTimeData::default()),
         });
@@ -881,7 +897,7 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
         .await
         .unwrap();
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives the aged run.
-    *clock_state.lock().unwrap() = start + Duration::hours(2);
+    *clock_state.lock().unwrap() = start + SignedDuration::from_hours(2);
     stores
         .ingestor
         .ingest(make_snapshot(t2, false))
@@ -943,8 +959,8 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         .unwrap();
 
     // 1. MTA Bus: aged run so it retires to archive at checkpoint, testing crowding/deviation/swaps.
-    let bus_t0 = now - Duration::hours(5);
-    let bus_t1 = bus_t0 + Duration::seconds(30);
+    let bus_t0 = now - SignedDuration::from_hours(5);
+    let bus_t1 = bus_t0 + SignedDuration::from_secs(30);
     let bus_dataset = mta_bus_dataset();
     let bus_route = bus_dataset.routes[0].id.clone();
     let bus_stop1 = bus_dataset.stops[0].id.clone();
@@ -952,7 +968,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
     let bus_id = RunId::scheduled_bus(
         Source::MtaBus,
         "bus-telemetry",
-        eastern_service_date(bus_t0),
+        backend::operations::identity::service_date(Source::MtaBus, bus_t0),
     );
     let mut bus_trip = TripRun {
         id: bus_id,
@@ -963,7 +979,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         direction: 0,
         created_at: bus_t0,
         updated_at: bus_t0,
-        partition_date: eastern_service_date(bus_t0),
+        partition_date: backend::operations::identity::service_date(Source::MtaBus, bus_t0),
         data: TripData::MtaBus(MtaBusData {
             deviation: Some(-10),
         }),
@@ -978,7 +994,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         data: StopTimeData::MtaBus(BusStopTimeData::default()),
     };
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
-    let advanced_now = now + Duration::hours(2);
+    let advanced_now = now + SignedDuration::from_hours(2);
     *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
@@ -1012,7 +1028,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         deviation: Some(180),
     });
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
-    let advanced_now = now + Duration::hours(2);
+    let advanced_now = now + SignedDuration::from_hours(2);
     *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
@@ -1074,14 +1090,14 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
 
     // 2. NJT Bus (hot): occupancy_status and deviation over time.
     let njt_t0 = advanced_now;
-    let njt_t1 = njt_t0 + Duration::seconds(20);
+    let njt_t1 = njt_t0 + SignedDuration::from_secs(20);
     let njt_dataset = support::njt_bus_dataset();
     let njt_route = njt_dataset.routes[0].id.clone();
     let njt_stop = njt_dataset.stops[0].id.clone();
     let njt_id = RunId::scheduled_bus(
         Source::NjtBus,
         "njt-telemetry",
-        eastern_service_date(njt_t0),
+        backend::operations::identity::service_date(Source::NjtBus, njt_t0),
     );
     let mut njt_trip = TripRun {
         id: njt_id,
@@ -1092,7 +1108,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         direction: 0,
         created_at: njt_t0,
         updated_at: njt_t0,
-        partition_date: eastern_service_date(njt_t0),
+        partition_date: backend::operations::identity::service_date(Source::NjtBus, njt_t0),
         data: TripData::NjtBus(backend::operations::types::trip::NjtBusData {
             deviation: Some(30),
             headsign: "Terminus".into(),
@@ -1108,7 +1124,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
-    let advanced_now = now + Duration::hours(2);
+    let advanced_now = now + SignedDuration::from_hours(2);
     *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
@@ -1136,7 +1152,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         headsign: "Terminus".into(),
     });
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
-    let advanced_now = now + Duration::hours(2);
+    let advanced_now = now + SignedDuration::from_hours(2);
     *clock_state.lock().unwrap() = advanced_now;
     stores
         .ingestor
@@ -1187,7 +1203,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
     // 3. MTA Subway: located sample followed by geom: None sample does not pollute trajectory anchor.
     let mut sub = snapshot();
     let sub_t0 = sub.positions[0].updated_at;
-    let sub_t1 = sub_t0 + Duration::seconds(25);
+    let sub_t1 = sub_t0 + SignedDuration::from_secs(25);
     let sub_id = sub.trips[0].0.id;
     let sub_date = sub.trips[0].0.partition_date;
     let sub_point = geo::Point::new(-73.99, 40.75);

@@ -17,7 +17,7 @@ use crate::{
 
 #[tokio::test]
 async fn relocated_stop_cannot_anchor_a_retained_shape() {
-    let at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let at = jiff::Timestamp::from_second(1_780_000_000).unwrap();
     let trip = TripRun {
         id: crate::operations::identity::RunId::ZERO,
         original_id: "retained-run".into(),
@@ -27,7 +27,7 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::MtaBus(MtaBusData { deviation: None }),
     };
     let calls = vec![StopVisit {
@@ -86,7 +86,7 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
 
 #[tokio::test]
 async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_order() {
-    let at = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let at = jiff::Timestamp::from_second(1_780_000_000).unwrap();
     let trip = TripRun {
         id: crate::operations::identity::RunId::ZERO,
         original_id: "loop".into(),
@@ -96,7 +96,7 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::MtaBus(MtaBusData { deviation: None }),
     };
     let stop_data = StopData::MtaBus(MtaBusStopData {
@@ -144,8 +144,8 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
             trip_id: trip.id,
             stop_id: id.into(),
             stop_sequence: seq,
-            arrival: at + chrono::Duration::seconds(seconds),
-            departure: at + chrono::Duration::seconds(seconds),
+            arrival: at + jiff::SignedDuration::from_secs(seconds),
+            departure: at + jiff::SignedDuration::from_secs(seconds),
             updated_at: at,
             data: StopTimeData::MtaBus(BusStopTimeData::default()),
         })

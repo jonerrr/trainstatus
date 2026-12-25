@@ -28,14 +28,14 @@ fn collected_trip(route_id: &str, stop_ids: &[&str]) -> CollectedSnapshot {
         direction: 0,
         created_at: now,
         updated_at: now,
-        partition_date: crate::support::fixtures::eastern_service_date(now),
+        partition_date: backend::operations::identity::service_date(Source::MtaBus, now),
         data: TripData::MtaBus(MtaBusData { deviation: None }),
     };
     let stops = stop_ids
         .iter()
         .enumerate()
         .map(|(i, stop)| {
-            let arrival = now + chrono::Duration::minutes(i as i64 * 2);
+            let arrival = now + jiff::SignedDuration::from_mins(i as i64 * 2);
             StopVisit {
                 trip_id: id,
                 stop_sequence: i as i32,
@@ -90,7 +90,7 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
     let stores = test_owners(storage, Clock::System);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
     let at = fixed_time();
-    let later = at + chrono::Duration::seconds(1);
+    let later = at + jiff::SignedDuration::from_secs(1);
     let mut input = collected_trip("B94", &B94_STOP_IDS);
     input.positions.push(VehicleObservation {
         vehicle_id: input.trips[0].0.vehicle_id.clone(),
@@ -157,16 +157,16 @@ async fn historical_inputs_use_final_departure_and_past_history_points() {
     let storage = ctx.storage();
     let stores = test_owners(storage, Clock::System);
     stores.network.persist(mta_bus_dataset()).await.unwrap();
-    let at = fixed_time() - chrono::Duration::hours(1);
+    let at = fixed_time() - jiff::SignedDuration::from_hours(1);
     let mut input = collected_trip("B94", &B94_STOP_IDS);
-    input.trips[0].0.created_at = at - chrono::Duration::minutes(5);
-    input.trips[0].0.updated_at = at + chrono::Duration::hours(2);
+    input.trips[0].0.created_at = at - jiff::SignedDuration::from_mins(5);
+    input.trips[0].0.updated_at = at + jiff::SignedDuration::from_hours(2);
     for stop in &mut input.trips[0].1 {
-        stop.arrival = at - chrono::Duration::minutes(2);
-        stop.departure = at + chrono::Duration::minutes(1);
+        stop.arrival = at - jiff::SignedDuration::from_mins(2);
+        stop.departure = at + jiff::SignedDuration::from_mins(1);
     }
     let old_point = geo::Point::new(-73.948151, 40.744723);
-    let observed_at = at - chrono::Duration::seconds(20);
+    let observed_at = at - jiff::SignedDuration::from_secs(20);
     input.positions.push(VehicleObservation {
         vehicle_id: input.trips[0].0.vehicle_id.clone(),
         trip_id: Some((&input.trips[0].0).into()),
@@ -182,7 +182,7 @@ async fn historical_inputs_use_final_departure_and_past_history_points() {
         }),
     });
     let committed = stores.ingestor.ingest(input.clone()).await.unwrap();
-    input.positions[0].updated_at = at + chrono::Duration::seconds(20);
+    input.positions[0].updated_at = at + jiff::SignedDuration::from_secs(20);
     input.positions[0].geom = Some(Geom::from(geo::Point::new(-73.94, 40.75)));
     stores.ingestor.ingest(input).await.unwrap();
     let historical = stores

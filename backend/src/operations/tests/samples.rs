@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use super::support::TempStore;
 use crate::{
@@ -32,7 +32,7 @@ impl Replay {
     fn accept(
         &mut self,
         vehicle: &str,
-        time: DateTime<Utc>,
+        time: Timestamp,
         point: geo::Point<f64>,
         occupancy_status: OccupancyStatus,
         deviation: Option<i32>,
@@ -69,8 +69,12 @@ impl Replay {
 #[test]
 fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on_replay() {
     let context = TempStore::new();
-    let at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let id = RunId::scheduled_bus(Source::NjtBus, "long-gps", at.date_naive());
+    let at = Timestamp::from_second(1_700_000_000).unwrap();
+    let id = RunId::scheduled_bus(
+        Source::NjtBus,
+        "long-gps",
+        at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+    );
     let trip = TripRun {
         id,
         original_id: "long-gps".into(),
@@ -80,7 +84,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
         direction: 0,
         created_at: at,
         updated_at: at,
-        partition_date: at.date_naive(),
+        partition_date: at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
         data: TripData::NjtBus(NjtBusData {
             deviation: None,
             headsign: "Terminus".into(),
@@ -98,13 +102,13 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     for offset in 0..513 {
         replay.accept(
             "bus",
-            at + Duration::seconds(offset),
+            at + SignedDuration::from_secs(offset),
             geo::Point::new(-74.0 + offset as f64 / 1_000_000.0, 40.7),
             OccupancyStatus::ManySeatsAvailable,
             Some(offset as i32),
         );
     }
-    let late_at = at + Duration::milliseconds(300_500);
+    let late_at = at + SignedDuration::from_millis(300_500);
     let late_point = geo::Point::new(-73.5, 40.8);
     replay.accept(
         "late-report",
@@ -116,7 +120,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     for offset in 513..769 {
         replay.accept(
             "bus",
-            at + Duration::seconds(offset),
+            at + SignedDuration::from_secs(offset),
             geo::Point::new(-74.0 + offset as f64 / 1_000_000.0, 40.7),
             OccupancyStatus::Full,
             Some(offset as i32),
@@ -140,7 +144,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     };
     let series = &state.samples[&id];
     let mut expected: Vec<_> = (0..769)
-        .map(|offset| at + Duration::seconds(offset))
+        .map(|offset| at + SignedDuration::from_secs(offset))
         .collect();
     expected.push(late_at);
     expected.sort_unstable();
@@ -175,25 +179,25 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     assert_eq!(
         recovered
             .sample_store
-            .latest_anchor(series, late_at - Duration::microseconds(1))
+            .latest_anchor(series, late_at - SignedDuration::from_micros(1))
             .unwrap()
             .unwrap()
             .observed_at,
-        at + Duration::seconds(300)
+        at + SignedDuration::from_secs(300)
     );
     assert_eq!(
         recovered
             .sample_store
-            .latest_anchor(series, at + Duration::seconds(400))
+            .latest_anchor(series, at + SignedDuration::from_secs(400))
             .unwrap()
             .unwrap()
             .observed_at,
-        at + Duration::seconds(400)
+        at + SignedDuration::from_secs(400)
     );
     assert!(
         recovered
             .sample_store
-            .latest_anchor(series, at - Duration::microseconds(1))
+            .latest_anchor(series, at - SignedDuration::from_micros(1))
             .unwrap()
             .is_none()
     );

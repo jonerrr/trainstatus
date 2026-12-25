@@ -1,5 +1,5 @@
 use crate::{source::Source, utils::source_snapshot::SourceSnapshot};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Histogram, Meter},
@@ -25,12 +25,12 @@ const GAP: &[f64] = &[1., 5., 10., 25., 50., 100., 250., 500., 1000.];
 
 struct AlertSummary {
     count: usize,
-    committed_at: DateTime<Utc>,
+    committed_at: Timestamp,
 }
 pub struct TrajectorySummary {
     pub plans: usize,
     pub render_units: usize,
-    pub committed_at: Option<DateTime<Utc>>,
+    pub committed_at: Option<Timestamp>,
 }
 
 pub struct Metrics {
@@ -70,12 +70,8 @@ fn histogram(
 fn source_attrs() -> [[KeyValue; 1]; 3] {
     Source::ALL.map(|source| [KeyValue::new("trainstatus.source", source.as_str())])
 }
-fn age(now: DateTime<Utc>, committed: DateTime<Utc>) -> f64 {
-    (now - committed)
-        .num_microseconds()
-        .unwrap_or(i64::MAX)
-        .max(0) as f64
-        / 1_000_000.
+fn age(now: Timestamp, committed: Timestamp) -> f64 {
+    now.duration_since(committed).as_micros().max(0) as f64 / 1_000_000.
 }
 impl Metrics {
     pub fn new(meter: Meter) -> Self {
@@ -100,7 +96,7 @@ impl Metrics {
             .f64_observable_gauge("trainstatus.alerts.snapshot.age")
             .with_unit("s")
             .with_callback(move |observer| {
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for source in Source::ALL {
                     if let Some(summary) = alert_store.get(source) {
                         observer.observe(age(now, summary.committed_at), &attrs[source.index()]);
@@ -138,7 +134,7 @@ impl Metrics {
             .f64_observable_gauge("trainstatus.trajectory.snapshot.age")
             .with_unit("s")
             .with_callback(move |observer| {
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for source in Source::ALL {
                     if let Some(summary) = trajectory_store.get(source)
                         && let Some(committed) = summary.committed_at
@@ -256,7 +252,7 @@ impl Metrics {
             source,
             AlertSummary {
                 count,
-                committed_at: Utc::now(),
+                committed_at: Timestamp::now(),
             },
         );
     }
@@ -351,7 +347,7 @@ impl Metrics {
                 .f64_observable_gauge("trainstatus.live.snapshot.age")
                 .with_unit("s")
                 .with_callback(move |observer| {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     for source in Source::ALL {
                         if let Some(snapshot) = live.get(source) {
                             observer
@@ -414,7 +410,7 @@ impl Metrics {
                 .with_unit("s")
                 .with_callback(move |observer| {
                     if let Some(last) = age_handle.last_event_at() {
-                        observer.observe(age(Utc::now(), last), &[]);
+                        observer.observe(age(Timestamp::now(), last), &[]);
                     }
                 })
                 .build();

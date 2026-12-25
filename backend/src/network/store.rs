@@ -12,7 +12,7 @@ use crate::api::dto::catalog;
 use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,12 +66,9 @@ impl Network {
     ) -> anyhow::Result<bool> {
         self.ensure_publication_certain()?;
         match self.index.source_updated_at(source) {
-            Some(updated_at) => Ok(self
-                .clock
-                .now()
-                .signed_duration_since(updated_at)
-                .num_seconds()
-                > refresh.as_secs() as i64),
+            Some(updated_at) => Ok(
+                self.clock.now().duration_since(updated_at).as_secs() > refresh.as_secs() as i64
+            ),
             None => Ok(self.index.get(source).is_none()),
         }
     }
@@ -93,8 +90,8 @@ impl Network {
         &self,
         dataset: NetworkDataset,
         revision_id: uuid::Uuid,
-        imported_at: Option<DateTime<Utc>>,
-        on_complete: impl FnOnce(Result<DateTime<Utc>, &anyhow::Error>) + Send + 'static,
+        imported_at: Option<Timestamp>,
+        on_complete: impl FnOnce(Result<Timestamp, &anyhow::Error>) + Send + 'static,
     ) -> anyhow::Result<()> {
         let network = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -149,7 +146,7 @@ impl Network {
         &self,
         dataset: NetworkDataset,
         revision_id: uuid::Uuid,
-        imported_at: DateTime<Utc>,
+        imported_at: Timestamp,
     ) -> anyhow::Result<PreparedPublication> {
         let source = dataset.source;
         let existing = NetworkBundle::load_schedules(&self.storage, source)?;
@@ -230,7 +227,7 @@ fn build_bundle(
     schedules: Vec<ScheduledTripRecord>,
     catalog: super::catalog::CatalogResponse,
     revision_id: uuid::Uuid,
-    updated_at: chrono::DateTime<Utc>,
+    updated_at: jiff::Timestamp,
 ) -> NetworkBundle {
     NetworkBundle {
         source: dataset.source,

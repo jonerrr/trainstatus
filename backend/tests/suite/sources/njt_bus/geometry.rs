@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::support::{TestContext, test_owners};
 use backend::{
@@ -20,7 +20,7 @@ struct Scenario {
     network: Network,
     feed: FeedMessage,
     dataset: backend::network::dataset::NetworkDataset,
-    now: chrono::DateTime<Utc>,
+    now: jiff::Timestamp,
     _context: TestContext,
 }
 
@@ -44,7 +44,7 @@ async fn scenario() -> Scenario {
         .values()
         .find(|t| t.shape_id.as_deref() == Some("87-3"))
         .unwrap();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let first = &scheduled.stop_times[0].stop;
     let canonical_first = built
         .dataset
@@ -59,14 +59,14 @@ async fn scenario() -> Scenario {
     stores.network.persist(built.dataset.clone()).await.unwrap();
     let network = stores.network;
     let update = TripUpdate {
-        timestamp: Some(now.timestamp() as u64),
+        timestamp: Some(now.as_second() as u64),
         trip: feed::TripDescriptor {
             trip_id: Some(scheduled.id.clone()),
             route_id: Some(scheduled.route_id.clone()),
             direction_id: Some(scheduled.direction_id.unwrap() as u32),
             start_date: Some(
-                now.with_timezone(&chrono_tz::America::New_York)
-                    .format("%Y%m%d")
+                now.to_zoned_datetime(Source::NjtBus.timezone())
+                    .strftime("%Y%m%d")
                     .to_string(),
             ),
             start_time: Some("00:00:00".into()),
@@ -82,7 +82,7 @@ async fn scenario() -> Scenario {
             .enumerate()
             .take(8)
             .map(|(i, st)| {
-                let t = now.timestamp() + 30 + i as i64 * 90;
+                let t = now.as_second() + 30 + i as i64 * 90;
                 feed::trip_update::StopTimeUpdate {
                     stop_sequence: Some(st.stop_sequence),
                     stop_id: Some(if i == 0 {
@@ -107,7 +107,7 @@ async fn scenario() -> Scenario {
     let position = feed::VehiclePosition {
         trip: Some(update.trip.clone()),
         vehicle: update.vehicle.clone(),
-        timestamp: Some(now.timestamp() as u64),
+        timestamp: Some(now.as_second() as u64),
         stop_id: Some("test-gate".into()),
         position: Some(feed::Position {
             latitude: first.latitude.unwrap() as f32,
@@ -119,7 +119,7 @@ async fn scenario() -> Scenario {
     let feed = FeedMessage {
         header: feed::FeedHeader {
             gtfs_realtime_version: "2.0".into(),
-            timestamp: Some(now.timestamp() as u64),
+            timestamp: Some(now.as_second() as u64),
             ..Default::default()
         },
         entity: vec![
@@ -225,13 +225,13 @@ async fn exact_pattern_and_gate_remap_survive_ingestion_replay() {
 #[tokio::test]
 async fn pattern_metadata_fills_missing_route_and_rejects_wrong_direction() {
     let dataset = crate::support::njt_bus_dataset();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut unmatched = NetworkRevision::from_dataset(&dataset);
     for pattern in std::sync::Arc::make_mut(&mut unmatched.trip_patterns).values_mut() {
         pattern.shape_id = None;
     }
     let update = TripUpdate {
-        timestamp: Some(now.timestamp() as u64),
+        timestamp: Some(now.as_second() as u64),
         trip: feed::TripDescriptor {
             trip_id: Some("1".into()),
             route_id: None,
@@ -248,7 +248,7 @@ async fn pattern_metadata_fills_missing_route_and_rejects_wrong_direction() {
             stop_sequence: Some(1),
             stop_id: Some("6509".into()),
             arrival: Some(feed::trip_update::StopTimeEvent {
-                time: Some(now.timestamp() + 60),
+                time: Some(now.as_second() + 60),
                 ..Default::default()
             }),
             ..Default::default()
@@ -258,7 +258,7 @@ async fn pattern_metadata_fills_missing_route_and_rejects_wrong_direction() {
     let mut feed = FeedMessage {
         header: feed::FeedHeader {
             gtfs_realtime_version: "2.0".into(),
-            timestamp: Some(now.timestamp() as u64),
+            timestamp: Some(now.as_second() as u64),
             ..Default::default()
         },
         entity: vec![feed::FeedEntity {

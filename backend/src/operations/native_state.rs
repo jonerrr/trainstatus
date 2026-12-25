@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use super::active::{ArchivedRun, ShapeBinding};
 use super::history::{GpsSample, ObservationSample};
@@ -35,9 +35,9 @@ impl<S: SourceSpec> Default for State<S> {
 #[derive(Clone, Copy)]
 pub struct RunSummary {
     pub id: RunId,
-    pub partition_date: chrono::NaiveDate,
-    pub updated_at: DateTime<Utc>,
-    pub max_departure: Option<DateTime<Utc>>,
+    pub partition_date: jiff::civil::Date,
+    pub updated_at: Timestamp,
+    pub max_departure: Option<Timestamp>,
 }
 
 impl<S: SourceSpec> State<S> {
@@ -85,7 +85,7 @@ impl<S: SourceSpec> State<S> {
         self.runs.get(id).map(|run| run.geometry.bindings())
     }
 
-    pub fn max_departure(&self, id: &RunId) -> Option<DateTime<Utc>> {
+    pub fn max_departure(&self, id: &RunId) -> Option<Timestamp> {
         self.runs.get(id)?.bounds.map(|bounds| bounds.max_departure)
     }
 
@@ -105,8 +105,8 @@ impl<S: SourceSpec> State<S> {
             .collect()
     }
 
-    pub fn runs_for_window(&self, at: DateTime<Utc>, route_ids: Option<&[String]>) -> Vec<TripRun> {
-        let end = at + Duration::hours(4);
+    pub fn runs_for_window(&self, at: Timestamp, route_ids: Option<&[String]>) -> Vec<TripRun> {
+        let end = at + SignedDuration::from_hours(4);
         let mut trips: Vec<_> = self
             .runs
             .values()
@@ -137,10 +137,11 @@ impl<S: SourceSpec> State<S> {
             .cloned()
             .map(|visit| visit.into_edge(run.id, run_updated_at))
             .collect();
-        let (min_call, max_call) = run.bounds.map_or(
-            (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MIN_UTC),
-            |bounds| (bounds.min_call, bounds.max_call),
-        );
+        let (min_call, max_call) = run
+            .bounds
+            .map_or((Timestamp::MIN, Timestamp::MIN), |bounds| {
+                (bounds.min_call, bounds.max_call)
+            });
         let samples = self
             .samples
             .get(&trip.id)
@@ -181,8 +182,8 @@ impl<S: SourceSpec> State<S> {
         self.samples.remove(id);
     }
 
-    pub fn prune_stale_positions(&mut self, now: DateTime<Utc>) {
-        let cutoff = now - Duration::hours(2);
+    pub fn prune_stale_positions(&mut self, now: Timestamp) {
+        let cutoff = now - SignedDuration::from_hours(2);
         self.positions.retain(|_, position| {
             position.updated_at >= cutoff
                 || position
@@ -305,7 +306,7 @@ impl SourceState {
         }
     }
 
-    pub fn max_departure(&self, id: &RunId) -> Option<DateTime<Utc>> {
+    pub fn max_departure(&self, id: &RunId) -> Option<Timestamp> {
         match self {
             Self::MtaBus(state) => state.max_departure(id),
             Self::MtaSubway(state) => state.max_departure(id),
@@ -321,7 +322,7 @@ impl SourceState {
         }
     }
 
-    pub fn runs_for_window(&self, at: DateTime<Utc>, route_ids: Option<&[String]>) -> Vec<TripRun> {
+    pub fn runs_for_window(&self, at: Timestamp, route_ids: Option<&[String]>) -> Vec<TripRun> {
         match self {
             Self::MtaBus(state) => state.runs_for_window(at, route_ids),
             Self::MtaSubway(state) => state.runs_for_window(at, route_ids),
@@ -353,7 +354,7 @@ impl SourceState {
         }
     }
 
-    pub fn prune_stale_positions(&mut self, now: DateTime<Utc>) {
+    pub fn prune_stale_positions(&mut self, now: Timestamp) {
         match self {
             Self::MtaBus(state) => state.prune_stale_positions(now),
             Self::MtaSubway(state) => state.prune_stale_positions(now),
@@ -411,11 +412,7 @@ pub enum HotSampleSeries {
 
 impl HotSampleSeries {
     /// Reads the latest located GPS anchor in `[at - 5 min, at]`.
-    pub fn latest_anchor(
-        &self,
-        store: &SampleStore,
-        at: DateTime<Utc>,
-    ) -> Result<Option<GpsSample>> {
+    pub fn latest_anchor(&self, store: &SampleStore, at: Timestamp) -> Result<Option<GpsSample>> {
         match self {
             Self::MtaBus(series) => store.latest_anchor(series, at),
             Self::MtaSubway(series) => store.latest_anchor(series, at),
@@ -427,7 +424,7 @@ impl HotSampleSeries {
     pub fn latest_observation(
         &self,
         store: &SampleStore,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<ObservationSample>> {
         match self {
             Self::MtaBus(series) => store.latest_observation(series, at),
@@ -449,8 +446,8 @@ impl HotSampleSeries {
     pub fn window(
         &self,
         store: &SampleStore,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<Vec<ObservationSample>> {
         match self {
             Self::MtaBus(series) => store.window(series, start, end),

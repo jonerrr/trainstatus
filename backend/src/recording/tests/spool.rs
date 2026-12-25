@@ -1,6 +1,6 @@
 use std::{fs::OpenOptions, io::Write};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use super::{TempDir, attempt, body_resp};
@@ -23,8 +23,8 @@ fn identical_static_bytes_on_two_dates_keep_distinct_bindings_and_pin_old_revisi
     let session = Uuid::now_v7();
     let rev1 = Uuid::now_v7();
     let rev2 = Uuid::now_v7();
-    let day1: DateTime<Utc> = "2026-10-07T02:00:00Z".parse().unwrap();
-    let day2: DateTime<Utc> = "2026-10-08T02:00:00Z".parse().unwrap();
+    let day1: Timestamp = "2026-10-07T02:00:00Z".parse().unwrap();
+    let day2: Timestamp = "2026-10-08T02:00:00Z".parse().unwrap();
     let responses = [body_resp("gtfs", None, b"same-bytes")];
 
     let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
@@ -42,7 +42,7 @@ fn identical_static_bytes_on_two_dates_keep_distinct_bindings_and_pin_old_revisi
     let rec = attempt(
         session,
         StreamKind::Realtime,
-        day2 + chrono::Duration::seconds(5),
+        day2 + jiff::SignedDuration::from_secs(5),
         AttemptOutcome::Success,
         Some(rev1),
         PayloadRef::Inline(vec![]),
@@ -54,7 +54,7 @@ fn identical_static_bytes_on_two_dates_keep_distinct_bindings_and_pin_old_revisi
     let missing_rec = attempt(
         session,
         StreamKind::Realtime,
-        day2 + chrono::Duration::seconds(10),
+        day2 + jiff::SignedDuration::from_secs(10),
         AttemptOutcome::Success,
         Some(missing_rev),
         PayloadRef::Inline(vec![]),
@@ -81,9 +81,9 @@ fn capture_order_survives_unclean_recovery_with_deduplicated_payloads() {
     let dir = TempDir::new("ordering");
     let source = Source::MtaBus;
     let session = Uuid::now_v7();
-    let t0: DateTime<Utc> = "2026-10-07T01:00:00Z".parse().unwrap();
-    let t1 = t0 + chrono::Duration::seconds(10);
-    let t2 = t0 + chrono::Duration::seconds(20);
+    let t0: Timestamp = "2026-10-07T01:00:00Z".parse().unwrap();
+    let t1 = t0 + jiff::SignedDuration::from_secs(10);
+    let t2 = t0 + jiff::SignedDuration::from_secs(20);
 
     let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
     spool
@@ -120,7 +120,7 @@ fn capture_order_survives_unclean_recovery_with_deduplicated_payloads() {
     let mut late = attempt(
         session,
         StreamKind::Realtime,
-        t2 + TimeDelta::nanoseconds(1),
+        t2 + SignedDuration::from_nanos(1),
         AttemptOutcome::Failed,
         None,
         PayloadRef::Blob(digest2),
@@ -153,7 +153,7 @@ fn capture_order_survives_unclean_recovery_with_deduplicated_payloads() {
             source,
             Record::SessionEnded {
                 id: session,
-                at: t2 + chrono::Duration::seconds(5),
+                at: t2 + jiff::SignedDuration::from_secs(5),
             },
         )
         .unwrap();
@@ -163,7 +163,7 @@ fn capture_order_survives_unclean_recovery_with_deduplicated_payloads() {
     let first = reader.next_attempt().unwrap().unwrap();
     let second = reader.next_attempt().unwrap().unwrap();
     assert_eq!(first.event_at(), t2);
-    assert_eq!(second.event_at(), t2 + TimeDelta::nanoseconds(1));
+    assert_eq!(second.event_at(), t2 + SignedDuration::from_nanos(1));
     assert_eq!(second.completed_at, t1);
     assert_eq!(
         load_payload_blob(&dir.0, source, &digest1).unwrap()[0].name,
@@ -182,12 +182,12 @@ fn poll_reader_streams_rotations_and_spool_rejects_backdated_capture() {
     let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
     let source = Source::MtaBus;
     let session = Uuid::now_v7();
-    let start: DateTime<Utc> = "2026-10-07T01:00:00Z".parse().unwrap();
+    let start: Timestamp = "2026-10-07T01:00:00Z".parse().unwrap();
     let record = |seconds| {
         Record::Attempt(attempt(
             session,
             StreamKind::Realtime,
-            start + TimeDelta::seconds(seconds),
+            start + SignedDuration::from_secs(seconds),
             AttemptOutcome::Failed,
             None,
             PayloadRef::Inline(vec![]),
@@ -202,13 +202,21 @@ fn poll_reader_streams_rotations_and_spool_rejects_backdated_capture() {
     drop(spool);
 
     let reopened = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
-    assert_eq!(reopened.last_at(source), Some(start + TimeDelta::hours(1)));
-    let mut reader =
-        PollReader::open(&dir.0, source, Some(start + TimeDelta::seconds(1)), None).unwrap();
+    assert_eq!(
+        reopened.last_at(source),
+        Some(start + SignedDuration::from_hours(1))
+    );
+    let mut reader = PollReader::open(
+        &dir.0,
+        source,
+        Some(start + SignedDuration::from_secs(1)),
+        None,
+    )
+    .unwrap();
     for expected in [10, 3600] {
         assert_eq!(
             reader.next_attempt().unwrap().unwrap().event_at(),
-            start + TimeDelta::seconds(expected)
+            start + SignedDuration::from_secs(expected)
         );
     }
     assert!(reader.next_attempt().unwrap().is_none());

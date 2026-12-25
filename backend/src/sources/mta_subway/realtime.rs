@@ -3,7 +3,7 @@ use crate::integrations::{
     provider::{Input, Inputs},
 };
 use crate::operations::{
-    identity::{RunId, RunRef, eastern_service_date},
+    identity::{RunId, RunRef, service_date},
     source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{MtaSubwayPositionData, PositionData},
@@ -14,7 +14,7 @@ use crate::operations::{
     },
 };
 use crate::source::Source;
-use chrono::{DateTime, NaiveTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use tracing::warn;
 
@@ -119,12 +119,12 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
         // rather than the polling clock, so retries do not change run identity.
         let reference = helium_trip
             .updated_at
-            .and_then(|ts| DateTime::from_timestamp(ts, 0))
+            .and_then(|ts| Timestamp::from_second(ts).ok())
             .or_else(|| {
                 helium_trip
                     .stops
                     .first()
-                    .and_then(|stop| DateTime::from_timestamp(stop.est_arrive_at, 0))
+                    .and_then(|stop| Timestamp::from_second(stop.est_arrive_at).ok())
             });
         let Some(reference) = reference else {
             continue;
@@ -141,7 +141,7 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
 
         let updated_at = helium_trip
             .updated_at
-            .and_then(|ts| DateTime::from_timestamp(ts, 0))
+            .and_then(|ts| Timestamp::from_second(ts).ok())
             .unwrap_or(reference);
 
         let consist = helium_trip.consist.as_ref().map(|c| Consist {
@@ -149,7 +149,7 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
             car_length_feet: c.car_length_feet,
         });
 
-        let service_date = eastern_service_date(created_at);
+        let service_date = service_date(Source::MtaSubway, created_at);
         let Some(run_id) = RunId::mta_subway(&helium_trip.trip_id, service_date) else {
             warn!(
                 trainstatus.source = Source::MtaSubway.as_str(),
@@ -188,7 +188,7 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
             .iter()
             .enumerate()
             .filter_map(|(index, stop)| {
-                let arrival = DateTime::from_timestamp(stop.est_arrive_at, 0)?;
+                let arrival = Timestamp::from_second(stop.est_arrive_at).ok()?;
                 Some(CollectedVisit {
                     trip_id: run_id,
                     stop_sequence: i32::try_from(index).ok()?,
@@ -268,7 +268,7 @@ fn normalize_subway_direction(direction: &str) -> Option<i16> {
 /// - Get today's date in Eastern Time
 /// - If the resulting datetime is >6 hours in the future, use yesterday (trip from previous day still in feed)
 /// - If the resulting datetime is >18 hours in the past, use tomorrow (trip just past midnight)
-fn parse_created_at_from_trip_id(trip_id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+fn parse_created_at_from_trip_id(trip_id: &str, now: Timestamp) -> Option<Timestamp> {
     let parts: Vec<&str> = trip_id.split_whitespace().collect();
     if parts.len() < 2 {
         return None;
@@ -292,24 +292,24 @@ fn parse_created_at_from_trip_id(trip_id: &str, now: DateTime<Utc>) -> Option<Da
     let ss: u32 = if has_plus { 30 } else { 0 };
 
     // Helium HHMM is provider wall time, not elapsed GTFS service time.
-    let origin_time = NaiveTime::from_hms_opt(hh, mm, ss)?;
+    let origin_time = jiff::civil::Time::new(hh as i8, mm as i8, ss as i8, 0).ok()?;
 
-    // Determine the service date in Eastern Time
-    let now_et = now.with_timezone(&chrono_tz::America::New_York);
-    let today_et = now_et.date_naive();
+    // Determine the service date in the agency-local timezone
+    let tz = Source::MtaSubway.timezone();
+    let today_et = now.to_zoned_datetime(tz.clone()).date();
 
     // Try today first
-    let candidate = CollectedTrip::created_at(today_et, origin_time)?;
-    let diff_hours = (candidate - now).num_hours();
+    let candidate = CollectedTrip::created_at(today_et, origin_time, &tz)?;
+    let diff_hours = candidate.duration_since(now).as_hours();
 
     if diff_hours > 6 {
         // Origin time is far in the future — this trip is from yesterday's service
-        let yesterday = today_et - chrono::Duration::days(1);
-        CollectedTrip::created_at(yesterday, origin_time)
+        let yesterday = today_et.yesterday().ok()?;
+        CollectedTrip::created_at(yesterday, origin_time, &tz)
     } else if diff_hours < -18 {
         // Origin time is far in the past — this trip is from tomorrow's service (just past midnight)
-        let tomorrow = today_et + chrono::Duration::days(1);
-        CollectedTrip::created_at(tomorrow, origin_time)
+        let tomorrow = today_et.tomorrow().ok()?;
+        CollectedTrip::created_at(tomorrow, origin_time, &tz)
     } else {
         Some(candidate)
     }

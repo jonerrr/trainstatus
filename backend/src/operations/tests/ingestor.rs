@@ -8,7 +8,7 @@ use crate::network::{
     },
 };
 use crate::operations::{
-    identity::{RunId, eastern_service_date},
+    identity::{RunId, service_date},
     ingestor::OperationsIngestor,
     live::LiveSnapshots,
     source::CollectedSnapshot,
@@ -20,7 +20,7 @@ use crate::operations::{
 use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -41,11 +41,11 @@ impl Drop for TempDir {
     }
 }
 
-fn fixed_clock(at: DateTime<Utc>) -> Clock {
+fn fixed_clock(at: Timestamp) -> Clock {
     Clock::Recorded(Arc::new(Mutex::new(at)))
 }
 
-async fn setup(at: DateTime<Utc>) -> (TempDir, Network, OperationsIngestor, LiveSnapshots, Clock) {
+async fn setup(at: Timestamp) -> (TempDir, Network, OperationsIngestor, LiveSnapshots, Clock) {
     let dir = TempDir::new();
     let storage = Storage::open(&dir.0).unwrap();
     let index = NetworkIndex::new();
@@ -86,8 +86,8 @@ async fn setup(at: DateTime<Utc>) -> (TempDir, Network, OperationsIngestor, Live
     (dir, network, ingestor, live, clock)
 }
 
-fn snapshot_with(label: &str, route_id: &str, at: DateTime<Utc>) -> CollectedSnapshot {
-    let service_date = eastern_service_date(at);
+fn snapshot_with(label: &str, route_id: &str, at: Timestamp) -> CollectedSnapshot {
+    let service_date = service_date(Source::NjtBus, at);
     let id = RunId::scheduled_bus(Source::NjtBus, label, service_date);
     let trip = TripRun {
         id,
@@ -108,8 +108,8 @@ fn snapshot_with(label: &str, route_id: &str, at: DateTime<Utc>) -> CollectedSna
         trip_id: id,
         stop_sequence: 1,
         stop_id: "S1".into(),
-        arrival: at + Duration::minutes(5),
-        departure: at + Duration::minutes(6),
+        arrival: at + SignedDuration::from_mins(5),
+        departure: at + SignedDuration::from_mins(6),
         updated_at: at,
         data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
@@ -134,7 +134,7 @@ fn empty_snapshot() -> CollectedSnapshot {
 
 #[tokio::test]
 async fn cancellation_after_dispatch_still_commits_and_publishes() {
-    let at = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let at = Timestamp::from_second(1_780_000_000).unwrap();
     let (dir, network, ingestor, live, clock) = setup(at).await;
     let mut rx = live.subscribe(Source::NjtBus);
 
@@ -173,7 +173,7 @@ async fn cancellation_after_dispatch_still_commits_and_publishes() {
 
 #[tokio::test]
 async fn failed_commit_preserves_live_and_empty_poll_clears_it() {
-    let at = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let at = Timestamp::from_second(1_780_000_000).unwrap();
     let (_dir, _network, ingestor, live, _clock) = setup(at).await;
 
     ingestor
@@ -222,7 +222,7 @@ async fn failed_commit_preserves_live_and_empty_poll_clears_it() {
 
 #[tokio::test]
 async fn concurrent_same_source_commits_serialize_through_publication() {
-    let at = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+    let at = Timestamp::from_second(1_780_000_000).unwrap();
     let (dir, network, ingestor, live, clock) = setup(at).await;
 
     let mut handles = Vec::new();

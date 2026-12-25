@@ -5,7 +5,7 @@ pub mod static_restart;
 
 use anyhow::{Context, Result, ensure};
 use backend::{operations::history::History, source::Source};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -81,7 +81,7 @@ pub fn process_write_bytes() -> Result<u64> {
     Ok(bytes.parse()?)
 }
 
-pub async fn history_probe(history: &History, source: Source, at: DateTime<Utc>) -> Result<Value> {
+pub async fn history_probe(history: &History, source: Source, at: Timestamp) -> Result<Value> {
     let start = Instant::now();
     let service = history.load(source, at, None).await?;
     let first_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -105,7 +105,7 @@ pub async fn history_probe(history: &History, source: Source, at: DateTime<Utc>)
             source,
             trip.id,
             trip.partition_date,
-            at - chrono::Duration::minutes(5),
+            at - jiff::SignedDuration::from_mins(5),
             at,
         )
         .await?;

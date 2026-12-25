@@ -1,6 +1,9 @@
 use anyhow::bail;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use chrono_tz::America::New_York;
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+    tz::{AmbiguousOffset, TimeZone},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::warn;
 use utoipa::ToSchema;
@@ -19,10 +22,10 @@ pub struct TripRun<I = RunId> {
     /// For the MTA buses, the direction is 0 or 1, but it corresponds to which stops the bus serves, not cardinality. You can determine this by looking at the `RouteStop` data for the stops the trip serves.
     pub direction: i16,
     /// Provider run start, including its service-date offset. Never the polling time.
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    /// Eastern service date assigned on first acceptance; drives archive head placement.
-    pub partition_date: NaiveDate,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// Agency-local service date assigned on first acceptance; drives archive head placement.
+    pub partition_date: Date,
     pub data: TripData,
 }
 
@@ -72,25 +75,19 @@ pub enum TripData {
 }
 
 impl<I> TripRun<I> {
-    // when daylight savings time changes, this will error so we need to handle that
-    // im not sure if its correct to choose earliest time or latest time
-    pub fn created_at(start_date: NaiveDate, start_time: NaiveTime) -> Option<DateTime<Utc>> {
-        let local_time = NaiveDateTime::new(start_date, start_time);
-
-        let dt = match New_York.from_local_datetime(&local_time) {
-            chrono::LocalResult::Single(dt) => dt,
-            chrono::LocalResult::Ambiguous(dt1, _dt2) => dt1, // Choose the earliest time
-            chrono::LocalResult::None => {
+    pub fn created_at(start_date: Date, start_time: Time, tz: &TimeZone) -> Option<Timestamp> {
+        let local_time = start_date.to_datetime(start_time);
+        match tz.to_ambiguous_timestamp(local_time).offset() {
+            AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(local_time).ok(),
+            AmbiguousOffset::Fold { before, .. } => before.to_timestamp(local_time).ok(),
+            AmbiguousOffset::Gap { .. } => {
                 warn!(
                     "Failed to convert local time to datetime: {} {}",
                     start_date, start_time
                 );
-                return None;
+                None
             }
         }
-        .with_timezone(&Utc);
-
-        Some(dt)
     }
 }
 
@@ -102,10 +99,10 @@ pub struct StopVisit<I = RunId> {
     /// is a separate visit.
     pub stop_sequence: i32,
     pub stop_id: String,
-    pub arrival: DateTime<Utc>,
-    pub departure: DateTime<Utc>,
+    pub arrival: Timestamp,
+    pub departure: Timestamp,
     /// Feed timestamp when this stop visit was last seen in the provider update.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub data: StopTimeData,
 }
 

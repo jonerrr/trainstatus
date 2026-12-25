@@ -1,17 +1,18 @@
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
-use chrono_tz::America::New_York;
+use std::sync::Arc;
+
 use gtfs_structures::Exception;
+use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 
 use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
-use std::sync::Arc;
 
 pub fn expand_gtfs(
     gtfs: &gtfs_structures::Gtfs,
-    at: DateTime<Utc>,
+    at: Timestamp,
+    tz: &TimeZone,
     mut prepare: impl FnMut(&mut TripTemplate),
 ) -> Vec<ScheduledTrip> {
-    let today = at.with_timezone(&New_York).date_naive();
-    let dates = [today.pred_opt(), Some(today), today.succ_opt()];
+    let today = at.to_zoned_datetime(tz.clone()).date();
+    let dates = [today.yesterday().ok(), Some(today), today.tomorrow().ok()];
 
     let mut scheduled_trips = Vec::new();
 
@@ -22,7 +23,7 @@ pub fn expand_gtfs(
         let eligible = dates.map(|date| {
             date.filter(|date| {
                 runs_on_date(&trip.service_id, *date, gtfs)
-                    && gtfs_datetime(*date, start_seconds).is_some()
+                    && gtfs_datetime(*date, start_seconds, tz).is_some()
             })
         });
         if eligible.iter().all(Option::is_none) {
@@ -61,28 +62,22 @@ pub fn expand_gtfs(
     scheduled_trips
 }
 
-fn runs_on_date(service_id: &str, date: NaiveDate, gtfs: &gtfs_structures::Gtfs) -> bool {
-    let Ok(jiff_date) =
-        jiff::civil::Date::new(date.year() as i16, date.month() as i8, date.day() as i8)
-    else {
-        return false;
-    };
-
+fn runs_on_date(service_id: &str, date: Date, gtfs: &gtfs_structures::Gtfs) -> bool {
     let calendar = gtfs.calendar.get(service_id);
     let calendar_dates = gtfs.calendar_dates.get(service_id);
 
     let mut runs = false;
 
     if let Some(cal) = calendar
-        && jiff_date >= cal.start_date
-        && jiff_date <= cal.end_date
+        && date >= cal.start_date
+        && date <= cal.end_date
     {
-        runs = cal.valid_weekday(jiff_date);
+        runs = cal.valid_weekday(date);
     }
 
     if let Some(dates) = calendar_dates {
         for cd in dates {
-            if cd.date == jiff_date {
+            if cd.date == date {
                 match cd.exception_type {
                     Exception::Added => runs = true,
                     Exception::Deleted => runs = false,
@@ -95,14 +90,15 @@ fn runs_on_date(service_id: &str, date: NaiveDate, gtfs: &gtfs_structures::Gtfs)
 }
 
 /// GTFS elapsed seconds are measured from service-day noon minus twelve hours.
-pub fn gtfs_datetime(date: NaiveDate, elapsed_seconds: u32) -> Option<DateTime<Utc>> {
-    let noon = New_York
-        .from_local_datetime(&date.and_hms_opt(12, 0, 0)?)
-        .single()?
-        .with_timezone(&Utc);
-    noon.checked_add_signed(chrono::Duration::seconds(
+pub fn gtfs_datetime(date: Date, elapsed_seconds: u32, tz: &TimeZone) -> Option<Timestamp> {
+    let noon = tz
+        .to_ambiguous_timestamp(date.at(12, 0, 0, 0))
+        .unambiguous()
+        .ok()?;
+    noon.checked_add(SignedDuration::from_secs(
         i64::from(elapsed_seconds) - 43_200,
     ))
+    .ok()
 }
 
 #[cfg(test)]
