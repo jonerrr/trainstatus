@@ -65,9 +65,35 @@ impl BlockStore {
         self.root.as_path()
     }
 
+    pub fn block_path(&self, id: ContentId) -> PathBuf {
+        self.root.join(format!("{id}.trsb"))
+    }
+
+    pub fn remove_blocks(&self, ids: &[ContentId]) -> anyhow::Result<()> {
+        let mut removed = false;
+        for &id in ids {
+            self.readers.invalidate(&id);
+            let path = self.block_path(id);
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("remove obsolete block {}", path.display()));
+                }
+            }
+        }
+        // Release cache-owned descriptors as well as directory entries.
+        self.readers.run_pending_tasks();
+        if removed {
+            File::open(self.root())?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Called only after checkpoint publication and WAL reset, with all reader roots pinned.
     pub fn collect_garbage(&self, live: &HashSet<ContentId>) -> anyhow::Result<()> {
-        let mut removed = false;
+        let mut obsolete = Vec::new();
         for entry in fs::read_dir(self.root())? {
             let entry = entry?;
             let path = entry.path();
@@ -81,45 +107,23 @@ impl BlockStore {
                 continue;
             };
             if !live.contains(&id) {
-                self.readers.invalidate(&id);
-                fs::remove_file(&path)
-                    .with_context(|| format!("remove obsolete block {}", path.display()))?;
-                removed = true;
+                obsolete.push(id);
             }
         }
-        // Release cache-owned descriptors as well as directory entries.
-        self.readers.run_pending_tasks();
-        if removed {
-            File::open(self.root())?.sync_all()?;
-        }
-        Ok(())
+        self.remove_blocks(&obsolete)
     }
 
     pub fn write<T: Serialize>(&self, records: &[T]) -> anyhow::Result<Vec<RecordRef>> {
-        let mut references = Vec::with_capacity(records.len());
-        let mut pending = Vec::with_capacity(records.len().min(MAX_RECORDS));
-        let mut size = 0;
-        for record in records {
-            let bytes = encode_to_file_bytes(record)?;
-            if !pending.is_empty()
-                && (size + bytes.len() > TARGET_BLOCK_BYTES || pending.len() == MAX_RECORDS)
-            {
-                self.seal(&pending, &mut references)?;
-                pending.clear();
-                size = 0;
-            }
-            size += bytes.len();
-            pending.push(bytes);
-        }
-        if !pending.is_empty() {
-            self.seal(&pending, &mut references)?;
-        }
-        Ok(references)
+        let encoded = records
+            .iter()
+            .map(encode_to_file_bytes)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.write_raw(encoded)
     }
 
-    pub fn write_raw(&self, records: &[Vec<u8>]) -> anyhow::Result<Vec<RecordRef>> {
+    pub fn write_raw(&self, records: Vec<Vec<u8>>) -> anyhow::Result<Vec<RecordRef>> {
         let mut references = Vec::with_capacity(records.len());
-        let mut pending: Vec<Vec<u8>> = Vec::with_capacity(records.len().min(MAX_RECORDS));
+        let mut pending = Vec::with_capacity(records.len().min(MAX_RECORDS));
         let mut size = 0;
         for bytes in records {
             if !pending.is_empty()
@@ -130,7 +134,7 @@ impl BlockStore {
                 size = 0;
             }
             size += bytes.len();
-            pending.push(bytes.clone());
+            pending.push(bytes);
         }
         if !pending.is_empty() {
             self.seal(&pending, &mut references)?;
@@ -188,7 +192,7 @@ impl BlockStore {
             hash.update(bytes);
         }
         let id = ContentId::from_bytes(*hash.finalize().as_bytes());
-        let path = self.root.join(format!("{id}.trsb"));
+        let path = self.block_path(id);
         self.publish(&path, id, &directory, records)?;
         references.extend((0..records.len()).map(|slot| RecordRef {
             block: id,
@@ -239,7 +243,7 @@ impl BlockStore {
     }
 
     fn open_reader(&self, id: ContentId) -> anyhow::Result<BlockReader> {
-        let path = self.root.join(format!("{id}.trsb"));
+        let path = self.block_path(id);
         let mut file =
             File::open(&path).with_context(|| format!("open block {}", path.display()))?;
         let file_len = file.metadata()?.len();

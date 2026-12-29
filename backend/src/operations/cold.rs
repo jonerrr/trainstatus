@@ -17,9 +17,7 @@ use super::{
     samples::SampleStore,
 };
 use crate::{
-    network::assets::ShapeAssets,
-    source::Source,
-    storage::{store::Storage, sync::create_dir_durable},
+    network::assets::ShapeAssets, source::Source, storage::store::Storage,
     telemetry::metrics::metrics,
 };
 
@@ -52,20 +50,29 @@ pub struct ColdArchiveStore {
     pub hot_retention_days: u32,
     pub maintenance: Arc<Mutex<()>>,
     open_days: Cache<(Source, Date), Arc<ArchiveStore>>,
+    shapes: Arc<[ShapeAssets; Source::ALL.len()]>,
 }
 
 impl ColdArchiveStore {
     pub fn open(config: ArchiveConfig) -> anyhow::Result<Self> {
         let storage = Storage::open(config.root)?;
-        for source in Source::ALL {
-            create_dir_durable(&native_shapes_dir(storage.root(), source))?;
-        }
+        let shapes = Source::ALL
+            .into_iter()
+            .map(|source| ShapeAssets::open_dir(&native_shapes_dir(storage.root(), source)))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .try_into()
+            .expect("one shape store per source");
         Ok(Self {
             storage,
             hot_retention_days: config.hot_retention_days,
             maintenance: Arc::default(),
             open_days: Cache::builder().max_capacity(config.max_open_days).build(),
+            shapes: Arc::new(shapes),
         })
+    }
+
+    pub fn shapes(&self, source: Source) -> ShapeAssets {
+        self.shapes[source.index()].clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -138,12 +145,8 @@ impl ColdArchiveStore {
         let dir = native_day_dir(self.root(), source, date);
         let started = Instant::now();
         let result = (|| -> anyhow::Result<_> {
-            let count = archive.export_partition(
-                date,
-                &dir,
-                shapes,
-                &native_shapes_dir(self.root(), source),
-            )?;
+            let count =
+                archive.export_partition(date, &dir, shapes, &self.shapes[source.index()])?;
             ensure!(count > 0, "empty archive partition {date}");
             let samples = SampleStore::open(dir.join("blocks"))?;
             let verified = ArchiveStore::open(dir.clone(), source, samples)?;

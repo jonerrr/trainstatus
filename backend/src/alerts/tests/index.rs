@@ -51,12 +51,18 @@ fn alert(id: &str, start: &str, end: Option<&str>) -> AlertDetails {
     }
 }
 fn index(store: &Alerts, manifest: &AlertsManifest) -> SourceHeadIndex {
-    codec::read(
-        &store
-            .root
-            .join(&manifest.sources[&Source::NjtBus].head_index_path),
-    )
-    .unwrap()
+    store
+        .blocks
+        .read(&manifest.sources[&Source::NjtBus].head_index)
+        .unwrap()
+}
+
+fn block_files(store: &Alerts) -> HashSet<PathBuf> {
+    std::fs::read_dir(store.blocks.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "trsb"))
+        .collect()
 }
 
 #[tokio::test]
@@ -103,7 +109,7 @@ async fn independent_historical_pages_survive_membership_updates_gc_and_reopen()
         .into_iter()
         .find(|entry| entry.bucket == head_bucket("january"))
         .unwrap();
-    let old_path = store.root.join(&old_page.page_path);
+    let old_path = store.blocks.block_path(old_page.page.block);
     let hidden = old_path.with_extension("hidden");
     // An update and its GC must not open an unrelated retained historical head page.
     std::fs::rename(&old_path, &hidden).unwrap();
@@ -133,7 +139,7 @@ async fn independent_historical_pages_survive_membership_updates_gc_and_reopen()
         index(&store, &after)
             .buckets
             .iter()
-            .any(|entry| entry.page_path == old_page.page_path)
+            .any(|entry| entry.page == old_page.page)
     );
     assert!(
         store
@@ -194,7 +200,7 @@ async fn duplicate_reader_pins_retain_old_versions_until_the_last_reader_leaves(
     let pin_a = store.pin_registry.pin(old.clone());
     let pin_b = store.pin_registry.pin(old.clone());
     let old_record = old.sources[&Source::NjtBus].current[0].record_path.clone();
-    let old_page = index(&store, &old).buckets[0].page_path.clone();
+    let old_page = index(&store, &old).buckets[0].page.clone();
     drop(pin_a);
     notice.translations[0].text = "replacement".into();
     store
@@ -206,16 +212,16 @@ async fn duplicate_reader_pins_retain_old_versions_until_the_last_reader_leaves(
         .await
         .unwrap();
     assert_eq!(pinned[0].translations[0].text, "versioned");
-    assert!(block_path(&store.root, &old_record).is_file());
-    assert!(store.root.join(&old_page).is_file());
+    assert!(store.blocks.block_path(old_record.block).is_file());
+    assert!(store.blocks.block_path(old_page.block).is_file());
     drop(pin_b);
     notice.translations[0].text = "third version".into();
     store
         .save_all(AlertCollection::NjtBus(vec![notice]))
         .await
         .unwrap();
-    assert!(!block_path(&store.root, &old_record).exists());
-    assert!(!store.root.join(old_page).exists());
+    assert!(!store.blocks.block_path(old_record.block).exists());
+    assert!(!store.blocks.block_path(old_page.block).exists());
     assert!(store.gc_pending.lock().unwrap().is_empty());
 }
 
@@ -248,11 +254,10 @@ async fn inferred_reappearance_across_months_remains_selectable() {
         }),
     ] {
         let refs = prepare_alert_refs(
-            &store.root,
             &store.blocks,
             &manifest,
             Source::NjtBus,
-            &[],
+            &HashSet::new(),
             &notices,
         )
         .unwrap();
@@ -262,9 +267,9 @@ async fn inferred_reappearance_across_months_remains_selectable() {
             source: Source::NjtBus,
             alerts: refs,
             closed_presence,
-            tombstone_original_ids: vec![],
+            tombstone_original_ids: HashSet::new(),
         };
-        manifest = publish_manifest(&store.root, &manifest, &prepared).unwrap();
+        manifest = publish_manifest(&store.blocks, &manifest, prepared).unwrap();
     }
     let manifest = Arc::new(manifest);
     for time in ["2025-01-15T00:00:00Z", "2025-09-15T00:00:00Z"] {
@@ -295,8 +300,8 @@ async fn uncertain_manifest_publication_requires_reopen_and_cleans_orphans_on_re
         .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
         .await
         .unwrap();
-    let saved = store.root.join("saved-root");
-    let orphan_index = store.root.join("sources/njt_bus/index-g2.cbor.zst");
+    let saved = store.manifest_path.with_file_name("saved-root");
+    let before_blocks = block_files(&store);
     std::fs::rename(&store.manifest_path, &saved).unwrap();
     std::fs::create_dir(&store.manifest_path).unwrap();
     notice.translations[0].text = "uncommitted content".into();
@@ -306,7 +311,8 @@ async fn uncertain_manifest_publication_requires_reopen_and_cleans_orphans_on_re
             .await
             .is_err()
     );
-    assert!(orphan_index.is_file());
+    let after_blocks = block_files(&store);
+    assert!(after_blocks.len() > before_blocks.len());
     std::fs::remove_dir(&store.manifest_path).unwrap();
     std::fs::rename(saved, &store.manifest_path).unwrap();
     let retry = store
@@ -334,7 +340,7 @@ async fn uncertain_manifest_publication_requires_reopen_and_cleans_orphans_on_re
             .text,
         "pending"
     );
-    assert!(!orphan_index.exists());
+    assert_eq!(block_files(&reopened), before_blocks);
 }
 
 #[tokio::test]
@@ -495,12 +501,10 @@ async fn crowded_bucket_freshness_preserves_historical_page_and_clocks() {
     store.save_all(wrap_mta(notices)).await.unwrap();
     store.save_all(wrap_mta(vec![live.clone()])).await.unwrap();
     let before = store.manifest.read().await.clone();
-    let closed_index: SourceHeadIndex = codec::read(
-        &store
-            .root
-            .join(&before.sources[&Source::MtaBus].head_index_path),
-    )
-    .unwrap();
+    let closed_index: SourceHeadIndex = store
+        .blocks
+        .read(&before.sources[&Source::MtaBus].head_index)
+        .unwrap();
     let closed = closed_index
         .buckets
         .into_iter()
@@ -518,16 +522,14 @@ async fn crowded_bucket_freshness_preserves_historical_page_and_clocks() {
     store.save_all(wrap_mta(vec![live.clone()])).await.unwrap();
     let after = store.manifest.read().await.clone();
     assert!(after.generation > before.generation);
-    let after_index: SourceHeadIndex = codec::read(
-        &store
-            .root
-            .join(&after.sources[&Source::MtaBus].head_index_path),
-    )
-    .unwrap();
+    let after_index: SourceHeadIndex = store
+        .blocks
+        .read(&after.sources[&Source::MtaBus].head_index)
+        .unwrap();
     let retained = after_index
         .buckets
         .into_iter()
-        .find(|page| page.page_path == closed.page_path)
+        .find(|page| page.page == closed.page)
         .unwrap();
     assert_eq!(retained.earliest_start, closed.earliest_start);
     assert_eq!(retained.max_end, closed.max_end);
@@ -626,7 +628,7 @@ async fn shared_content_block_survives_when_one_record_is_replaced() {
         .save_all(AlertCollection::NjtBus(vec![first, second.clone()]))
         .await
         .unwrap();
-    assert!(block_path(&store.root, &shared).is_file());
+    assert!(store.blocks.block_path(shared.block).is_file());
     drop(before);
     drop(store);
     let reopened = root.open();
@@ -645,4 +647,217 @@ async fn shared_content_block_survives_when_one_record_is_replaced() {
             .text,
         "revised"
     );
+}
+
+#[tokio::test]
+async fn changed_poll_preserves_unchanged_current_page_across_reopen() {
+    let root = TestRoot::new();
+    let store = root.open();
+    let start = "2025-01-01T00:00:00Z";
+    let stable = alert("stable", start, None);
+    let changed_id = (0..1000)
+        .map(|i| format!("changed-{i}"))
+        .find(|id| head_bucket(id) != head_bucket("stable"))
+        .unwrap();
+    let mut changed = alert(&changed_id, start, None);
+    // Commit stable alone first so its page lives in its own block, separate from changed.
+    store
+        .save_all(AlertCollection::NjtBus(vec![stable.clone()]))
+        .await
+        .unwrap();
+    store
+        .save_all(AlertCollection::NjtBus(vec![
+            stable.clone(),
+            changed.clone(),
+        ]))
+        .await
+        .unwrap();
+    let manifest = store.manifest.read().await.clone();
+    let stable_page = index(&store, &manifest)
+        .buckets
+        .into_iter()
+        .find(|entry| entry.bucket == head_bucket("stable"))
+        .unwrap()
+        .page;
+    let abs_path = store.blocks.block_path(stable_page.block);
+    let hidden = abs_path.with_extension("hidden");
+    // Hide the unchanged page block to verify a changed poll in another bucket never opens it.
+    std::fs::rename(&abs_path, &hidden).unwrap();
+    changed.translations[0].text = "revised".into();
+    store
+        .save_all(AlertCollection::NjtBus(vec![
+            stable.clone(),
+            changed.clone(),
+        ]))
+        .await
+        .unwrap();
+    std::fs::rename(&hidden, &abs_path).unwrap();
+    let after = store.manifest.read().await.clone();
+    let after_page = index(&store, &after)
+        .buckets
+        .into_iter()
+        .find(|entry| entry.bucket == head_bucket("stable"))
+        .unwrap()
+        .page;
+    assert_eq!(after_page, stable_page);
+
+    drop(store);
+    let reopened = root.open();
+    for time in [None, Some(at(start))] {
+        let alerts = reopened.get_all(Source::NjtBus, time).await.unwrap();
+        for expected in [&stable, &changed] {
+            let actual = alerts.iter().find(|a| a.id == expected.id).unwrap();
+            assert_eq!(actual.translations[0].text, expected.translations[0].text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_bucket_changes_tombstones_inferred_presence_and_mta_freshness() {
+    let root = TestRoot::new();
+    let store = root.open();
+    let start = "2025-01-01T00:00:00Z";
+    let target_bucket = head_bucket("stable-mta");
+    let same_bucket = |prefix: &str| {
+        (0..10_000)
+            .map(|i| format!("{prefix}-{i}"))
+            .find(|id| head_bucket(id) == target_bucket)
+            .unwrap()
+    };
+    let wrap_mta = |items: Vec<(AlertDetails, Option<String>)>| {
+        AlertCollection::MtaBus(
+            items
+                .into_iter()
+                .map(|(details, clone_id)| crate::alerts::types::MtaAlert {
+                    details,
+                    data: crate::alerts::types::MtaAlertData {
+                        display_before_active: 0,
+                        alert_type: "TEST".into(),
+                        clone_id,
+                    },
+                })
+                .collect(),
+        )
+    };
+
+    let mut stable = alert("stable-mta", start, None);
+    let mut changed = alert(&same_bucket("changed"), start, None);
+    let doomed_id = same_bucket("doomed");
+    let doomed = alert(&doomed_id, start, None);
+    let replacement = alert(&same_bucket("replacement"), start, None);
+    let mut inferred = alert(&same_bucket("inferred"), start, None);
+    inferred.active_periods.clear();
+
+    store
+        .save_all(wrap_mta(vec![
+            (stable.clone(), None),
+            (changed.clone(), None),
+            (doomed.clone(), None),
+            (inferred.clone(), None),
+        ]))
+        .await
+        .unwrap();
+
+    // Update one alert, tombstone another, and omit the inferred-presence alert in the same bucket.
+    changed.translations[0].text = "revised".into();
+    store
+        .save_all(wrap_mta(vec![
+            (stable.clone(), None),
+            (changed.clone(), None),
+            (replacement.clone(), Some(doomed_id.clone())),
+        ]))
+        .await
+        .unwrap();
+
+    // Bump only updated_at on the unchanged-content MTA alert; it must not be skipped.
+    let bumped_at = at("2025-01-02T00:00:00Z");
+    stable.updated_at = bumped_at;
+    store
+        .save_all(wrap_mta(vec![
+            (stable.clone(), None),
+            (changed.clone(), None),
+            (replacement.clone(), Some(doomed_id)),
+        ]))
+        .await
+        .unwrap();
+
+    // Reintroduce inferred alert so its second presence window opens.
+    store
+        .save_all(wrap_mta(vec![
+            (stable.clone(), None),
+            (changed.clone(), None),
+            (replacement.clone(), None),
+            (inferred.clone(), None),
+        ]))
+        .await
+        .unwrap();
+
+    drop(store);
+    let reopened = root.open();
+    let live = reopened.get_all(Source::MtaBus, None).await.unwrap();
+    let got_stable = live
+        .iter()
+        .find(|a| a.original_id == stable.original_id)
+        .unwrap();
+    assert_eq!(got_stable.updated_at, bumped_at);
+    assert_eq!(
+        live.iter()
+            .find(|a| a.original_id == changed.original_id)
+            .unwrap()
+            .translations[0]
+            .text,
+        "revised"
+    );
+    assert!(
+        live.iter()
+            .any(|a| a.original_id == replacement.original_id)
+    );
+    assert!(live.iter().all(|a| a.original_id != doomed.original_id));
+
+    let hist = reopened
+        .get_all(Source::MtaBus, Some(at("2025-01-03T00:00:00Z")))
+        .await
+        .unwrap();
+    assert_eq!(
+        hist.iter()
+            .find(|a| a.original_id == stable.original_id)
+            .unwrap()
+            .updated_at,
+        bumped_at
+    );
+    assert_eq!(
+        hist.iter()
+            .find(|a| a.original_id == changed.original_id)
+            .unwrap()
+            .translations[0]
+            .text,
+        "revised"
+    );
+    assert!(hist.iter().all(|a| a.original_id != doomed.original_id));
+    assert!(
+        hist.iter()
+            .any(|a| a.original_id == replacement.original_id)
+    );
+    // Verify inferred alert's presence window was recorded without error and is readable.
+    let manifest = reopened.manifest.read().await.clone();
+    let head_index: SourceHeadIndex = reopened
+        .blocks
+        .read(&manifest.sources[&Source::MtaBus].head_index)
+        .unwrap();
+    let bucket_pages: Vec<_> = head_index
+        .buckets
+        .into_iter()
+        .filter(|b| b.bucket == target_bucket)
+        .collect();
+    assert_eq!(bucket_pages.len(), 1);
+    let page: HeadBucketPage = reopened.blocks.read(&bucket_pages[0].page).unwrap();
+    let inferred_entry = page
+        .entries
+        .into_iter()
+        .find(|(k, _)| k.original_id == inferred.original_id)
+        .map(|(_, entry)| entry)
+        .expect("inferred alert retained in head page");
+    assert_eq!(inferred_entry.inferred_presence.len(), 2);
+    assert!(inferred_entry.inferred_presence[0].ended_at.is_some());
+    assert!(inferred_entry.inferred_presence[1].ended_at.is_none());
 }

@@ -8,7 +8,7 @@ use super::archive::{
     ArchiveBatch, ArchiveProjection, ArchiveStore, PartitionBounds, archived_path, build_dictionary,
 };
 use super::checkpoint;
-use super::cold::{ArchiveConfig, ColdArchiveStore, native_shapes_dir};
+use super::cold::{ArchiveConfig, ColdArchiveStore};
 use super::history::{ObservationSample, RetainedGeometry, RetainedService, RetainedTrajectories};
 use super::identity::{RunId, partition_key, service_date};
 use super::ingestor::SourceSnapshot;
@@ -322,9 +322,9 @@ impl OperationsOwner {
             Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
         let mut handles = Vec::with_capacity(Source::ALL.len());
         for source in Source::ALL {
-            let mut assets = ShapeAssets::open(&storage, source)?;
+            let mut assets = network_index.shape_assets(storage.root(), source)?;
             if let Some(cold) = &cold {
-                assets = assets.with_fallback(native_shapes_dir(cold.root(), source));
+                assets = assets.with_fallback(cold.shapes(source));
             }
             let (active, mut writer) = open_source_writer(source, &root, assets.clone(), &clock)?;
             anyhow::ensure!(

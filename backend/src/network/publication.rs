@@ -304,7 +304,12 @@ pub fn merge_publication_revisions(
         .map(|source| {
             let manifest = publication_manifest(root, publication, *source)?
                 .ok_or_else(|| anyhow::anyhow!("missing source {source}"))?;
-            super::artifact::revision_from_manifest(root, &manifest, index.shape_cache(*source))
+            super::artifact::revision_from_manifest(
+                root,
+                &manifest,
+                index.shape_assets(root, *source)?,
+                index.shape_cache(*source),
+            )
         })
         .collect()
 }
@@ -326,7 +331,8 @@ fn write_publication_tree(
     for (source, bundle) in sources {
         let relative_dir = format!("sources/{}", source.as_str());
         let dir = pub_dir.join(&relative_dir);
-        let shape_ids = write_source_tree(storage_root, &dir, &bundle)?;
+        let shape_assets = index.shape_assets(storage_root, source)?;
+        let shape_ids = write_source_tree(storage_root, &dir, &bundle, &shape_assets)?;
         refs.insert(
             source,
             SourcePublicationRef {
@@ -336,8 +342,8 @@ fn write_publication_tree(
             },
         );
         revisions.push(revision_from_bundle(
-            storage_root,
             bundle,
+            shape_assets,
             shape_ids,
             index.shape_cache(source),
         )?);

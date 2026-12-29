@@ -189,7 +189,8 @@ impl Network {
         if let Some(previous) = manifests.remove(&source) {
             let routes = super::artifact::read_routes(root, &previous)?;
             let stops = super::artifact::read_stops(root, &previous)?;
-            let shapes = super::chunks::read_blob_union::<ShapeRecord>(root, &previous.shapes)?;
+            let shapes =
+                super::chunks::read_blob_union::<ShapeRecord>(root, &previous.shape_bindings)?;
             retired = retire_removed_sections(
                 retired,
                 source,

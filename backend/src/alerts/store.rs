@@ -17,7 +17,7 @@ use crate::utils::clock::Clock;
 use bytes::Bytes;
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -141,7 +141,7 @@ struct HeadIndexEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BucketDescriptor {
     bucket: String,
-    page_path: String,
+    page: RecordRef,
     record_paths: Vec<RecordRef>,
     earliest_start: Timestamp,
     max_end: Option<Timestamp>,
@@ -153,6 +153,12 @@ struct SourceHeadIndex {
     buckets: Vec<BucketDescriptor>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PageKey {
+    Existing(RecordRef),
+    New(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HeadBucketPage {
     bucket: String,
@@ -160,7 +166,7 @@ struct HeadBucketPage {
     entries: HashMap<AlertKey, HeadIndexEntry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CurrentAlertRef {
     key: AlertKey,
     record_path: RecordRef,
@@ -176,7 +182,7 @@ struct CurrentAlertRef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SourcePublication {
     generation: u64,
-    head_index_path: String,
+    head_index: RecordRef,
     current: Vec<CurrentAlertRef>,
 }
 
@@ -190,7 +196,7 @@ struct PreparedPublication {
     source: Source,
     alerts: Vec<CurrentAlertRef>,
     closed_presence: Vec<(AlertKey, Vec<InferredPresenceWindow>)>,
-    tombstone_original_ids: Vec<String>,
+    tombstone_original_ids: HashSet<String>,
 }
 
 /// Tracks in-flight manifest pins so GC retains artifacts reachable from active readers.
@@ -241,7 +247,6 @@ type LiveCacheSlot = StdMutex<Option<(Instant, Arc<CachedLiveAlerts>)>>;
 pub struct Alerts {
     clock: Clock,
     _storage: Storage,
-    root: PathBuf,
     blocks: BlockStore,
     manifest_path: PathBuf,
     network_index: NetworkIndex,
@@ -251,7 +256,7 @@ pub struct Alerts {
     live_cache: Arc<[LiveCacheSlot; Source::ALL.len()]>,
     fill_locks: Arc<[Mutex<()>; Source::ALL.len()]>,
     record_cache: moka::sync::Cache<RecordRef, Arc<AlertContent>>,
-    gc_pending: Arc<StdMutex<HashSet<PathBuf>>>,
+    gc_pending: Arc<StdMutex<HashSet<ContentId>>>,
     publication_uncertain: Arc<AtomicBool>,
 }
 
@@ -268,18 +273,16 @@ impl Alerts {
     ) -> anyhow::Result<Self> {
         let root = storage.directory("alerts")?;
         create_dir_durable(&root)?;
-        create_dir_durable(&root.join("records"))?;
+        let blocks = BlockStore::open(root.join("records"))?;
         let manifest_path = root.join("manifest.cbor.zst");
 
         let manifest = load_manifest(&manifest_path)?;
-        // Explicit startup maintenance also removes artifacts left by interrupted publications.
-        gc_unreferenced(&root, &[Arc::new(manifest.clone())])?;
-        let blocks = BlockStore::open(root.join("records"))?;
+        // Explicit startup maintenance also removes blocks left by interrupted publications.
+        gc_unreferenced(&blocks, &[Arc::new(manifest.clone())])?;
 
         Ok(Self {
             clock,
             _storage: storage,
-            root,
             blocks,
             manifest_path,
             network_index,
@@ -418,15 +421,14 @@ impl Alerts {
             return Ok(Vec::new());
         }
         let manifest = Arc::clone(manifest);
-        let root = self.root.clone();
         let blocks = self.blocks.clone();
         let record_cache = self.record_cache.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Alert>> {
             let publication = &manifest.sources[&source];
-            let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
+            let index: SourceHeadIndex = blocks.read(&publication.head_index)?;
             let mut alerts = Vec::new();
             for descriptor in relevant_buckets(&index, at) {
-                let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
+                let page: HeadBucketPage = blocks.read(&descriptor.page)?;
                 for (key, entry) in &page.entries {
                     if membership_active_at_entry(key, entry, at) {
                         let content = load_record_sync(&blocks, &record_cache, &entry.record_path)?;
@@ -453,7 +455,7 @@ impl Alerts {
 
     async fn save_all_owned(&self, collection: AlertCollection) -> anyhow::Result<usize> {
         let (source, alerts) = collection.into_alerts();
-        let cloned_mta_ids: Vec<String> = alerts
+        let cloned_mta_ids: HashSet<String> = alerts
             .iter()
             .filter_map(|a| match &a.data {
                 AlertData::MtaSubway(data) | AlertData::MtaBus(data) => data.clone_id.clone(),
@@ -483,12 +485,16 @@ impl Alerts {
                     .map(|alert| to_persisted(alert, source, &owner.network_index))
                     .collect();
                 let observed_at = owner.clock.now();
-                if !source_needs_publish(&owner.root, &pinned, source, &cloned_mta_ids, &persisted)?
-                {
+                if !source_needs_publish(
+                    &owner.blocks,
+                    &pinned,
+                    source,
+                    &cloned_mta_ids,
+                    &persisted,
+                )? {
                     return Ok(None);
                 }
                 let refs = prepare_alert_refs(
-                    &owner.root,
                     &owner.blocks,
                     &pinned,
                     source,
@@ -502,8 +508,8 @@ impl Alerts {
                     closed_presence,
                     tombstone_original_ids: cloned_mta_ids,
                 };
-                let new_manifest = publish_manifest(&owner.root, &pinned, &prepared)?;
-                validate_source_publication(&owner.root, &new_manifest, source, &persisted)?;
+                let new_manifest = publish_manifest(&owner.blocks, &pinned, prepared)?;
+                validate_source_publication(&owner.blocks, &new_manifest, source, &persisted)?;
                 if let Err(error) = write_manifest(&owner.manifest_path, &new_manifest) {
                     owner.publication_uncertain.store(true, Ordering::Release);
                     return Err(error);
@@ -544,13 +550,13 @@ impl Alerts {
             self.pin_registry.active_manifests(),
             Arc::clone(&new_manifest),
         );
-        let root = self.root.clone();
+        let blocks = self.blocks.clone();
         let previous = pinned;
         let current = Arc::clone(&new_manifest);
         let pending = Arc::clone(&self.gc_pending);
         match tokio::task::spawn_blocking(move || {
             gc_obsolete(
-                &root,
+                &blocks,
                 &previous,
                 &current,
                 source,
@@ -638,23 +644,19 @@ fn write_manifest(path: &Path, manifest: &AlertsManifest) -> anyhow::Result<()> 
     codec::write_atomic(path, manifest)
 }
 
-fn rel_path(root: &Path, absolute: &Path) -> anyhow::Result<String> {
-    absolute
-        .strip_prefix(root)
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|_| anyhow::anyhow!("path outside alerts root"))
-}
-
 /// Bucket key for head-page indexing. Provider-empty periods use `anchor` (`recorded_at` or
 /// inferred `first_seen`); declared periods use earliest `start_time`.
+fn year_month(ts: Timestamp) -> String {
+    let utc = ts.to_zoned_datetime(TimeZone::UTC);
+    format!("{:04}-{:02}", utc.year(), utc.month())
+}
+
 fn period_bucket(
     periods: &[ActivePeriod],
     anchor: Timestamp,
 ) -> anyhow::Result<(String, Timestamp, Option<Timestamp>)> {
     if periods.is_empty() {
-        let anchor_utc = anchor.to_zoned_datetime(TimeZone::UTC);
-        let bucket = format!("{:04}-{:02}", anchor_utc.year(), anchor_utc.month());
-        return Ok((bucket, anchor, None));
+        return Ok((year_month(anchor), anchor, None));
     }
     let earliest_start = periods
         .iter()
@@ -666,9 +668,7 @@ fn period_bucket(
     } else {
         periods.iter().filter_map(|period| period.end_time).max()
     };
-    let earliest_utc = earliest_start.to_zoned_datetime(TimeZone::UTC);
-    let bucket = format!("{:04}-{:02}", earliest_utc.year(), earliest_utc.month());
-    Ok((bucket, earliest_start, max_end))
+    Ok((year_month(earliest_start), earliest_start, max_end))
 }
 
 fn relevant_buckets(index: &SourceHeadIndex, at: Timestamp) -> Vec<&BucketDescriptor> {
@@ -687,15 +687,8 @@ fn content_hash(alert: &PersistedAlert) -> anyhow::Result<ContentId> {
     Ok(ContentId::hash(&payload))
 }
 
-fn ensure_source_tree(root: &Path, source: Source) -> anyhow::Result<PathBuf> {
-    let source_dir = root.join("sources").join(source.as_str());
-    create_dir_durable(&source_dir)?;
-    create_dir_durable(&source_dir.join("pages"))?;
-    Ok(source_dir)
-}
-
 fn validate_source_publication(
-    root: &Path,
+    blocks: &BlockStore,
     manifest: &AlertsManifest,
     source: Source,
     persisted: &[PersistedAlert],
@@ -731,7 +724,7 @@ fn validate_source_publication(
             "manifest content hash mismatch for {}",
             reference.key.original_id
         );
-        let path = block_path(root, &reference.record_path);
+        let path = blocks.block_path(reference.record_path.block);
         anyhow::ensure!(
             path.is_file(),
             "manifest record path missing on disk: {}",
@@ -739,9 +732,9 @@ fn validate_source_publication(
         );
     }
 
-    let head_index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
+    let head_index: SourceHeadIndex = blocks.read(&publication.head_index)?;
     anyhow::ensure!(
-        head_index.source_generation == publication.generation,
+        head_index.source_generation <= publication.generation,
         "head index generation mismatch for {}",
         source
     );
@@ -798,6 +791,16 @@ fn dedup_manifests_for_gc(
 
 fn uses_inferred_presence(periods: &[ActivePeriod]) -> bool {
     periods.is_empty()
+}
+
+fn is_open_entry(periods: &[ActivePeriod], inferred_presence: &[InferredPresenceWindow]) -> bool {
+    if uses_inferred_presence(periods) {
+        inferred_presence
+            .iter()
+            .any(|window| window.ended_at.is_none())
+    } else {
+        periods.iter().any(|period| period.end_time.is_none())
+    }
 }
 
 fn active_at_inferred(windows: &[InferredPresenceWindow], at: Timestamp) -> bool {
@@ -883,7 +886,7 @@ fn head_bucket(original_id: &str) -> String {
 }
 
 fn load_source_bucket_page(
-    root: &Path,
+    blocks: &BlockStore,
     pages: &mut HashMap<String, HeadBucketPage>,
     index: &SourceHeadIndex,
     bucket: &str,
@@ -898,7 +901,7 @@ fn load_source_bucket_page(
         entries: HashMap::new(),
     };
     for descriptor in index.buckets.iter().filter(|d| d.bucket == bucket) {
-        let part: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
+        let part: HeadBucketPage = blocks.read(&descriptor.page)?;
         anyhow::ensure!(
             part.bucket == bucket && part.source == source,
             "invalid alert head page"
@@ -915,16 +918,16 @@ fn load_source_bucket_page(
 }
 
 fn tombstones_remove_entries(
-    root: &Path,
+    blocks: &BlockStore,
     pages: &mut HashMap<String, HeadBucketPage>,
     index: &SourceHeadIndex,
-    tombstones: &[String],
+    tombstones: &HashSet<String>,
     source: Source,
 ) -> anyhow::Result<HashSet<String>> {
     let mut touched = HashSet::new();
     for original_id in tombstones {
         let bucket = head_bucket(original_id);
-        load_source_bucket_page(root, pages, index, &bucket, source)?;
+        load_source_bucket_page(blocks, pages, index, &bucket, source)?;
         let page = pages.get_mut(&bucket).expect("loaded tombstone bucket");
         let before = page.entries.len();
         page.entries
@@ -937,15 +940,15 @@ fn tombstones_remove_entries(
 }
 
 fn source_needs_publish(
-    root: &Path,
+    blocks: &BlockStore,
     manifest: &AlertsManifest,
     source: Source,
-    tombstones: &[String],
+    tombstones: &HashSet<String>,
     persisted: &[PersistedAlert],
 ) -> anyhow::Result<bool> {
     let Some(publication) = manifest.sources.get(&source) else {
         return Ok(
-            !persisted.is_empty() || tombstone_targets_exist(root, manifest, source, tombstones)?
+            !persisted.is_empty() || tombstone_targets_exist(blocks, manifest, source, tombstones)?
         );
     };
 
@@ -980,23 +983,23 @@ fn source_needs_publish(
         return Ok(false);
     }
 
-    tombstone_targets_exist(root, manifest, source, tombstones)
+    tombstone_targets_exist(blocks, manifest, source, tombstones)
 }
 
 fn tombstone_targets_exist(
-    root: &Path,
+    blocks: &BlockStore,
     manifest: &AlertsManifest,
     source: Source,
-    tombstones: &[String],
+    tombstones: &HashSet<String>,
 ) -> anyhow::Result<bool> {
     let Some(publication) = manifest.sources.get(&source) else {
         return Ok(false);
     };
-    let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
+    let index: SourceHeadIndex = blocks.read(&publication.head_index)?;
     for original_id in tombstones {
         let bucket = head_bucket(original_id);
         for descriptor in index.buckets.iter().filter(|entry| entry.bucket == bucket) {
-            let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
+            let page: HeadBucketPage = blocks.read(&descriptor.page)?;
             if page
                 .entries
                 .keys()
@@ -1009,23 +1012,36 @@ fn tombstone_targets_exist(
     Ok(false)
 }
 
+fn current_heads(
+    manifest: &AlertsManifest,
+    source: Source,
+) -> HashMap<&AlertKey, &CurrentAlertRef> {
+    manifest
+        .sources
+        .get(&source)
+        .into_iter()
+        .flat_map(|publication| &publication.current)
+        .map(|entry| (&entry.key, entry))
+        .collect()
+}
+
 fn prepare_alert_refs(
-    root: &Path,
     blocks: &BlockStore,
     previous: &AlertsManifest,
     source: Source,
-    tombstones: &[String],
+    tombstones: &HashSet<String>,
     persisted: &[PersistedAlert],
 ) -> anyhow::Result<Vec<CurrentAlertRef>> {
     let index: SourceHeadIndex = match previous.sources.get(&source) {
-        Some(publication) => codec::read(&root.join(&publication.head_index_path))?,
+        Some(publication) => blocks.read(&publication.head_index)?,
         None => SourceHeadIndex {
             source_generation: 0,
             buckets: Vec::new(),
         },
     };
     let mut pages = HashMap::new();
-    tombstones_remove_entries(root, &mut pages, &index, tombstones, source)?;
+    tombstones_remove_entries(blocks, &mut pages, &index, tombstones, source)?;
+    let previous_heads = current_heads(previous, source);
     let mut prepared = Vec::with_capacity(persisted.len());
     let mut content = Vec::new();
     for alert in persisted {
@@ -1034,10 +1050,7 @@ fn prepare_alert_refs(
             original_id: alert.original_id.clone(),
         };
         if !tombstones.contains(&key.original_id)
-            && let Some(current) = previous
-                .sources
-                .get(&source)
-                .and_then(|publication| publication.current.iter().find(|entry| entry.key == key))
+            && let Some(&current) = previous_heads.get(&key)
         {
             let hash = content_hash(alert)?;
             let unchanged = current.content_hash == hash;
@@ -1068,7 +1081,7 @@ fn prepare_alert_refs(
             continue;
         }
         let bucket = head_bucket(&key.original_id);
-        load_source_bucket_page(root, &mut pages, &index, &bucket, source)?;
+        load_source_bucket_page(blocks, &mut pages, &index, &bucket, source)?;
         let hash = content_hash(alert)?;
         let previous_entry = pages[&bucket].entries.get(&key);
         let reference = previous_entry
@@ -1138,146 +1151,146 @@ fn prepare_closed_presence(
         .collect()
 }
 
+fn ensure_page_loaded<'a>(
+    blocks: &BlockStore,
+    pages: &'a mut HashMap<PageKey, HeadBucketPage>,
+    descriptor: &BucketDescriptor,
+    source: Source,
+) -> anyhow::Result<(PageKey, &'a mut HeadBucketPage)> {
+    let page_key = PageKey::Existing(descriptor.page.clone());
+    if !pages.contains_key(&page_key) {
+        let page: HeadBucketPage = blocks.read(&descriptor.page)?;
+        anyhow::ensure!(
+            page.bucket == descriptor.bucket && page.source == source,
+            "invalid alert head page"
+        );
+        pages.insert(page_key.clone(), page);
+    }
+    let page = pages.get_mut(&page_key).expect("page just loaded");
+    Ok((page_key, page))
+}
+
 fn find_head_page(
-    root: &Path,
+    blocks: &BlockStore,
     index: &SourceHeadIndex,
-    pages: &mut HashMap<String, HeadBucketPage>,
+    pages: &mut HashMap<PageKey, HeadBucketPage>,
     key: &AlertKey,
     previous_record: Option<&RecordRef>,
     source: Source,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<PageKey>> {
     let bucket = head_bucket(&key.original_id);
     for descriptor in index.buckets.iter().filter(|descriptor| {
         descriptor.bucket == bucket
             && previous_record.is_none_or(|record| descriptor.record_paths.contains(record))
     }) {
-        if !pages.contains_key(&descriptor.page_path) {
-            let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
-            anyhow::ensure!(
-                page.bucket == bucket && page.source == source,
-                "invalid alert head page"
-            );
-            pages.insert(descriptor.page_path.clone(), page);
-        }
-        if pages[&descriptor.page_path].entries.contains_key(key) {
-            return Ok(Some(descriptor.page_path.clone()));
+        let (page_key, page) = ensure_page_loaded(blocks, pages, descriptor, source)?;
+        if page.entries.contains_key(key) {
+            return Ok(Some(page_key));
         }
     }
     Ok(None)
 }
 
 fn publish_manifest(
-    root: &Path,
+    blocks: &BlockStore,
     previous: &AlertsManifest,
-    prepared: &PreparedPublication,
+    prepared: PreparedPublication,
 ) -> anyhow::Result<AlertsManifest> {
     let source = prepared.source;
-    let source_dir = ensure_source_tree(root, source)?;
     let prev_publication = previous.sources.get(&source);
     let prev_source_gen = prev_publication.map(|p| p.generation).unwrap_or(0);
     let next_source_gen = prev_source_gen.saturating_add(1);
 
     let prev_index: SourceHeadIndex = match prev_publication {
-        Some(publication) => codec::read(&root.join(&publication.head_index_path))?,
+        Some(publication) => blocks.read(&publication.head_index)?,
         None => SourceHeadIndex {
             source_generation: 0,
             buckets: Vec::new(),
         },
     };
 
-    let mut pages: HashMap<String, HeadBucketPage> = HashMap::new();
-    let mut touched: HashSet<String> = HashSet::new();
+    let mut pages: HashMap<PageKey, HeadBucketPage> = HashMap::new();
+    let mut touched: BTreeSet<PageKey> = BTreeSet::new();
     for original_id in &prepared.tombstone_original_ids {
         let bucket = head_bucket(original_id);
         for descriptor in prev_index.buckets.iter().filter(|d| d.bucket == bucket) {
-            if !pages.contains_key(&descriptor.page_path) {
-                let page: HeadBucketPage = codec::read(&root.join(&descriptor.page_path))?;
-                anyhow::ensure!(
-                    page.bucket == bucket && page.source == source,
-                    "invalid alert head page"
-                );
-                pages.insert(descriptor.page_path.clone(), page);
-            }
-            let page = pages.get_mut(&descriptor.page_path).unwrap();
+            let (page_key, page) = ensure_page_loaded(blocks, &mut pages, descriptor, source)?;
             let before = page.entries.len();
             page.entries
                 .retain(|key, _| key.original_id != *original_id);
             if page.entries.len() != before {
-                touched.insert(descriptor.page_path.clone());
+                touched.insert(page_key);
             }
         }
     }
 
-    let mut current = Vec::with_capacity(prepared.alerts.len());
+    let previous_heads = current_heads(previous, source);
     for alert in &prepared.alerts {
-        anyhow::ensure!(
-            block_path(root, &alert.record_path).is_file(),
-            "alert publication references a missing content block"
-        );
-        let key = alert.key.clone();
-        let record_path = alert.record_path.clone();
-        let hash = alert.content_hash;
-
+        let key = &alert.key;
+        let old = previous_heads.get(key).copied();
+        // Content alone misses freshness and inferred-presence changes.
+        if old == Some(alert) && !prepared.tombstone_original_ids.contains(&key.original_id) {
+            continue;
+        }
         let bucket = head_bucket(&key.original_id);
-        let old_record = prev_publication
-            .and_then(|publication| {
-                publication
-                    .current
-                    .iter()
-                    .find(|current| current.key == key)
-            })
-            .map(|current| &current.record_path);
-        let page_key = find_head_page(root, &prev_index, &mut pages, &key, old_record, source)?
-            .unwrap_or_else(|| format!("new:{bucket}"));
-        pages
-            .entry(page_key.clone())
-            .or_insert_with(|| HeadBucketPage {
-                bucket: bucket.clone(),
-                source,
-                entries: HashMap::new(),
-            });
+        let old_record = old.map(|entry| &entry.record_path);
+        let page_key =
+            match find_head_page(blocks, &prev_index, &mut pages, key, old_record, source)? {
+                Some(existing) => existing,
+                None => {
+                    let open = is_open_entry(&alert.periods, &alert.inferred_presence);
+                    let anchor = if uses_inferred_presence(&alert.periods) {
+                        alert
+                            .inferred_presence
+                            .iter()
+                            .map(|window| window.first_seen)
+                            .min()
+                            .unwrap_or(alert.recorded_at)
+                    } else {
+                        key.created_at
+                    };
+                    let month = period_bucket(&alert.periods, anchor)?.0;
+                    if let Some(descriptor) = prev_index.buckets.iter().find(|descriptor| {
+                        descriptor.bucket == bucket
+                            && descriptor.record_paths.len() < 128
+                            && if open {
+                                descriptor.max_end.is_none()
+                            } else {
+                                descriptor.max_end.is_some()
+                                    && year_month(descriptor.earliest_start) == month
+                            }
+                    }) {
+                        ensure_page_loaded(blocks, &mut pages, descriptor, source)?.0
+                    } else {
+                        PageKey::New(bucket.clone())
+                    }
+                }
+            };
         touched.insert(page_key.clone());
-
-        let inferred_presence = alert.inferred_presence.clone();
-
-        let page = pages.get_mut(&page_key).expect("bucket page loaded");
+        let page = pages.entry(page_key).or_insert_with(|| HeadBucketPage {
+            bucket: bucket.clone(),
+            source,
+            entries: HashMap::new(),
+        });
         page.entries.insert(
             key.clone(),
             HeadIndexEntry {
                 id: alert.id,
-                record_path: record_path.clone(),
-                content_hash: hash,
-                bucket: bucket.clone(),
+                record_path: alert.record_path.clone(),
+                content_hash: alert.content_hash,
+                bucket,
                 updated_at: alert.updated_at,
                 recorded_at: alert.recorded_at,
                 periods: alert.periods.clone(),
-                inferred_presence: inferred_presence.clone(),
+                inferred_presence: alert.inferred_presence.clone(),
             },
         );
-
-        current.push(CurrentAlertRef {
-            key,
-            record_path,
-            content_hash: hash,
-            id: alert.id,
-            updated_at: alert.updated_at,
-            recorded_at: alert.recorded_at,
-            periods: alert.periods.clone(),
-            inferred_presence,
-        });
     }
 
     for (key, closed) in &prepared.closed_presence {
-        let old_record = prev_publication
-            .and_then(|publication| {
-                publication
-                    .current
-                    .iter()
-                    .find(|current| current.key == *key)
-            })
-            .map(|current| &current.record_path);
+        let old_record = previous_heads.get(key).map(|entry| &entry.record_path);
         if let Some(page_key) =
-            find_head_page(root, &prev_index, &mut pages, key, old_record, source)?
+            find_head_page(blocks, &prev_index, &mut pages, key, old_record, source)?
         {
             touched.insert(page_key.clone());
             if let Some(entry) = pages
@@ -1289,98 +1302,99 @@ fn publish_manifest(
         }
     }
 
-    let mut descriptors: Vec<BucketDescriptor> = prev_index.buckets.clone();
-    let mut page_number = 0usize;
-    for page_key in &touched {
-        let page = pages.get(page_key).expect("touched bucket page");
-        let bucket = &page.bucket;
-        descriptors.retain(|descriptor| descriptor.page_path != *page_key);
-        let mut entries: Vec<_> = page.entries.iter().collect();
-        entries.sort_by(|(left_key, left), (right_key, right)| {
-            let bounds = |key: &AlertKey, entry: &HeadIndexEntry| {
-                let start = period_bucket(&entry.periods, entry_index_anchor(key, entry))
-                    .expect("period bounds")
-                    .1;
-                let open = if entry.periods.is_empty() {
-                    entry
-                        .inferred_presence
-                        .iter()
-                        .any(|window| window.ended_at.is_none())
-                } else {
-                    entry.periods.iter().any(|period| period.end_time.is_none())
+    let head_index = if touched.is_empty()
+        && let Some(prev) = prev_publication
+    {
+        prev.head_index.clone()
+    } else {
+        let mut descriptors: Vec<BucketDescriptor> = prev_index
+            .buckets
+            .into_iter()
+            .filter(|descriptor| !touched.contains(&PageKey::Existing(descriptor.page.clone())))
+            .collect();
+        let mut new_pages: Vec<HeadBucketPage> = Vec::new();
+        for page_key in &touched {
+            let page = pages.get(page_key).expect("touched bucket page");
+            let bucket = &page.bucket;
+            let mut entries: Vec<_> = page.entries.iter().collect();
+            entries.sort_by(|(left_key, left), (right_key, right)| {
+                let bounds = |key: &AlertKey, entry: &HeadIndexEntry| {
+                    let start = period_bucket(&entry.periods, entry_index_anchor(key, entry))
+                        .expect("period bounds")
+                        .1;
+                    let open = is_open_entry(&entry.periods, &entry.inferred_presence);
+                    (open, start)
                 };
-                (open, start)
-            };
-            bounds(left_key, left)
-                .cmp(&bounds(right_key, right))
-                .then_with(|| left_key.original_id.cmp(&right_key.original_id))
-                .then_with(|| left_key.created_at.cmp(&right_key.created_at))
-        });
-        let mut parts: Vec<HeadBucketPage> = Vec::new();
-        let mut part = HeadBucketPage {
-            bucket: bucket.clone(),
-            source,
-            entries: HashMap::new(),
-        };
-        let mut bytes = 0usize;
-        for (key, entry) in entries {
-            let mut encoded = Vec::new();
-            ciborium::ser::into_writer(&(key, entry), &mut encoded)?;
-            if !part.entries.is_empty()
-                && (part.entries.len() >= 128 || bytes + encoded.len() > 1_048_576)
-            {
-                parts.push(part);
-                part = HeadBucketPage {
-                    bucket: bucket.clone(),
-                    source,
-                    entries: HashMap::new(),
-                };
-                bytes = 0;
-            }
-            bytes += encoded.len();
-            part.entries.insert(key.clone(), entry.clone());
-        }
-        if !part.entries.is_empty() {
-            parts.push(part);
-        }
-        for part in &parts {
-            let page_file = source_dir.join("pages").join(format!(
-                "{bucket}-g{next_source_gen}-{page_number}.cbor.zst"
-            ));
-            page_number += 1;
-            codec::write_atomic(&page_file, part)?;
-            let (earliest_start, max_end) = bucket_bounds(part)?;
-            descriptors.push(BucketDescriptor {
+                bounds(left_key, left)
+                    .cmp(&bounds(right_key, right))
+                    .then_with(|| left_key.original_id.cmp(&right_key.original_id))
+                    .then_with(|| left_key.created_at.cmp(&right_key.created_at))
+            });
+            let mut part = HeadBucketPage {
                 bucket: bucket.clone(),
-                page_path: rel_path(root, &page_file)?,
+                source,
+                entries: HashMap::new(),
+            };
+            let mut bytes = 0usize;
+            for (key, entry) in entries {
+                let mut encoded = Vec::new();
+                ciborium::ser::into_writer(&(key, entry), &mut encoded)?;
+                if !part.entries.is_empty()
+                    && (part.entries.len() >= 128 || bytes + encoded.len() > 1_048_576)
+                {
+                    new_pages.push(part);
+                    part = HeadBucketPage {
+                        bucket: bucket.clone(),
+                        source,
+                        entries: HashMap::new(),
+                    };
+                    bytes = 0;
+                }
+                bytes += encoded.len();
+                part.entries.insert(key.clone(), entry.clone());
+            }
+            if !part.entries.is_empty() {
+                new_pages.push(part);
+            }
+        }
+        let page_refs = blocks.write(&new_pages)?;
+        for (part, page) in new_pages.into_iter().zip(page_refs) {
+            let (earliest_start, max_end) = bucket_bounds(&part)?;
+            descriptors.push(BucketDescriptor {
+                bucket: part.bucket,
+                page,
                 record_paths: part
                     .entries
-                    .values()
-                    .map(|entry| entry.record_path.clone())
+                    .into_values()
+                    .map(|entry| entry.record_path)
                     .collect(),
                 earliest_start,
                 max_end,
             });
         }
-    }
+        descriptors.sort_by(|left, right| {
+            left.bucket
+                .cmp(&right.bucket)
+                .then_with(|| left.earliest_start.cmp(&right.earliest_start))
+        });
 
-    descriptors.sort_by(|left, right| left.bucket.cmp(&right.bucket));
-
-    let head_index = SourceHeadIndex {
-        source_generation: next_source_gen,
-        buckets: descriptors,
+        let index = SourceHeadIndex {
+            source_generation: next_source_gen,
+            buckets: descriptors,
+        };
+        blocks
+            .write(&[index])?
+            .pop()
+            .expect("one head index record")
     };
-    let index_path = source_dir.join(format!("index-g{next_source_gen}.cbor.zst"));
-    codec::write_atomic(&index_path, &head_index)?;
-    let head_index_path = rel_path(root, &index_path)?;
 
     let mut sources = previous.sources.clone();
     sources.insert(
         source,
         SourcePublication {
             generation: next_source_gen,
-            head_index_path,
-            current,
+            head_index,
+            current: prepared.alerts,
         },
     );
 
@@ -1428,68 +1442,51 @@ fn bucket_bounds(page: &HeadBucketPage) -> anyhow::Result<(Timestamp, Option<Tim
     Ok((earliest, max_end))
 }
 
-fn block_path(root: &Path, reference: &RecordRef) -> PathBuf {
-    root.join("records")
-        .join(format!("{}.trsb", reference.block.to_hex()))
-}
-
-fn collect_retained_paths(
+fn collect_retained_blocks(
+    blocks: &BlockStore,
     manifest: &AlertsManifest,
-    root: &Path,
-) -> anyhow::Result<HashSet<PathBuf>> {
+) -> anyhow::Result<HashSet<ContentId>> {
     let mut retained = HashSet::new();
     for publication in manifest.sources.values() {
-        retained.insert(root.join(&publication.head_index_path));
-        let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
+        retained.insert(publication.head_index.block);
+        let index: SourceHeadIndex = blocks.read(&publication.head_index)?;
         for descriptor in &index.buckets {
-            retained.insert(root.join(&descriptor.page_path));
-        }
-        for descriptor in &index.buckets {
-            retained.extend(
-                descriptor
-                    .record_paths
-                    .iter()
-                    .map(|reference| block_path(root, reference)),
-            );
+            retained.insert(descriptor.page.block);
+            retained.extend(descriptor.record_paths.iter().map(|r| r.block));
         }
         for current in &publication.current {
-            retained.insert(block_path(root, &current.record_path));
+            retained.insert(current.record_path.block);
         }
     }
     Ok(retained)
 }
 
-/// Reclaim only artifacts displaced by this publication (plus previously pinned candidates).
+/// Reclaim only blocks displaced by this publication (plus previously pinned candidates).
 /// Full orphan discovery is explicit startup maintenance, never a poll-time history scan.
 fn gc_obsolete(
-    root: &Path,
+    blocks: &BlockStore,
     previous: &AlertsManifest,
     current: &AlertsManifest,
     source: Source,
     manifests: &[Arc<AlertsManifest>],
-    pending: &mut HashSet<PathBuf>,
+    pending: &mut HashSet<ContentId>,
 ) -> anyhow::Result<()> {
     if let Some(old) = previous.sources.get(&source) {
         let new = &current.sources[&source];
-        if old.head_index_path != new.head_index_path {
-            pending.insert(root.join(&old.head_index_path));
-            let old_index: SourceHeadIndex = codec::read(&root.join(&old.head_index_path))?;
-            let new_index: SourceHeadIndex = codec::read(&root.join(&new.head_index_path))?;
+        if old.head_index != new.head_index {
+            pending.insert(old.head_index.block);
+            let old_index: SourceHeadIndex = blocks.read(&old.head_index)?;
+            let new_index: SourceHeadIndex = blocks.read(&new.head_index)?;
             for descriptor in &old_index.buckets {
                 if new_index
                     .buckets
                     .iter()
-                    .any(|entry| entry.page_path == descriptor.page_path)
+                    .any(|entry| entry.page == descriptor.page)
                 {
                     continue;
                 }
-                pending.insert(root.join(&descriptor.page_path));
-                pending.extend(
-                    descriptor
-                        .record_paths
-                        .iter()
-                        .map(|reference| block_path(root, reference)),
-                );
+                pending.insert(descriptor.page.block);
+                pending.extend(descriptor.record_paths.iter().map(|r| r.block));
             }
         }
     }
@@ -1497,100 +1494,33 @@ fn gc_obsolete(
     let mut retained = HashSet::new();
     let mut current_retained = HashSet::new();
     for manifest in manifests {
-        for publication in manifest.sources.values() {
-            retained.insert(root.join(&publication.head_index_path));
-            if manifest.generation == current.generation {
-                current_retained.insert(root.join(&publication.head_index_path));
-            }
-            let index: SourceHeadIndex = codec::read(&root.join(&publication.head_index_path))?;
-            for descriptor in &index.buckets {
-                let path = root.join(&descriptor.page_path);
-                retained.insert(path.clone());
-                if manifest.generation == current.generation {
-                    current_retained.insert(path.clone());
-                }
-                let records = descriptor
-                    .record_paths
-                    .iter()
-                    .map(|reference| block_path(root, reference));
-                for record in records {
-                    retained.insert(record.clone());
-                    if manifest.generation == current.generation {
-                        current_retained.insert(record);
-                    }
-                }
-            }
+        let ids = collect_retained_blocks(blocks, manifest)?;
+        if manifest.generation == current.generation {
+            current_retained.extend(ids.iter().copied());
         }
+        retained.extend(ids);
     }
-    let candidates: Vec<_> = pending.iter().cloned().collect();
-    for path in candidates {
-        if current_retained.contains(&path) {
-            pending.remove(&path);
-            continue;
-        }
-        if retained.contains(&path) {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                pending.remove(&path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                pending.remove(&path);
-            }
-            Err(error) => return Err(error.into()),
+    pending.retain(|id| !current_retained.contains(id));
+    let to_remove: Vec<ContentId> = pending
+        .iter()
+        .copied()
+        .filter(|id| !retained.contains(id))
+        .collect();
+    if !to_remove.is_empty() {
+        blocks.remove_blocks(&to_remove)?;
+        for id in to_remove {
+            pending.remove(&id);
         }
     }
     Ok(())
 }
 
-fn gc_unreferenced(root: &Path, manifests: &[Arc<AlertsManifest>]) -> anyhow::Result<()> {
+fn gc_unreferenced(blocks: &BlockStore, manifests: &[Arc<AlertsManifest>]) -> anyhow::Result<()> {
     let mut retained = HashSet::new();
     for manifest in manifests {
-        retained.extend(collect_retained_paths(manifest, root)?);
+        retained.extend(collect_retained_blocks(blocks, manifest)?);
     }
-    let records_dir = root.join("records");
-    if !records_dir.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(&records_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() && !retained.contains(&path) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    let sources_dir = root.join("sources");
-    if !sources_dir.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(&sources_dir)? {
-        let source_dir = entry?.path();
-        let pages = source_dir.join("pages");
-        if !pages.is_dir() {
-            continue;
-        }
-        for page in std::fs::read_dir(pages)? {
-            let page_path = page?.path();
-            if page_path.is_file() && !retained.contains(&page_path) {
-                let _ = std::fs::remove_file(page_path);
-            }
-        }
-        for index in std::fs::read_dir(&source_dir)? {
-            let index_path = index?.path();
-            if index_path.is_file()
-                && index_path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("index-"))
-                && !retained.contains(&index_path)
-            {
-                let _ = std::fs::remove_file(index_path);
-            }
-        }
-    }
-
-    Ok(())
+    blocks.collect_garbage(&retained)
 }
 
 fn to_persisted(alert: Alert, source: Source, network_index: &NetworkIndex) -> PersistedAlert {

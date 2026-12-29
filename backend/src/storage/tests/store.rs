@@ -41,13 +41,16 @@ fn reopen_removes_only_recognized_abandoned_publications() {
         "operations/mta_bus/archive/.manifest.trst.12-4.part".into(),
         format!("alerts/records/.{hash}.trsb.12-5.part"),
         "alerts/.manifest.cbor.zst.12-6.part".into(),
-        "alerts/sources/mta_bus/.index-g3.cbor.zst.12-8.part".into(),
-        "alerts/sources/mta_bus/pages/.af-g3-0.cbor.zst.12-9.part".into(),
         "network/.current.trst.12-10.part".into(),
         format!("network/blobs/.{hash}.trst.12-11.part"),
-        format!("network/shapes/mta_bus/.{hash}.trst.12-12.part"),
+        format!("network/shapes/mta_bus/.{hash}.trsb.12-12.part"),
+        "network/shapes/mta_bus/.index.trst.12-15.part".into(),
         "network/publications/.draft.build/.publication.trst.12-13.part".into(),
         "network/publications/.draft.build/sources/mta_bus/.manifest.trst.12-14.part".into(),
+        "native/mta_bus/shapes/.index.trst.12-16.part".into(),
+        format!("native/mta_bus/shapes/.{hash}.trsb.12-17.part"),
+        "native/mta_bus/2026-06-01/.manifest.trst.12-18.part".into(),
+        format!("native/mta_bus/2026-06-01/blocks/.{hash}.trsb.12-19.part"),
     ];
     for path in &abandoned {
         let path = root.path().join(path);
@@ -62,6 +65,7 @@ fn reopen_removes_only_recognized_abandoned_publications() {
         "network/.unrelated.12-1.part".into(),
         "network/other/.current.trst.12-1.part".into(),
         "other/.journal.12-1.part".into(),
+        "native/mta_bus/not-a-date/.manifest.trst.12-20.part".into(),
         "alerts/manifest.cbor.zst".into(),
     ];
     for path in &preserved {

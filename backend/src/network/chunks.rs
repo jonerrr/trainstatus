@@ -377,7 +377,7 @@ pub fn collect_publication_blob_refs(
         refs.extend(manifest.routes.iter().cloned());
         refs.extend(manifest.route_stops.iter().cloned());
         refs.extend(manifest.stops.iter().cloned());
-        refs.extend(manifest.shapes.iter().cloned());
+        refs.extend(manifest.shape_bindings.iter().cloned());
         refs.extend(manifest.schedule_templates.iter().cloned());
         refs.extend(manifest.schedules.iter().cloned());
         refs.extend(manifest.catalog.iter().cloned());

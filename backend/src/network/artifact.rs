@@ -53,7 +53,7 @@ pub struct NetworkManifest {
     pub routes: Vec<String>,
     pub route_stops: Vec<String>,
     pub stops: Vec<String>,
-    pub shapes: Vec<String>,
+    pub shape_bindings: Vec<String>,
     pub schedule_templates: Vec<String>,
     pub schedules: Vec<String>,
     pub catalog: Vec<String>,
@@ -349,13 +349,13 @@ pub fn write_route_stops(
 }
 
 pub fn revision_from_bundle(
-    root: &Path,
     bundle: NetworkBundle,
+    shape_assets: super::assets::ShapeAssets,
     shape_ids: HashMap<String, crate::storage::content::ContentId>,
     shape_cache: super::shape_index::GeometryCache,
 ) -> anyhow::Result<super::index::NetworkRevision> {
     let shapes = super::shape_index::ShapeIndex::from_assets_with_cache(
-        super::assets::ShapeAssets::open_root(root, bundle.source)?,
+        shape_assets,
         shape_ids,
         shape_cache,
     );
@@ -386,21 +386,19 @@ pub fn revision_from_bundle(
 pub fn revision_from_manifest(
     root: &Path,
     manifest: &NetworkManifest,
+    shape_assets: super::assets::ShapeAssets,
     shape_cache: super::shape_index::GeometryCache,
 ) -> anyhow::Result<super::index::NetworkRevision> {
     let routes = read_routes(root, manifest)?;
     let mut stops = read_stops(root, manifest)?;
     let memberships = read_route_stops(root, manifest)?;
     super::dataset::attach_stop_routes(&mut stops, &memberships);
-    let ids = read_blob_union::<ShapeRecord>(root, &manifest.shapes)?
+    let ids = read_blob_union::<ShapeRecord>(root, &manifest.shape_bindings)?
         .into_iter()
         .map(|record| (record.id, record.geometry))
         .collect();
-    let shapes = super::shape_index::ShapeIndex::from_assets_with_cache(
-        super::assets::ShapeAssets::open_root(root, manifest.source)?,
-        ids,
-        shape_cache,
-    );
+    let shapes =
+        super::shape_index::ShapeIndex::from_assets_with_cache(shape_assets, ids, shape_cache);
     let patterns = read_blob_union::<(String, TripPattern)>(root, &manifest.trip_patterns)?
         .into_iter()
         .collect();
@@ -472,27 +470,34 @@ pub fn write_source_tree(
     storage_root: &Path,
     dir: &Path,
     bundle: &NetworkBundle,
+    shape_assets: &super::assets::ShapeAssets,
 ) -> anyhow::Result<HashMap<String, crate::storage::content::ContentId>> {
     crate::storage::sync::create_dir_durable(dir).map_err(anyhow::Error::from)?;
     let routes = write_routes(storage_root, bundle.source, &bundle.routes)?;
     let route_stops = write_route_stops(storage_root, bundle.source, &bundle.route_stops)?;
     let stops = write_stops(storage_root, bundle.source, &bundle.stops)?;
-    let shape_assets = super::assets::ShapeAssets::open_root(storage_root, bundle.source)?;
+    anyhow::ensure!(
+        bundle
+            .shapes
+            .iter()
+            .all(|shape| shape.source == bundle.source),
+        "shape source mismatch"
+    );
+    let ids = shape_assets.put_all(bundle.shapes.iter().map(|shape| &shape.geom))?;
     let mut shape_ids = HashMap::with_capacity(bundle.shapes.len());
-    let shape_records = bundle
+    let shape_records: Vec<_> = bundle
         .shapes
         .iter()
-        .map(|shape| {
-            anyhow::ensure!(shape.source == bundle.source, "shape source mismatch");
-            let geometry = shape_assets.put(&shape.geom)?;
+        .zip(ids)
+        .map(|(shape, geometry)| {
             shape_ids.insert(shape.id.clone(), geometry);
-            Ok(ShapeRecord {
+            ShapeRecord {
                 id: shape.id.clone(),
                 geometry,
-            })
+            }
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let shapes = write_chunk_blobs(storage_root, &shape_records, "shapes")?;
+        .collect();
+    let shape_bindings = write_chunk_blobs(storage_root, &shape_records, "shape_bindings")?;
     let (schedule_templates, schedules) = write_schedules(storage_root, &bundle.schedules)?;
     let mut patterns: Vec<_> = bundle.trip_patterns.iter().collect();
     patterns.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -511,7 +516,7 @@ pub fn write_source_tree(
         routes,
         route_stops,
         stops,
-        shapes,
+        shape_bindings,
         schedule_templates,
         schedules,
         catalog,
@@ -531,7 +536,7 @@ fn prune_orphans(dir: &Path, manifest: &NetworkManifest) -> anyhow::Result<()> {
         .chain(&manifest.routes)
         .chain(&manifest.route_stops)
         .chain(&manifest.stops)
-        .chain(&manifest.shapes)
+        .chain(&manifest.shape_bindings)
         .chain(&manifest.schedule_templates)
         .chain(&manifest.schedules)
         .chain(&manifest.catalog)

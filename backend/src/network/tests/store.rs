@@ -1,4 +1,5 @@
 use crate::geometry::Geom;
+use crate::network::assets::ShapeAssets;
 use crate::network::dataset::NetworkDataset;
 use crate::network::index::{NetworkIndex, TripPattern};
 use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
@@ -9,7 +10,7 @@ use crate::network::types::stop::{
     Stop, StopData, StopType,
 };
 use crate::source::Source;
-use crate::storage::store::Storage;
+use crate::storage::{blocks::RecordRef, content::ContentId, store::Storage};
 use crate::utils::clock::Clock;
 use geo::Point;
 use std::sync::Arc;
@@ -168,9 +169,7 @@ fn shared_shape_assets_are_source_scoped_and_validate_identity() {
     assert_eq!(bus.put(&geom).unwrap(), id);
     assert_eq!(bus.get(id).unwrap(), geom);
     assert!(subway.get(id).is_err());
-    let path = dir
-        .join("network/shapes/mta_bus")
-        .join(format!("{}.trst", id.to_hex()));
+    let path = shape_block(&dir, id);
     std::fs::write(path, b"corrupt").unwrap();
     assert!(bus.get(id).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -270,11 +269,7 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
         Some(&geom)
     );
     assert_eq!(assets.get(id).unwrap(), geom);
-    std::fs::remove_file(
-        dir.join("network/shapes/mta_bus")
-            .join(format!("{id}.trst")),
-    )
-    .unwrap();
+    std::fs::remove_file(shape_block(&dir, id)).unwrap();
     let lazy = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
     assert!(
         lazy.network_index()
@@ -359,11 +354,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
         .shapes
         .asset_id("shape-a")
         .unwrap();
-    std::fs::remove_file(
-        dir.join("network/shapes/mta_bus")
-            .join(format!("{shape_id}.trst")),
-    )
-    .unwrap();
+    std::fs::remove_file(shape_block(&dir, shape_id)).unwrap();
     for id in &manifest.schedule_templates {
         std::fs::write(
             crate::network::chunks::blob_path(storage.root(), id),
@@ -401,7 +392,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
             .unwrap();
     assert_eq!(manifest.schedule_templates, reused.schedule_templates);
     assert_eq!(manifest.schedules, reused.schedules);
-    assert_eq!(manifest.shapes, reused.shapes);
+    assert_eq!(manifest.shape_bindings, reused.shape_bindings);
     assert_eq!(manifest.trip_patterns, reused.trip_patterns);
     assert_eq!(manifest.stop_remap, reused.stop_remap);
     let _ = std::fs::remove_dir_all(&dir);
@@ -584,4 +575,58 @@ async fn consecutive_static_imports_share_per_source_geometry_cache() {
 
     assert!(std::sync::Arc::ptr_eq(&first, &second));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn shape_block(root: &std::path::Path, id: ContentId) -> std::path::PathBuf {
+    let dir = root.join("network/shapes/mta_bus");
+    let index: std::collections::BTreeMap<ContentId, RecordRef> =
+        crate::storage::codec::read(&dir.join("index.trst")).unwrap();
+    dir.join(format!("{}.trsb", index[&id].block))
+}
+
+#[test]
+fn packed_shapes_deduplicate_reclaim_orphans_and_reject_missing_index() {
+    let dir = std::env::temp_dir().join(format!("packed-shapes-{}", uuid::Uuid::new_v4()));
+    let storage = Storage::open(&dir).unwrap();
+    let index = NetworkIndex::new();
+    let first = index.shape_assets(&dir, Source::MtaBus).unwrap();
+    let second = index.shape_assets(&dir, Source::MtaBus).unwrap();
+    let a = Geom(Point::new(-74., 40.).into());
+    let b = Geom(Point::new(-73., 41.).into());
+    let c = Geom(Point::new(-72., 42.).into());
+    let ids = first.put_all([&a, &b, &a]).unwrap();
+    assert_eq!(ids[0], ids[2]);
+    let block = shape_block(&dir, ids[0]);
+    assert_eq!(block, shape_block(&dir, ids[1]));
+    let next = second.put_all([&b, &c]).unwrap();
+    assert_eq!(shape_block(&dir, next[0]), block);
+    assert_eq!(first.get(next[1]).unwrap(), c);
+    assert_eq!(second.get(ids[0]).unwrap(), a);
+
+    // An orphan .trsb left by an interrupted append is reclaimed on reopen.
+    let orphan = dir
+        .join("network/shapes/mta_bus")
+        .join(format!("{}.trsb", "f".repeat(64)));
+    std::fs::write(&orphan, b"orphan").unwrap();
+    drop(first);
+    drop(second);
+    drop(index);
+    let reopened = ShapeAssets::open(&storage, Source::MtaBus).unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(reopened.get(ids[1]).unwrap(), b);
+
+    // Missing index.trst fails closed when packed .trsb files exist.
+    std::fs::remove_file(dir.join("network/shapes/mta_bus/index.trst")).unwrap();
+    assert!(ShapeAssets::open(&storage, Source::MtaBus).is_err());
+
+    // Missing index.trst also fails closed when legacy loose .trst files exist.
+    let legacy_dir = std::env::temp_dir().join(format!("legacy-shapes-{}", uuid::Uuid::new_v4()));
+    let legacy_shapes = legacy_dir.join("network/shapes/mta_bus");
+    std::fs::create_dir_all(&legacy_shapes).unwrap();
+    std::fs::write(legacy_shapes.join(format!("{}.trst", ids[0])), b"legacy").unwrap();
+    let legacy_storage = Storage::open(&legacy_dir).unwrap();
+    assert!(ShapeAssets::open(&legacy_storage, Source::MtaBus).is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(legacy_dir);
 }

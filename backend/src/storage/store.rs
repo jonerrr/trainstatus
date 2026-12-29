@@ -67,7 +67,7 @@ impl Storage {
 
 // Only the application's owner trees and the filenames its publishers generate are eligible.
 fn cleanup_abandoned_publications(root: &Path) -> anyhow::Result<()> {
-    for owner in ["network", "operations", "alerts", "trajectory"] {
+    for owner in ["network", "operations", "alerts", "trajectory", "native"] {
         let path = root.join(owner);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_dir() => sweep_directory(root, &path)?,
@@ -157,19 +157,21 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
             generation,
         ] if source_name(source) && decimal(generation) => target == "global.trst",
         ["network"] => target == "current.trst",
-        ["network", "blobs"] | ["network", "shapes", _] => {
-            target.strip_suffix(".trst").is_some_and(hex_digest)
+        ["network", "shapes", source] | ["native", source, "shapes"] if source_name(source) => {
+            target == "index.trst" || target.strip_suffix(".trsb").is_some_and(hex_digest)
         }
+        ["native", source, date] if source_name(source) && iso_date(date) => {
+            target == "manifest.trst"
+        }
+        ["native", source, date, "blocks"] if source_name(source) && iso_date(date) => {
+            target.strip_suffix(".trsb").is_some_and(hex_digest)
+        }
+        ["network", "blobs"] => target.strip_suffix(".trst").is_some_and(hex_digest),
         ["network", "publications", _] => target == "publication.trst",
         ["network", "publications", _, "sources", source] if source_name(source) => {
             target == "manifest.trst"
         }
         ["alerts"] => target == "manifest.cbor.zst",
-        ["alerts", "sources", source] if source_name(source) => target
-            .strip_prefix("index-g")
-            .and_then(|n| n.strip_suffix(".cbor.zst"))
-            .is_some_and(decimal),
-        ["alerts", "sources", source, "pages"] if source_name(source) => alert_page(target),
         _ => false,
     }
 }
@@ -189,22 +191,8 @@ fn source_name(value: &str) -> bool {
     value.parse::<crate::source::Source>().is_ok()
 }
 
-fn alert_page(value: &str) -> bool {
-    let Some(stem) = value.strip_suffix(".cbor.zst") else {
-        return false;
-    };
-    let Some((bucket, rest)) = stem.split_once("-g") else {
-        return false;
-    };
-    let Some((generation, number)) = rest.split_once('-') else {
-        return false;
-    };
-    bucket.len() == 2
-        && bucket
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && decimal(generation)
-        && decimal(number)
+fn iso_date(value: &str) -> bool {
+    value.len() == 10 && value.parse::<jiff::civil::Date>().is_ok()
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {

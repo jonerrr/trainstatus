@@ -1084,7 +1084,7 @@ impl SampleStore {
             )?;
         }
 
-        let new_page_refs = dest.blocks.write_raw(&raw_pages)?;
+        let new_page_refs = dest.blocks.write_raw(raw_pages)?;
         let page_map: HashMap<RecordRef, RecordRef> =
             leaf_refs.into_iter().zip(new_page_refs).collect();
 

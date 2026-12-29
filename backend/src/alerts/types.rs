@@ -128,7 +128,7 @@ pub enum AlertData {
     NjtBus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivePeriod {
     pub start_time: Timestamp,
     pub end_time: Option<Timestamp>,

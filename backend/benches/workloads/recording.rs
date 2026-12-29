@@ -1,6 +1,6 @@
 //! Unified recorded spool replay, trajectory, and history benchmark on the project filesystem.
 
-use super::{BenchRoot, history_probe, memory_kib, process_write_bytes, store_bytes};
+use super::{BenchRoot, history_probe, memory_kib, process_write_bytes, storage_breakdown};
 use anyhow::{Result, bail, ensure};
 use backend::{
     fixtures::{
@@ -68,7 +68,8 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
     drop(local);
 
     let writes = process_write_bytes()? - initial_writes;
-    let bytes = store_bytes(bench_root.path())?;
+    let breakdown = storage_breakdown(&data_dir)?;
+    let bytes = breakdown.values().sum::<u64>();
     let started = Instant::now();
     let reopened = window.reopen(&data_dir)?;
     let reopen_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -140,6 +141,7 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
         "sources": results,
         "replay": report,
         "store_bytes": bytes,
+        "store_bytes_by_path": breakdown,
         "write_amplification": if bytes > 0 { writes as f64 / bytes as f64 } else { 0.0 },
         "reopen_ms": reopen_ms,
         "realtime_commits_per_second": report.realtime_applied as f64 / report.measured_seconds,

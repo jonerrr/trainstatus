@@ -24,7 +24,7 @@ use crate::operations::{
     },
 };
 use crate::source::Source;
-use crate::storage::store::Storage;
+use crate::storage::{content::ContentId, store::Storage};
 use crate::utils::clock::Clock;
 
 fn make_snapshot(
@@ -33,8 +33,7 @@ fn make_snapshot(
     updated_at: Timestamp,
     lon: f64,
     with_shape: bool,
-    storage: &Storage,
-) -> (CollectedSnapshot, RunId, Option<String>) {
+) -> (CollectedSnapshot, RunId, Option<ContentId>) {
     let source = Source::NjtBus;
     let date = service_date(source, at);
     let id = RunId::scheduled_bus(source, label, date);
@@ -61,14 +60,14 @@ fn make_snapshot(
     let mut shape_ids = Vec::new();
     if with_shape {
         let geom = Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.71)]));
-        let assets = ShapeAssets::open(storage, source).unwrap();
-        let asset_id = assets.put(&geom).unwrap();
+        let asset_id =
+            ContentId::hash(&crate::storage::codec::encode_to_file_bytes(&geom).unwrap());
         dataset.shapes.push(Shape {
             id: "SHP1".into(),
             source,
             geom,
         });
-        shape_id = Some(asset_id.to_string());
+        shape_id = Some(asset_id);
         shape_ids.push("SHP1".into());
     }
     let trip = TripRun {
@@ -164,12 +163,12 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
     .unwrap();
 
     // Commit run on D0 with two located GPS samples and a shape binding.
-    let (snap1, run_id, shape_asset_id) = make_snapshot("cold-run", d0, d0, -74.0, true, &storage);
-    let shape_asset_id = shape_asset_id.unwrap();
+    let (snap1, run_id, shape_asset_id) = make_snapshot("cold-run", d0, d0, -74.0, true);
+    let shape_id = shape_asset_id.unwrap();
     owner.commit(snap1).unwrap();
     let t2 = d0 + SignedDuration::from_mins(2);
     *clock_state.lock().unwrap() = t2;
-    let (snap2, _, _) = make_snapshot("cold-run", d0, t2, -73.99, true, &storage);
+    let (snap2, _, _) = make_snapshot("cold-run", d0, t2, -73.99, true);
     owner.commit(snap2).unwrap();
 
     *clock_state.lock().unwrap() = d0 + SignedDuration::from_hours(72);
@@ -188,25 +187,19 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
             .join("manifest.trst")
             .is_file()
     );
-    assert!(
-        native_shapes_dir(&cold.root, source)
-            .join(format!("{shape_asset_id}.trst"))
-            .is_file()
-    );
 
     assert_eq!(owner.run_archive_maintenance().unwrap(), 0);
     owner.commit(empty_snapshot(source)).unwrap();
 
-    // Delete SSD copy of the shape asset to prove fallback resolves from cold shapes/.
-    let ssd_shape = data
-        .root
-        .join("network")
-        .join("shapes")
-        .join(source.as_str())
-        .join(format!("{shape_asset_id}.trst"));
-    if ssd_shape.exists() {
-        std::fs::remove_file(&ssd_shape).unwrap();
-    }
+    let expected = ShapeAssets::open(&storage, source)
+        .unwrap()
+        .get(shape_id)
+        .unwrap();
+    std::fs::remove_dir_all(data.root.join("network/shapes").join(source.as_str())).unwrap();
+    let assets = ShapeAssets::open(&storage, source)
+        .unwrap()
+        .with_fallback(ShapeAssets::open_dir(&native_shapes_dir(&cold.root, source)).unwrap());
+    assert_eq!(assets.get(shape_id).unwrap(), expected);
 
     drop(owner);
     drop(storage);
@@ -250,7 +243,17 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
         .unwrap();
     assert_eq!(trajectories.service.trips.len(), 1);
     assert_eq!(trajectories.anchors[&run_id].observed_at, t2);
-    assert!(trajectories.network.is_some());
+    assert_eq!(
+        trajectories
+            .network
+            .as_ref()
+            .unwrap()
+            .shapes
+            .get(&trajectories.service.trips[0].shape_ids[0])
+            .unwrap()
+            .as_deref(),
+        Some(&expected)
+    );
 }
 
 #[test]
@@ -275,7 +278,7 @@ fn pruning_refuses_unsealed_or_active_hot_partition() {
     .unwrap();
 
     // Commit run on D0 and advance past prune cutoff, keeping it hot first.
-    let (snap, run_id, _) = make_snapshot("active-hot", d0, d0, -74.0, false, &storage);
+    let (snap, run_id, _) = make_snapshot("active-hot", d0, d0, -74.0, false);
     owner.commit(snap).unwrap();
     *clock_state.lock().unwrap() = d0 + SignedDuration::from_hours(144);
     assert_eq!(owner.run_archive_maintenance().unwrap(), 0);
@@ -320,7 +323,7 @@ fn sealed_dates_reject_late_updates_but_accept_current_trips_after_restart() {
     )
     .unwrap();
 
-    let (snap, id, _) = make_snapshot("old", d0, d0, -74.0, false, &storage);
+    let (snap, id, _) = make_snapshot("old", d0, d0, -74.0, false);
     owner.commit(snap).unwrap();
     let now = d0 + SignedDuration::from_hours(144);
     *clock_state.lock().unwrap() = now;
@@ -335,8 +338,8 @@ fn sealed_dates_reject_late_updates_but_accept_current_trips_after_restart() {
         Some(archive_config(cold.root.clone(), 4)),
     )
     .unwrap();
-    let (mut mixed, _, _) = make_snapshot("old", d0, now, -73.95, false, &storage);
-    let (current, current_id, _) = make_snapshot("current", now, now, -73.90, false, &storage);
+    let (mut mixed, _, _) = make_snapshot("old", d0, now, -73.95, false);
+    let (current, current_id, _) = make_snapshot("current", now, now, -73.90, false);
     mixed.trips[0].0.route_id = "retired".into();
     mixed.trips.extend(current.trips);
     mixed.positions.extend(current.positions);
@@ -372,10 +375,10 @@ fn midnight_window_reads_both_sides_of_handoff() {
         Some(archive_config(cold.root.clone(), 4)),
     )
     .unwrap();
-    let (first, a, _) = make_snapshot("first", before, before, -74.0, false, &storage);
+    let (first, a, _) = make_snapshot("first", before, before, -74.0, false);
     owner.commit(first).unwrap();
     *clock.lock().unwrap() = after;
-    let (second, b, _) = make_snapshot("second", after, after, -73.9, false, &storage);
+    let (second, b, _) = make_snapshot("second", after, after, -73.9, false);
     owner.commit(second).unwrap();
     *clock.lock().unwrap() = before + SignedDuration::from_hours(96);
     owner.commit(empty_snapshot(source)).unwrap();
@@ -415,7 +418,7 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
         Some(archive_config(cold.root.clone(), 4)),
     )
     .unwrap();
-    let (first, id, _) = make_snapshot("run", at, at, -74.0, false, &storage);
+    let (first, id, _) = make_snapshot("run", at, at, -74.0, false);
     owner.commit(first).unwrap();
     *clock.lock().unwrap() = at + SignedDuration::from_hours(120);
     owner.commit(empty_snapshot(source)).unwrap();
@@ -430,7 +433,7 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
     let expected = archive.partition(date).unwrap().clone();
 
     let later = at + SignedDuration::from_mins(2);
-    let (update, _, _) = make_snapshot("run", at, later, -73.95, false, &storage);
+    let (update, _, _) = make_snapshot("run", at, later, -73.95, false);
     owner.commit(update).unwrap();
     *clock.lock().unwrap() = at + SignedDuration::from_hours(122);
     owner.commit(empty_snapshot(source)).unwrap();

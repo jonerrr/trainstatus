@@ -1,7 +1,7 @@
 //! On-disk magic values, format epoch, and size bounds shared by codec and journal files.
 // TODO: reset versions before merge
 /// Bump on incompatible codec envelope or native payload-schema changes.
-pub const FORMAT_EPOCH: u32 = 4;
+pub const FORMAT_EPOCH: u32 = 5;
 
 pub const CODEC_MAGIC: [u8; 4] = *b"TSCB";
 pub const JOURNAL_MAGIC: [u8; 4] = *b"TSJL";

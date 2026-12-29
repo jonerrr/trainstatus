@@ -12,7 +12,7 @@ use super::{
 use crate::geometry::Geom;
 use crate::source::Source;
 use jiff::Timestamp;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TripPattern {
@@ -306,6 +306,7 @@ struct NetworkRegistry {
 pub struct NetworkIndex {
     registry: Arc<std::sync::RwLock<NetworkRegistry>>,
     shape_caches: Arc<[super::shape_index::GeometryCache; Source::ALL.len()]>,
+    shape_assets: Arc<[std::sync::Mutex<Option<super::assets::ShapeAssets>>; Source::ALL.len()]>,
 }
 
 impl Default for NetworkIndex {
@@ -315,6 +316,7 @@ impl Default for NetworkIndex {
             shape_caches: Arc::new(std::array::from_fn(|_| {
                 super::shape_index::new_geometry_cache()
             })),
+            shape_assets: Arc::new(std::array::from_fn(|_| std::sync::Mutex::new(None))),
         }
     }
 }
@@ -326,6 +328,26 @@ impl NetworkIndex {
 
     pub fn shape_cache(&self, source: Source) -> super::shape_index::GeometryCache {
         self.shape_caches[source.index()].clone()
+    }
+
+    pub fn shape_assets(
+        &self,
+        root: &Path,
+        source: Source,
+    ) -> anyhow::Result<super::assets::ShapeAssets> {
+        let dir = super::assets::shape_dir(root, source);
+        let mut slot = self.shape_assets[source.index()].lock().unwrap();
+        if let Some(assets) = slot.as_ref() {
+            anyhow::ensure!(
+                assets.primary_root() == dir,
+                "network index shape assets already opened for {}",
+                assets.primary_root().display()
+            );
+            return Ok(assets.clone());
+        }
+        let assets = super::assets::ShapeAssets::open_dir(&dir)?;
+        *slot = Some(assets.clone());
+        Ok(assets)
     }
 
     pub fn publish_bundle(&self, revisions: Vec<NetworkRevision>) {

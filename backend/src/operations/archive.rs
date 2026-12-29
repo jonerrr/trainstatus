@@ -509,13 +509,13 @@ impl ArchiveStore {
     }
 
     /// Repacks one sealed service-date partition into a standalone `ArchiveStore` at `dest_dir`
-    /// and copies referenced shape assets into `cold_shapes_dir`.
+    /// and copies referenced shape assets into `cold_shapes`.
     pub fn export_partition(
         &self,
         date: Date,
         dest_dir: &Path,
         shapes: &ShapeAssets,
-        cold_shapes_dir: &Path,
+        cold_shapes: &ShapeAssets,
     ) -> anyhow::Result<usize> {
         let date_key = partition_key(date);
         let Some(page) = self.load_selected_heads(&self.manifest, &date_key, |_| true)? else {
@@ -530,7 +530,7 @@ impl ArchiveStore {
 
         let dest_samples = SampleStore::open(dest_dir.join("blocks"))?;
         let mut dest = ArchiveStore::open(dest_dir.to_path_buf(), self.source, dest_samples)?;
-        let mut copied_shapes = HashSet::new();
+        let mut shape_ids = BTreeSet::new();
         let mut remapped = Vec::with_capacity(run_count);
         for chunk in entries.chunks(1024) {
             let sample_roots: Vec<Option<&SampleRoot>> =
@@ -547,13 +547,11 @@ impl ArchiveStore {
                     .run
                     .into_archived(SourceSampleSeries::empty(self.source));
                 for binding in &archived.shapes {
-                    if copied_shapes.insert(binding.asset_id) {
-                        shapes.copy_to(binding.asset_id, cold_shapes_dir)?;
-                    }
+                    shape_ids.insert(binding.asset_id);
                 }
                 raw_passengers.push(raw);
             }
-            let new_passenger_refs = dest.blocks.write_raw(&raw_passengers)?;
+            let new_passenger_refs = dest.blocks.write_raw(raw_passengers)?;
 
             let mut unique_dicts: Vec<RecordRef> = Vec::new();
             let mut dict_indices: HashMap<RecordRef, usize> = HashMap::new();
@@ -571,7 +569,7 @@ impl ArchiveStore {
                 };
                 entry_dict_idx.push(idx);
             }
-            let new_dict_refs = dest.blocks.write_raw(&raw_dicts)?;
+            let new_dict_refs = dest.blocks.write_raw(raw_dicts)?;
 
             for (((entry, passenger_ref), dict_idx), samples) in chunk
                 .iter()
@@ -595,6 +593,7 @@ impl ArchiveStore {
                 });
             }
         }
+        shapes.copy_to(&shape_ids, cold_shapes)?;
         let root = dest.insert_heads(
             None,
             remapped,

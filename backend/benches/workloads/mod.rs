@@ -8,6 +8,7 @@ use backend::{operations::history::History, source::Source};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Instant,
@@ -58,16 +59,39 @@ pub fn memory_kib(field: &str) -> u64 {
         .unwrap()
 }
 
-pub fn store_bytes(root: &Path) -> Result<u64> {
-    let mut bytes = 0;
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            bytes += store_bytes(&entry.path())?;
-        } else {
-            bytes += metadata.len();
+/// Count logical bytes without reading payloads into the cache before reopen.
+pub fn storage_breakdown(root: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+    let mut sizes = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let relative = path.strip_prefix(root)?;
+            let depth = if relative.starts_with("operations") {
+                3 // source, then journal, checkpoint, archive or shared blocks
+            } else if relative.starts_with("network") || relative.starts_with("alerts") {
+                2
+            } else {
+                1
+            };
+            if relative.components().count() < depth && path.is_dir() {
+                pending.push(path);
+            } else {
+                sizes.insert(relative.to_owned(), store_bytes(&path)?);
+            }
         }
+    }
+    Ok(sizes)
+}
+
+fn store_bytes(path: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut bytes = 0;
+    for entry in fs::read_dir(path)? {
+        bytes += store_bytes(&entry?.path())?;
     }
     Ok(bytes)
 }

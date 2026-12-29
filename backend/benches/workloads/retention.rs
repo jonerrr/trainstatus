@@ -1,6 +1,6 @@
 //! Multi-day retention, archival, and schedule-expiry benchmark using a controlled clock.
 
-use super::{BenchRoot, fixture_root, memory_kib, process_write_bytes, store_bytes};
+use super::{BenchRoot, fixture_root, memory_kib, process_write_bytes, storage_breakdown};
 use anyhow::{Context, Result, ensure};
 use backend::{
     app::LocalApplication,
@@ -210,7 +210,8 @@ pub async fn run() -> Result<Value> {
     let ingest_ms = ingest_started.elapsed().as_secs_f64() * 1000.0;
 
     drop(local);
-    let bytes = store_bytes(bench_root.path())?;
+    let breakdown = storage_breakdown(bench_root.path())?;
+    let bytes = breakdown.values().sum::<u64>();
     let writes = process_write_bytes()? - initial_writes;
 
     let reopen_started = Instant::now();
@@ -253,6 +254,7 @@ pub async fn run() -> Result<Value> {
         "archived_trips": archived_day0.trips.len(),
         "expired_schedules_dropped": expired_schedules_dropped,
         "store_bytes": bytes,
+        "store_bytes_by_path": breakdown,
         "peak_rss_kib": memory_kib("VmHWM:"),
         "process_write_bytes": writes,
     }))
