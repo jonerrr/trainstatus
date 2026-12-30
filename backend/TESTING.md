@@ -86,6 +86,40 @@ The data directory must be a new path with an existing parent. Replay uses the p
 
 `--source` defaults to `all`. Use RFC 3339 `--from` and `--to` for a half-open interval and `--warmup-from` to build earlier state outside the reported poll counts. `--paced` waits between captured poll times (scaled by `--speed <f64>`, while domain clocks always use recorded UTC times). `--serve <addr>` spawns `trajectory_worker` per source and serves the local HTTP API until completion or Ctrl+C. The JSON report includes applied, failed, degraded, and rejected polls, committed changes, and empty collections after normalization. The storage root is retained for inspection.
 
+### Compare benchmarks
+
+Run from `backend/`. The runner prints one JSON report per workload to stdout and comparison tables to stderr.
+`quick` (also the default `all`) runs ingestion, static restart and retention in isolated processes with committed inputs.
+
+```sh
+mise run bench quick --compare 2e215820
+export TRAINSTATUS_BENCH_ROOT=/path/to/verified/sealed/spool
+mise run bench 1h --compare 2e215820
+mise run bench 24h --compare 2e215820
+mise run bench 72h --compare 2e215820 --save candidate
+```
+
+`--save NAME` writes versioned JSON under `benches/baselines/NAME/` without overwriting existing files.
+Use a new name for each candidate and review the files before committing them. A quick run saves one file per workload;
+you can also compare a single workload, e.g. `mise run bench retention --compare 2e215820`.
+Each file records Git revision, backend working-tree status, CPU, platform, compiler, input fingerprint and results.
+Keep the spool separately. The original 2e215820 measurements are single runs with temporary instrumentation, not statistical thresholds.
+
+The recorded profiles use all sources, 15 minutes of warm-up and a fixed measured start of **2026-12-25 20:00 UTC**.
+Each starts from an empty store without pacing, retry or inline trajectory derivation. Pass `--root` to override the environment.
+Verify the spool first with `mise run fixtures:inspect-recording`. Comparison fingerprints the compressed segments overlapping
+warm-up and replay (including recorded blob references), not indexes, local paths or external blob contents. Repacking can
+therefore invalidate the comparison. The 72h profile also fingerprints the probe list.
+
+- All named recording runs report retirement and checkpoint latency and sample RSS, writes and logical storage every 15 seconds.
+- After the normal 72h report is measured, advance the clock nine days, retire the remaining history, measure archive handoff,
+  advance two more hours for reclamation and compare reopened hot and cold stores. The 21 route/time probes check filtered
+  history, full history, trajectory **inputs** and alerts. Each query runs four times. Timings exclude hashing and summarize
+  first reads and median repeats by source and query type. Unstable or unequal results fail the run.
+- A different fingerprint stops comparison before replay. Environment differences warn. Changed counts, timestamps, sample IDs
+  and digests cause a nonzero exit after reporting. Timing, throughput, RSS and storage deltas have no pass/fail threshold;
+  positive means larger, not necessarily better. Inspect growth samples and per-path storage directly in JSON.
+
 ### Benchmark a recording
 
 Use any sealed v3 spool or set `TRAINSTATUS_FIXTURE_REFERENCE` to a pinned v3 artifact and fetch it once into a new directory. The benchmark never fetches data or contacts a provider.

@@ -891,11 +891,21 @@ fn maintain(
     revision: &NetworkRevision,
     now: Timestamp,
 ) -> anyhow::Result<()> {
+    let start = std::time::Instant::now();
     maybe_archive(writer, hot, revision, now)?;
+    let retire_us = start.elapsed().as_micros() as u64;
     let watermark = writer
         .last_appended
         .context("maintenance requires an accepted watermark")?;
     write_checkpoint(writer, hot, watermark, now)?;
+    tracing::debug!(
+        target: "trainstatus::maintenance",
+        source = %writer.source,
+        at = now.as_second(),
+        retire_us,
+        checkpoint_us = start.elapsed().as_micros() as u64 - retire_us,
+        "completed maintenance"
+    );
     writer.frames_since_checkpoint = 0;
     writer.last_checkpoint_at = Some(now);
     writer.maintenance_failures = 0;

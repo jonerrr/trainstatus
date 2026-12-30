@@ -1,4 +1,6 @@
 pub mod ingestion;
+mod lifecycle;
+mod measurements;
 pub mod recording;
 pub mod retention;
 pub mod static_restart;

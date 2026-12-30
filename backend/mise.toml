@@ -130,7 +130,7 @@ env = { MTA_API_URL = "https://mta.invalid" }
 run = "cargo test --locked --test smoke storage_cutover -- --exact --ignored --nocapture --test-threads=1"
 
 [tasks.bench]
-description = "Run release-mode backend benchmarks (standard committed inputs or --root <spool>)"
+description = "Release benchmarks: quick, 1h, 24h, 72h [--save NAME] [--compare NAME], or custom recording"
 env = { MTA_API_URL = "https://mta.invalid" }
 raw_args = true
 run = "cargo bench --locked --bench bench -- $@"

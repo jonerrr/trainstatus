@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use std::{path::PathBuf, time::Instant};
 
 pub struct RecordingArgs {
+    pub profile: Option<&'static str>,
     pub workload: &'static str,
     pub derive_trajectories: bool,
     pub root: PathBuf,
@@ -32,6 +33,10 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
     let bench_root = BenchRoot::new(args.workload)?;
     let initial_writes = process_write_bytes()?;
     let data_dir = bench_root.path().join("replay");
+    let measurements = args
+        .profile
+        .map(|_| super::measurements::Measurements::start(&data_dir))
+        .transpose()?;
     let (report, local) = replay::replay_with_app(Options {
         root: args.root.clone(),
         data_dir: data_dir.clone(),
@@ -63,6 +68,7 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
     }
     let steady_rss_kib = memory_kib("VmRSS:");
     drop(local);
+    let measurements = measurements.map(|m| m.finish(&window)).transpose()?;
 
     let writes = process_write_bytes()? - initial_writes;
     let breakdown = storage_breakdown(&data_dir)?;
@@ -126,7 +132,7 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
         results.insert(source.to_string(), Value::Object(entry));
     }
 
-    Ok(json!({
+    let mut result = json!({
         "workload": args.workload,
         "input": {
             "root": args.root,
@@ -145,5 +151,14 @@ pub async fn run(args: RecordingArgs) -> Result<Value> {
         "steady_rss_kib": steady_rss_kib,
         "peak_rss_kib": memory_kib("VmHWM:"),
         "replay_process_write_bytes": writes,
-    }))
+    });
+    drop(history);
+    drop(reopened);
+    if let Some(metrics) = measurements {
+        result["measurements"] = metrics;
+    }
+    if args.profile == Some("72h") {
+        result["lifecycle"] = super::lifecycle::compare(&data_dir, window.from, window.to).await?;
+    }
+    Ok(result)
 }
