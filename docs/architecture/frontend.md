@@ -2,6 +2,8 @@
 
 SvelteKit 5 app in `frontend/src/`. Testing policy lives in [frontend/TESTING.md](../../frontend/TESTING.md); design rules are in [DESIGN.md](../../DESIGN.md).
 
+The [frontend image](../../frontend/Dockerfile) builds and runs on the same Hummingbird Node.js image. Only the package manifest, production dependencies and build output are copied into the runtime, which runs as UID/GID 10001.
+
 ## API types
 
 Types are generated from the OpenAPI spec with `@hey-api/openapi-ts` into `src/lib/client`. After a backend contract change, run `cargo run --bin openapi` from `backend/` and then `pnpm openapi-ts --input <exported-json>` from `frontend/`. The export needs no running feeds, frontend or database. Never hand-write API types.

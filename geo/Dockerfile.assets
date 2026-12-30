@@ -1,9 +1,6 @@
-FROM rust:1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS glyphs-builder
+FROM quay.io/hummingbird/rust:1-builder@sha256:ae07b9e15a0811ff0c348d358c8666278c5f55f4a6b7ef1a6313ea47c3795928 AS glyphs-builder
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    libfreetype-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN dnf install -y freetype-devel pkgconf-pkg-config && dnf clean all
 
 RUN cargo install --locked build_pbf_glyphs
 

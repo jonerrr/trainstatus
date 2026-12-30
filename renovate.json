@@ -9,17 +9,6 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Track the Node.js runtime in Dockerfiles",
-      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
-      "matchStrings": [
-        "# renovate: datasource=node-version depName=node\\s+RUN pnpm runtime set node (?<currentValue>\\d+(?:\\.\\d+){0,2}) -g"
-      ],
-      "datasourceTemplate": "node-version",
-      "depNameTemplate": "node",
-      "versioningTemplate": "node"
-    },
-    {
-      "customType": "regex",
       "description": "Keep hk Pkl package imports on the same release",
       "managerFilePatterns": ["/(^|/)hk\\.pkl$/"],
       "matchStrings": [

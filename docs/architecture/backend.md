@@ -2,6 +2,8 @@
 
 Rust/Axum, authoritative local-SSD files, immutable live snapshots and bounded Moka caches. Sources: `mta_subway` (Helium), `mta_bus` (GTFS-RT/OBA), `njt_bus` (GTFS-RT).
 
+The [backend image](../../backend/Dockerfile) builds on Hummingbird’s Rust builder and runs the dynamically linked binary on Hummingbird core-runtime as UID/GID 10001. The default data directory is relative to the writable `/app` working directory.
+
 ## Data flow
 
 Feeds → `sources::collect_realtime` → `CollectedSnapshot` (pinned `NetworkRevision`) → validated accepted changes → durable operations journal → `Arc<SourceSnapshot>` → shared `LiveSnapshots` watch channels → `Operations` / `TrajectoryDeriver` → Axum API.
