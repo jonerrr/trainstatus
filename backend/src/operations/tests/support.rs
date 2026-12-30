@@ -1,13 +1,20 @@
-use std::{collections::HashMap, path::PathBuf};
+use jiff::Timestamp;
+use std::path::PathBuf;
 
 use crate::{
     operations::{
-        active::ActiveState,
+        archive::ArchivedRun,
         history::GpsSample,
         identity::RunId,
-        native_types::{MtaSubway, NjtBus, RunSample},
+        native_state::{ActiveState, State},
+        native_types::{MtaSubway, NjtBus, Observation, Run, RunSample, ShapeBinding, SourceSpec},
         samples::{PointE7, SampleSeries, SampleStore, SourceSampleSeries},
-        types::position::{MtaSubwaySampleData, NjtBusSampleData, OccupancyStatus},
+        types::{
+            position::{
+                MtaSubwaySampleData, NjtBusSampleData, OccupancyStatus, VehicleObservation,
+            },
+            trip::{StopVisit, TripRun},
+        },
     },
     source::Source,
     storage::blocks::BlockStore,
@@ -58,9 +65,7 @@ pub fn njt_series(
         .into_iter()
         .map(|sample| (id, njt_sample(sample)))
         .collect();
-    let seals = store
-        .prepare_seals(&HashMap::new(), &HashMap::new(), &observations)
-        .unwrap();
+    let seals = store.prepare_seals(|_| None, &observations).unwrap();
     let mut series = SampleSeries::<NjtBus>::default();
     for (_, observation) in observations {
         series.insert(observation);
@@ -68,7 +73,7 @@ pub fn njt_series(
     for seal in seals {
         store.apply_seal(&mut series, seal);
     }
-    SourceSampleSeries::NjtBus(series)
+    SourceSampleSeries::NjtBus(series.into())
 }
 
 pub fn subway_series(
@@ -94,9 +99,7 @@ pub fn subway_series(
             )
         })
         .collect();
-    let seals = store
-        .prepare_seals(&HashMap::new(), &HashMap::new(), &observations)
-        .unwrap();
+    let seals = store.prepare_seals(|_| None, &observations).unwrap();
     let mut series = SampleSeries::<MtaSubway>::default();
     for (_, observation) in observations {
         series.insert(observation);
@@ -105,4 +108,54 @@ pub fn subway_series(
         store.apply_seal(&mut series, seal);
     }
     series
+}
+
+impl ActiveState {
+    pub fn get_trip(&self, id: &RunId) -> Option<TripRun> {
+        with_source!(ActiveState, self, |state| state
+            .runs
+            .get(id)
+            .map(Run::to_trip))
+    }
+
+    pub fn visits(&self, id: &RunId) -> Vec<StopVisit> {
+        with_source!(ActiveState, self, |state| state.runs[id]
+            .stop_times()
+            .collect())
+    }
+
+    pub fn positions(&self) -> Vec<VehicleObservation> {
+        with_source!(ActiveState, self, |state| state
+            .positions
+            .values()
+            .cloned()
+            .map(Observation::into_edge)
+            .collect())
+    }
+
+    pub fn shapes_for(&self, id: &RunId) -> Option<&[ShapeBinding]> {
+        with_source!(ActiveState, self, |state| state
+            .runs
+            .get(id)
+            .map(|r| r.geometry.bindings()))
+    }
+
+    pub fn max_departure(&self, id: &RunId) -> Option<Timestamp> {
+        with_source!(ActiveState, self, |state| state
+            .runs
+            .get(id)?
+            .bounds
+            .map(|b| b.max_departure))
+    }
+
+    pub fn seed_run(&mut self, archived: &ArchivedRun) {
+        fn seed<S: SourceSpec>(state: &mut State<S>, archived: &ArchivedRun) {
+            let run = Run::from_archived(archived).unwrap();
+            let series = S::series_from_edge(archived.samples.clone()).unwrap();
+            state.sample_store.track_series(&series);
+            state.samples.insert(run.id, series);
+            state.runs.insert(run.id, run);
+        }
+        with_source!(ActiveState, self, |state| seed(state, archived))
+    }
 }

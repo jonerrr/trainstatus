@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, ensure};
@@ -32,6 +35,7 @@ struct Packs {
     blocks: BlockStore,
     write_lock: Mutex<()>,
     index: RwLock<Index>,
+    index_uncertain: AtomicBool,
 }
 
 impl std::fmt::Debug for Packs {
@@ -63,6 +67,7 @@ impl Packs {
             blocks,
             write_lock: Mutex::new(()),
             index: RwLock::new(index),
+            index_uncertain: AtomicBool::new(false),
         })
     }
 
@@ -71,6 +76,16 @@ impl Packs {
             return Ok(());
         }
         let _guard = self.write_lock.lock().unwrap();
+        let index_path = self.blocks.root().join("index.trst");
+        if self.index_uncertain.load(Ordering::Acquire) {
+            // A prior rename may have succeeded before fsync_parent failed; reload disk state
+            // before merging so we never overwrite previously committed shape entries.
+            let disk_index: Index = codec::read(&index_path)?;
+            crate::storage::sync::fsync_file(&index_path)?;
+            crate::storage::sync::fsync_parent(&index_path)?;
+            *self.index.write().unwrap() = disk_index;
+            self.index_uncertain.store(false, Ordering::Release);
+        }
         let mut index = self.index.read().unwrap().clone();
         records.retain(|id, _| !index.contains_key(id));
         if records.is_empty() {
@@ -79,7 +94,10 @@ impl Packs {
         let (ids, bytes): (Vec<_>, Vec<_>) = records.into_iter().unzip();
         let locations = self.blocks.write_raw(bytes)?;
         index.extend(ids.into_iter().zip(locations));
-        codec::write_atomic(&self.blocks.root().join("index.trst"), &index)?;
+        if let Err(error) = codec::write_atomic(&index_path, &index) {
+            self.index_uncertain.store(true, Ordering::Release);
+            return Err(error);
+        }
         *self.index.write().unwrap() = index;
         Ok(())
     }
@@ -135,9 +153,12 @@ impl ShapeAssets {
             return Ok(());
         }
         let mut pending = BTreeMap::new();
-        for &id in ids {
-            if !dest.primary.index.read().unwrap().contains_key(&id) {
-                pending.insert(id, self.encoded(id)?);
+        {
+            let index = dest.primary.index.read().unwrap();
+            for &id in ids {
+                if !index.contains_key(&id) {
+                    pending.insert(id, self.encoded(id)?);
+                }
             }
         }
         dest.primary.append(pending)?;
@@ -165,16 +186,22 @@ impl ShapeAssets {
         &self,
         geometries: impl IntoIterator<Item = &'a Geom>,
     ) -> anyhow::Result<Vec<ContentId>> {
+        let mut compressor = zstd::bulk::Compressor::new(3)?;
+        let mut encoded = Vec::new();
         let mut ids = Vec::new();
-        let mut pending = BTreeMap::new();
         for geometry in geometries {
-            let bytes = codec::encode_to_file_bytes(geometry)?;
+            let bytes = codec::encode_with_compressor(geometry, &mut compressor)?;
             let id = ContentId::hash(&bytes);
             ids.push(id);
-            if !self.primary.index.read().unwrap().contains_key(&id) {
-                pending.insert(id, bytes);
-            }
+            encoded.push((id, bytes));
         }
+        let pending: BTreeMap<ContentId, Vec<u8>> = {
+            let index = self.primary.index.read().unwrap();
+            encoded
+                .into_iter()
+                .filter(|(id, _)| !index.contains_key(id))
+                .collect()
+        };
         self.primary.append(pending)?;
         Ok(ids)
     }

@@ -1,4 +1,4 @@
-use super::{AlertId, RunId};
+use super::RunId;
 use crate::source::Source;
 use jiff::civil::Date;
 
@@ -53,40 +53,14 @@ fn scheduled_bus_identity_separates_sources_dates_and_provider_trips() {
 }
 
 #[test]
-fn alert_occurrences_separate_creation_time_and_source() {
-    let created = jiff::tz::TimeZone::UTC
-        .to_timestamp(jiff::civil::date(2026, 11, 13).at(10, 0, 0, 0))
-        .unwrap();
-    let id = AlertId::new(Source::MtaBus, "alert-1", created);
-    assert_ne!(id, AlertId::new(Source::MtaSubway, "alert-1", created));
-    assert_ne!(
-        id,
-        AlertId::new(
-            Source::MtaBus,
-            "alert-1",
-            created + jiff::SignedDuration::from_micros(1)
-        )
-    );
-    let encoded = serde_json::to_string(&id).unwrap();
-    assert_eq!(serde_json::from_str::<AlertId>(&encoded).unwrap(), id);
-}
-
-#[test]
 fn binary_identifiers_survive_source_adts_and_reject_invalid_widths() {
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     #[serde(tag = "source", rename_all = "snake_case")]
     enum Record {
-        MtaBus { run: RunId, alert: AlertId },
+        MtaBus { run: RunId },
     }
     let record = Record::MtaBus {
         run: RunId::scheduled_bus(Source::MtaBus, "trip-1", date()),
-        alert: AlertId::new(
-            Source::MtaBus,
-            "alert-1",
-            jiff::tz::TimeZone::UTC
-                .to_timestamp(jiff::civil::date(2026, 11, 13).at(10, 0, 0, 0))
-                .unwrap(),
-        ),
     };
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&record, &mut bytes).unwrap();

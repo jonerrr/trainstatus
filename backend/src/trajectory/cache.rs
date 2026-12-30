@@ -1,14 +1,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::Timestamp;
-use moka::future::Cache;
+use jiff::{SignedDuration, Timestamp};
+use moka::future::Cache as AsyncCache;
+use moka::sync::Cache as SyncCache;
 
 use crate::operations::history::HistoryOverloaded;
 use crate::source::Source;
 
 use super::geometry::{ShapeGeometry, build_shape_geometry};
 use super::types::{HotSnapshot, source_projected_epsg_code};
+
+const HISTORICAL_IMMUTABLE_AGE: SignedDuration = SignedDuration::from_hours(6);
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ShapeKey {
@@ -30,8 +33,8 @@ pub struct HistKey {
 
 pub struct TrajectoryCache {
     hot: crate::utils::source_snapshot::SourceSnapshot<HotSnapshot>,
-    historical: Cache<HistKey, Arc<HotSnapshot>>,
-    shape_geom: Cache<ShapeKey, Arc<ShapeGeometry>>,
+    historical: AsyncCache<HistKey, Arc<HotSnapshot>>,
+    shape_geom: SyncCache<ShapeKey, Arc<ShapeGeometry>>,
 }
 
 impl TrajectoryCache {
@@ -41,11 +44,11 @@ impl TrajectoryCache {
             // here drops every vehicle if a collection cycle runs long, while
             // LiveSnapshots keeps serving the last committed generation.
             hot: crate::utils::source_snapshot::SourceSnapshot::new(),
-            historical: Cache::builder()
+            historical: AsyncCache::builder()
                 .max_capacity(500)
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
-            shape_geom: Cache::builder()
+            shape_geom: SyncCache::builder()
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(48 * 3600))
                 .build(),
@@ -56,17 +59,43 @@ impl TrajectoryCache {
         self.hot.get(source)
     }
 
+    pub fn get_hot_sync(&self, source: Source) -> Option<Arc<HotSnapshot>> {
+        self.hot.get(source)
+    }
+
     pub async fn set_hot(&self, source: Source, snapshot: HotSnapshot) {
         self.hot.replace(source, snapshot);
     }
 
-    /// Coalesces same-timestamp loads and retains only successful snapshots.
+    pub async fn get_historical_cached(
+        &self,
+        source: Source,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> Option<Arc<HotSnapshot>> {
+        if now.duration_since(at) < HISTORICAL_IMMUTABLE_AGE {
+            return None;
+        }
+        let key = HistKey {
+            source,
+            at_unix: at.as_second(),
+        };
+        self.historical.get(&key).await
+    }
+
+    /// Coalesces same-timestamp loads and caches only settled historical snapshots
+    /// (`at <= now - 6h`). Recent or future queries run directly so late-arriving
+    /// data is not pinned behind a 1-hour cache entry.
     pub async fn get_historical_with(
         &self,
         source: Source,
         at: Timestamp,
+        now: Timestamp,
         init: impl std::future::Future<Output = anyhow::Result<Arc<HotSnapshot>>>,
     ) -> anyhow::Result<Arc<HotSnapshot>> {
+        if now.duration_since(at) < HISTORICAL_IMMUTABLE_AGE {
+            return init.await;
+        }
         let key = HistKey {
             source,
             at_unix: at.as_second(),
@@ -84,19 +113,15 @@ impl TrajectoryCache {
             })
     }
 
-    pub async fn get_shape_by_key(
-        &self,
-        source: Source,
-        shape_key: &str,
-    ) -> Option<Arc<ShapeGeometry>> {
+    pub fn get_shape_by_key(&self, source: Source, shape_key: &str) -> Option<Arc<ShapeGeometry>> {
         let key = ShapeKey {
             source,
             shape_key: shape_key.to_owned(),
         };
-        self.shape_geom.get(&key).await
+        self.shape_geom.get(&key)
     }
 
-    pub async fn get_shape_geometry(
+    pub fn get_shape_geometry(
         &self,
         source: Source,
         shape_key: &str,
@@ -106,19 +131,52 @@ impl TrajectoryCache {
             source,
             shape_key: shape_key.to_string(),
         };
-        if let Some(g) = self.shape_geom.get(&key).await {
-            return Some(g);
-        }
         let epsg = source_projected_epsg_code(source);
-        let geom = build_shape_geometry(line, epsg)?;
-        let arc = Arc::new(geom);
-        self.shape_geom.insert(key, arc.clone()).await;
-        Some(arc)
+        self.shape_geom
+            .optionally_get_with(key, || build_shape_geometry(line, epsg).map(Arc::new))
     }
 }
 
 impl Default for TrajectoryCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn historical_cache_only_caches_settled_timestamps() {
+        let cache = TrajectoryCache::new();
+        let now = Timestamp::from_second(1_780_000_000).unwrap();
+        let settled = now - SignedDuration::from_hours(6);
+        let recent = now - SignedDuration::from_hours(5);
+
+        let settled_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            cache
+                .get_historical_with(Source::MtaBus, settled, now, async {
+                    settled_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(HotSnapshot::empty(settled)))
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(settled_calls.load(Ordering::SeqCst), 1);
+
+        let recent_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            cache
+                .get_historical_with(Source::MtaBus, recent, now, async {
+                    recent_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(HotSnapshot::empty(recent)))
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(recent_calls.load(Ordering::SeqCst), 2);
     }
 }

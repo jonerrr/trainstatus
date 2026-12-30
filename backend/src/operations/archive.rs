@@ -1,22 +1,42 @@
 //! Immutable archive records with versioned service-date heads and a sealed manifest.
 
-use super::active::{ArchivedRun, RetainedDictionary};
-use super::history::{GpsSample, ObservationSample};
+use super::history::{HistoryProjection, HistoryWindow, ObservationSample};
 use super::identity::{RunId, partition_key};
+use super::native_types::ShapeBinding;
 use super::samples::{SampleRoot, SampleStore, SourceSampleSeries};
+use super::types::trip::{StopVisit, TripRun};
+use crate::geometry::Geom;
 use crate::network::{
     assets::ShapeAssets,
     types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData},
 };
 use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
-use crate::storage::codec::{read, write_atomic};
+use crate::storage::codec::{read, record_digest, write_atomic};
 use crate::storage::content::ContentId;
 use jiff::{Timestamp, civil::Date};
+use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Archive/API boundary representation; not the active store or WAL layout.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ArchivedRun {
+    pub trip: TripRun,
+    pub visits: Vec<StopVisit>,
+    pub samples: SourceSampleSeries,
+    pub shapes: Vec<ShapeBinding>,
+    pub min_call: Timestamp,
+    pub max_call: Timestamp,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RetainedDictionary {
+    pub routes: HashMap<String, String>,
+    pub stops: HashMap<String, (Geom, StopData)>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchiveManifest {
@@ -29,6 +49,18 @@ pub struct ArchiveManifest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PartitionBounds {
     root: HeadNodeRef,
+    // Unchanged partitions share their complete mark list across manifest generations.
+    #[serde(skip)]
+    live_blocks: Arc<OnceLock<Box<[ContentId]>>>,
+}
+
+impl PartitionBounds {
+    fn new(root: HeadNodeRef) -> Self {
+        Self {
+            root,
+            live_blocks: Arc::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,11 +78,8 @@ enum HeadNode {
     Branch(Vec<HeadNodeRef>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct ServiceDateHeadPage {
-    pub service_date: String,
-    pub runs: HashMap<RunId, RunHeadEntry>,
-}
+type ServiceHeads = HashMap<RunId, RunHeadEntry>;
+type HeadCache = Cache<RecordRef, Arc<HeadNode>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunHeadEntry {
@@ -64,12 +93,6 @@ pub struct RunHeadEntry {
     dictionary: RecordRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     samples: Option<Arc<SampleRoot>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArchiveProjection {
-    Passenger,
-    Trajectory,
 }
 
 /// Stable WAL reference to the exact immutable archive version used for reopening.
@@ -123,6 +146,7 @@ pub struct ArchiveStore {
     manifest_path: PathBuf,
     manifest: Arc<ArchiveManifest>,
     roots: Arc<Mutex<Vec<Weak<ArchiveManifest>>>>,
+    service_heads: HeadCache,
     publication_uncertain: bool,
 }
 
@@ -166,6 +190,13 @@ impl ArchiveStore {
     }
 
     /// Trace current and reader-pinned roots after checkpoint and WAL reset.
+    pub fn collect_garbage(&self, checkpoint_dir: &Path) -> anyhow::Result<()> {
+        let mut live = self.live_blocks(checkpoint_dir)?;
+        self.sample_store.live_pinned_blocks(&mut live)?;
+        self.blocks.collect_garbage(&live)?;
+        Ok(())
+    }
+
     pub fn live_blocks(&self, checkpoint_dir: &Path) -> anyhow::Result<HashSet<ContentId>> {
         anyhow::ensure!(
             !self.publication_uncertain,
@@ -187,9 +218,24 @@ impl ArchiveStore {
             registry.retain(|root| root.strong_count() != 0);
             roots
         };
-        for root in roots {
+        let mut marked = HashSet::new();
+        for root in &roots {
             for partition in root.partitions.values() {
-                self.trace_node(&partition.root, &mut live)?;
+                if !marked.insert(&partition.root.record) {
+                    continue;
+                }
+                let blocks = match partition.live_blocks.get() {
+                    Some(blocks) => blocks,
+                    None => {
+                        // Trace independently: blocks shared with another root may outlive it.
+                        let mut blocks = HashSet::new();
+                        self.trace_node(&partition.root, &mut blocks, &mut HashSet::new())?;
+                        partition
+                            .live_blocks
+                            .get_or_init(|| blocks.into_iter().collect())
+                    }
+                };
+                live.extend(blocks.iter().copied());
             }
         }
         Ok(live)
@@ -199,6 +245,40 @@ impl ArchiveStore {
         archive_dir: PathBuf,
         source: Source,
         sample_store: SampleStore,
+    ) -> anyhow::Result<Self> {
+        let heads = Cache::builder()
+            .max_capacity(48 * 1024 * 1024)
+            .weigher(|_: &RecordRef, node: &Arc<HeadNode>| {
+                let bytes = match node.as_ref() {
+                    HeadNode::Branch(children) => children.capacity() * size_of::<HeadNodeRef>(),
+                    HeadNode::Leaf(entries) => {
+                        entries.capacity() * size_of::<RunHeadEntry>()
+                            + entries
+                                .iter()
+                                .map(|entry| {
+                                    entry.route_id.capacity()
+                                        + usize::from(entry.samples.is_some())
+                                            * (size_of::<SampleRoot>() + 16)
+                                })
+                                .sum::<usize>()
+                    }
+                };
+                (128 + bytes) as u32
+            })
+            .build();
+        Self::open_with_heads(archive_dir, source, sample_store, heads)
+    }
+
+    // Cold days share the source's query budget rather than allocating one per open day.
+    pub fn open_cold_day(&self, dir: PathBuf, samples: SampleStore) -> anyhow::Result<Self> {
+        Self::open_with_heads(dir, self.source, samples, self.service_heads.clone())
+    }
+
+    fn open_with_heads(
+        archive_dir: PathBuf,
+        source: Source,
+        sample_store: SampleStore,
+        service_heads: HeadCache,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&archive_dir)?;
         let manifest_path = archive_dir.join("manifest.trst");
@@ -226,6 +306,7 @@ impl ArchiveStore {
             manifest_path,
             manifest,
             roots,
+            service_heads,
             publication_uncertain: false,
         })
     }
@@ -250,13 +331,13 @@ impl ArchiveStore {
         let mut latest: HashMap<RunId, RunHeadEntry> = HashMap::new();
         for (date, run_ids) in locators {
             let wanted: BTreeSet<_> = run_ids.iter().copied().collect();
-            let Some(page) = self.load_selected_heads(&self.manifest, date, |page| {
+            let Some(page) = self.load_selected_heads(date, |page| {
                 wanted.range(page.first..=page.last).next().is_some()
             })?
             else {
                 continue;
             };
-            for (run_id, entry) in page.runs {
+            for (run_id, entry) in page {
                 if !wanted.contains(&run_id) {
                     continue;
                 }
@@ -299,126 +380,81 @@ impl ArchiveStore {
         at: Timestamp,
         route_ids: Option<&[String]>,
         hot_run_ids: &HashSet<RunId>,
-        projection: ArchiveProjection,
-    ) -> anyhow::Result<(
-        Vec<super::types::trip::TripRun>,
-        Vec<super::types::trip::StopVisit>,
-        RetainedDictionary,
-    )> {
+        projection: HistoryProjection,
+    ) -> anyhow::Result<HistoryWindow> {
         let end = at + jiff::SignedDuration::from_hours(4);
-        let mut candidates: HashMap<RunId, RunHeadEntry> = HashMap::new();
-        let dates = self
+        let matches = |entry: &RunHeadEntry| {
+            entry.max_call >= at
+                && entry.min_call <= end
+                && route_ids.is_none_or(|routes| routes.contains(&entry.route_id))
+                && !hot_run_ids.contains(&entry.run_id)
+        };
+        let mut candidates = ServiceHeads::new();
+        let overlaps = |node: &HeadNodeRef| node.max_call >= at && node.min_call <= end;
+        for root in self
             .manifest
             .partitions
-            .iter()
-            .filter(|(_, bounds)| bounds.root.max_call >= at && bounds.root.min_call <= end)
-            .map(|(date, _)| date);
-        for date in dates {
-            let Some(page) = self.load_selected_heads(&self.manifest, date, |page| {
-                page.max_call >= at && page.min_call <= end
-            })?
-            else {
-                continue;
-            };
-            for (run_id, entry) in page.runs {
-                if hot_run_ids.contains(&run_id) {
-                    continue;
+            .values()
+            .map(|p| &p.root)
+            .filter(|root| overlaps(root))
+        {
+            let mut last = None;
+            self.visit_query_heads(root, &overlaps, &mut |entry| {
+                anyhow::ensure!(
+                    last.is_none_or(|id| id < entry.run_id),
+                    "unordered or duplicate archive head"
+                );
+                last = Some(entry.run_id);
+                if !matches(entry) {
+                    return Ok(());
                 }
-                match candidates.get(&run_id) {
-                    Some(current) if current.version >= entry.version => {}
-                    _ => {
-                        candidates.insert(run_id, entry);
-                    }
+                if candidates
+                    .get(&entry.run_id)
+                    .is_none_or(|head| head.version < entry.version)
+                {
+                    candidates.insert(entry.run_id, entry.clone());
                 }
-            }
+                Ok(())
+            })?;
         }
-        let mut trips = Vec::new();
-        let mut stop_times = Vec::new();
-        let mut dictionary = RetainedDictionary {
-            routes: HashMap::new(),
-            stops: HashMap::new(),
-        };
-        for entry in candidates.into_values() {
-            if entry.max_call < at || entry.min_call > end {
-                continue;
-            }
-            if route_ids.is_some_and(|routes| !routes.iter().any(|r| r == &entry.route_id)) {
-                continue;
-            }
-            let run = self.read_passenger(&entry)?;
+        let mut window = HistoryWindow::default();
+        let mut seen_dictionaries = HashSet::new();
+        for entry in candidates.values() {
+            let run = self.read_passenger(entry)?;
             let eligible = run.visits.iter().any(|v| {
                 (v.arrival >= at && v.arrival <= end) || (v.departure >= at && v.departure <= end)
             });
             if !eligible {
                 continue;
             }
-            let aliases: Vec<String> = run
-                .shapes
-                .iter()
-                .map(|b| format!("{}@{}", b.provider_shape_id, b.asset_id))
-                .collect();
+            let aliases: Vec<String> = run.shapes.iter().map(ShapeBinding::alias).collect();
             let mut trip = run.trip;
             trip.shape_ids = aliases;
-            trips.push(trip);
-            stop_times.extend(run.visits);
-            if projection == ArchiveProjection::Trajectory {
-                let retained = self.read_dictionary(&entry.dictionary)?;
-                dictionary.routes.extend(retained.routes);
-                dictionary.stops.extend(retained.stops);
-            }
-        }
-        trips.sort_by_key(|t| t.id);
-        stop_times.sort_by_key(|v| (v.trip_id, v.stop_sequence));
-        Ok((trips, stop_times, dictionary))
-    }
-
-    pub fn gps_anchors(
-        &self,
-        at: Timestamp,
-        trips: &[super::types::trip::TripRun],
-    ) -> anyhow::Result<HashMap<RunId, GpsSample>> {
-        self.load_anchors(trips, |store, root| store.latest_anchor_sealed(root, at))
-    }
-
-    pub fn observation_anchors(
-        &self,
-        at: Timestamp,
-        trips: &[super::types::trip::TripRun],
-    ) -> anyhow::Result<HashMap<RunId, ObservationSample>> {
-        self.load_anchors(trips, |store, root| {
-            store.latest_observation_sealed(self.source, root, at)
-        })
-    }
-
-    fn load_anchors<T>(
-        &self,
-        trips: &[super::types::trip::TripRun],
-        read: impl Fn(&SampleStore, Option<&SampleRoot>) -> anyhow::Result<Option<T>>,
-    ) -> anyhow::Result<HashMap<RunId, T>> {
-        let mut dates: HashMap<Date, Vec<RunId>> = HashMap::new();
-        for trip in trips {
-            dates.entry(trip.partition_date).or_default().push(trip.id);
-        }
-        let mut anchors = HashMap::new();
-        for (date, run_ids) in dates {
-            let wanted: BTreeSet<_> = run_ids.iter().copied().collect();
-            let Some(page) =
-                self.load_selected_heads(&self.manifest, &partition_key(date), |page| {
-                    wanted.range(page.first..=page.last).next().is_some()
-                })?
-            else {
-                continue;
-            };
-            for run_id in run_ids {
-                let Some(entry) = page.runs.get(&run_id) else {
-                    continue;
-                };
-                if let Some(sample) = read(&self.sample_store, entry.samples.as_deref())? {
-                    anchors.insert(run_id, sample);
+            window.service.trips.push(trip);
+            window.service.stop_times.extend(run.visits);
+            let samples = entry.samples.as_deref();
+            match projection {
+                HistoryProjection::Passenger => {
+                    if let Some(sample) =
+                        self.sample_store
+                            .latest_observation_sealed(self.source, samples, at)?
+                    {
+                        window.service.anchors.insert(entry.run_id, sample);
+                    }
+                }
+                HistoryProjection::Trajectory => {
+                    if let Some(sample) = self.sample_store.latest_anchor_sealed(samples, at)? {
+                        window.gps.insert(entry.run_id, sample);
+                    }
+                    if seen_dictionaries.insert(&entry.dictionary) {
+                        let retained = self.read_dictionary(&entry.dictionary)?;
+                        window.dictionary.routes.extend(retained.routes);
+                        window.dictionary.stops.extend(retained.stops);
+                    }
                 }
             }
         }
-        Ok(anchors)
+        Ok(window)
     }
 
     fn find_run_entry(
@@ -426,14 +462,13 @@ impl ArchiveStore {
         run_id: RunId,
         partition_date: Date,
     ) -> anyhow::Result<Option<RunHeadEntry>> {
-        let Some(page) =
-            self.load_selected_heads(&self.manifest, &partition_key(partition_date), |page| {
-                run_id >= page.first && run_id <= page.last
-            })?
+        let Some(page) = self.load_selected_heads(&partition_key(partition_date), |page| {
+            run_id >= page.first && run_id <= page.last
+        })?
         else {
             return Ok(None);
         };
-        Ok(page.runs.get(&run_id).cloned())
+        Ok(page.get(&run_id).cloned())
     }
 
     pub fn partition_dates(&self) -> Vec<Date> {
@@ -482,22 +517,23 @@ impl ArchiveStore {
 
     pub fn collect_export_garbage(&self) -> anyhow::Result<()> {
         let mut live = HashSet::new();
+        let mut visited = HashSet::new();
         for partition in self.manifest.partitions.values() {
-            self.trace_node(&partition.root, &mut live)?;
+            self.trace_node(&partition.root, &mut live, &mut visited)?;
         }
         self.blocks.collect_garbage(&live)
     }
 
     pub fn verify_export(&self, date: Date, expected: usize) -> anyhow::Result<()> {
         let page = self
-            .load_selected_heads(&self.manifest, &partition_key(date), |_| true)?
+            .load_selected_heads(&partition_key(date), |_| true)?
             .ok_or_else(|| anyhow::anyhow!("missing exported partition {date}"))?;
         anyhow::ensure!(
-            page.runs.len() == expected,
+            page.len() == expected,
             "incomplete exported partition {date}"
         );
         let mut dictionaries = HashSet::new();
-        for entry in page.runs.values() {
+        for entry in page.values() {
             self.read_passenger(entry)?;
             if dictionaries.insert(&entry.dictionary) {
                 self.read_dictionary(&entry.dictionary)?;
@@ -506,6 +542,42 @@ impl ArchiveStore {
                 .all_sealed(self.source, entry.samples.as_deref())?;
         }
         Ok(())
+    }
+
+    fn copy_dictionaries(
+        &self,
+        entries: &[RunHeadEntry],
+        dest: &BlockStore,
+    ) -> anyhow::Result<HashMap<RecordRef, RecordRef>> {
+        let mut records: Vec<_> = entries.iter().map(|entry| &entry.dictionary).collect();
+        records.sort_unstable();
+        records.dedup();
+
+        // Separate batches can contain the same IDs with different historical values.
+        // Compare complete encoded records, keeping only one chunk of bytes in memory.
+        let mut by_content = HashMap::new();
+        let mut locations = Vec::new();
+        let mut remapped = HashMap::with_capacity(records.len());
+        for chunk in records.chunks(1024) {
+            let mut pending = Vec::new();
+            let mut slots = Vec::with_capacity(chunk.len());
+            for record in chunk {
+                let bytes = self.blocks.read_raw(record)?;
+                let slot = by_content
+                    .entry(ContentId::hash(&bytes))
+                    .or_insert_with(|| {
+                        let slot = locations.len() + pending.len();
+                        pending.push(bytes);
+                        slot
+                    });
+                slots.push(*slot);
+            }
+            locations.extend(dest.write_raw(pending)?);
+            for (&record, slot) in chunk.iter().zip(slots) {
+                remapped.insert(record.clone(), locations[slot].clone());
+            }
+        }
+        Ok(remapped)
     }
 
     /// Repacks one sealed service-date partition into a standalone `ArchiveStore` at `dest_dir`
@@ -518,18 +590,19 @@ impl ArchiveStore {
         cold_shapes: &ShapeAssets,
     ) -> anyhow::Result<usize> {
         let date_key = partition_key(date);
-        let Some(page) = self.load_selected_heads(&self.manifest, &date_key, |_| true)? else {
+        let Some(page) = self.load_selected_heads(&date_key, |_| true)? else {
             return Ok(0);
         };
-        if page.runs.is_empty() {
+        if page.is_empty() {
             return Ok(0);
         }
-        let mut entries: Vec<RunHeadEntry> = page.runs.into_values().collect();
+        let mut entries: Vec<RunHeadEntry> = page.into_values().collect();
         entries.sort_unstable_by_key(|entry| entry.run_id);
         let run_count = entries.len();
 
         let dest_samples = SampleStore::open(dest_dir.join("blocks"))?;
         let mut dest = ArchiveStore::open(dest_dir.to_path_buf(), self.source, dest_samples)?;
+        let dictionaries = self.copy_dictionaries(&entries, &dest.blocks)?;
         let mut shape_ids = BTreeSet::new();
         let mut remapped = Vec::with_capacity(run_count);
         for chunk in entries.chunks(1024) {
@@ -553,29 +626,8 @@ impl ArchiveStore {
             }
             let new_passenger_refs = dest.blocks.write_raw(raw_passengers)?;
 
-            let mut unique_dicts: Vec<RecordRef> = Vec::new();
-            let mut dict_indices: HashMap<RecordRef, usize> = HashMap::new();
-            let mut raw_dicts: Vec<Vec<u8>> = Vec::new();
-            let mut entry_dict_idx = Vec::with_capacity(chunk.len());
-            for entry in chunk {
-                let idx = if let Some(&idx) = dict_indices.get(&entry.dictionary) {
-                    idx
-                } else {
-                    let idx = unique_dicts.len();
-                    raw_dicts.push(self.blocks.read_raw(&entry.dictionary)?);
-                    unique_dicts.push(entry.dictionary.clone());
-                    dict_indices.insert(entry.dictionary.clone(), idx);
-                    idx
-                };
-                entry_dict_idx.push(idx);
-            }
-            let new_dict_refs = dest.blocks.write_raw(raw_dicts)?;
-
-            for (((entry, passenger_ref), dict_idx), samples) in chunk
-                .iter()
-                .zip(new_passenger_refs)
-                .zip(entry_dict_idx)
-                .zip(copied_samples)
+            for ((entry, passenger_ref), samples) in
+                chunk.iter().zip(new_passenger_refs).zip(copied_samples)
             {
                 remapped.push(RunHeadEntry {
                     run_id: entry.run_id,
@@ -588,7 +640,7 @@ impl ArchiveStore {
                         hash: entry.passenger.hash,
                         record: passenger_ref,
                     },
-                    dictionary: new_dict_refs[dict_idx].clone(),
+                    dictionary: dictionaries[&entry.dictionary].clone(),
                     samples,
                 });
             }
@@ -603,7 +655,7 @@ impl ArchiveStore {
             source: self.source,
             sequence: 1,
             cold: BTreeMap::new(),
-            partitions: HashMap::from([(date_key, PartitionBounds { root })]),
+            partitions: HashMap::from([(date_key, PartitionBounds::new(root))]),
         };
         dest.commit_manifest(manifest, write_atomic)?;
         Ok(run_count)
@@ -663,33 +715,19 @@ impl ArchiveStore {
         self.append_batch_bounded(batch, crate::storage::format::MAX_CODEC_UNCOMPRESSED)
     }
 
-    fn append_batch_bounded(
-        &mut self,
-        mut batch: ArchiveBatch,
-        budget: usize,
-    ) -> anyhow::Result<()> {
+    fn append_batch_bounded(&mut self, batch: ArchiveBatch, budget: usize) -> anyhow::Result<()> {
         self.reconcile_publication()?;
         if batch.runs.is_empty() {
             return Ok(());
         }
         anyhow::ensure!(batch.source == self.source, "archive source mismatch");
-        let sample_runs: Vec<_> = batch
+        let sample_runs = batch
             .runs
-            .iter_mut()
-            .map(|run| {
-                (
-                    run.trip.id,
-                    std::mem::replace(&mut run.samples, SourceSampleSeries::empty(self.source)),
-                )
-            })
-            .collect();
+            .iter()
+            .map(|run| (run.trip.id, run.samples.clone()));
         let mut sample_roots = self
             .sample_store
             .flush_source_tails(self.source, sample_runs)?;
-        for run in &mut batch.runs {
-            let root = sample_roots.remove(&run.trip.id).flatten();
-            run.samples = SourceSampleSeries::from_root(self.source, root);
-        }
         let mut manifest_draft = (*self.manifest).clone();
         let version = manifest_draft
             .sequence
@@ -722,10 +760,10 @@ impl ArchiveStore {
         }
         let mut previous_heads = HashMap::new();
         for (date, ids) in &wanted {
-            if let Some(page) = self.load_selected_heads(&self.manifest, date, |node| {
+            if let Some(page) = self.load_selected_heads(date, |node| {
                 ids.range(node.first..=node.last).next().is_some()
             })? {
-                previous_heads.extend(page.runs.into_iter().filter(|(id, _)| ids.contains(id)));
+                previous_heads.extend(page.into_iter().filter(|(id, _)| ids.contains(id)));
             }
         }
         for (run, passenger) in batch.runs.iter().zip(&passengers) {
@@ -753,7 +791,7 @@ impl ArchiveStore {
                 route_id: run.trip.route_id.clone(),
                 passenger: passenger.finish(&passenger_refs),
                 dictionary,
-                samples: run.samples.root().cloned(),
+                samples: sample_roots.remove(&run.trip.id),
             };
             updates.entry(date).or_default().push(entry);
         }
@@ -769,7 +807,7 @@ impl ArchiveStore {
             )?;
             manifest_draft
                 .partitions
-                .insert(date, PartitionBounds { root });
+                .insert(date, PartitionBounds::new(root));
         }
         manifest_draft.sequence = version;
         self.commit_manifest(manifest_draft, write_atomic)
@@ -822,8 +860,22 @@ impl ArchiveStore {
         dictionary: &'a RetainedDictionary,
         select: impl Fn(&'a crate::network::types::stop::StopData) -> Option<&'a T>,
     ) -> anyhow::Result<Vec<RecordRef>> {
-        let mut records = Vec::with_capacity(runs.len());
+        // Within one batch each ID resolves to exactly one value. Visit order
+        // and repeated stops do not change the retained dictionary.
+        let mut indices = HashMap::new();
+        let mut slots = Vec::with_capacity(runs.len());
+        let mut records = Vec::new();
         for run in runs {
+            let mut stop_ids: Vec<_> = run.visits.iter().map(|v| &v.stop_id).collect();
+            stop_ids.sort_unstable();
+            stop_ids.dedup();
+            match indices.entry((&run.trip.route_id, stop_ids)) {
+                Entry::Occupied(entry) => {
+                    slots.push(*entry.get());
+                    continue;
+                }
+                Entry::Vacant(entry) => slots.push(*entry.insert(records.len())),
+            }
             let mut routes = BTreeMap::new();
             let mut stops = BTreeMap::new();
             if let Some((key, value)) = dictionary.routes.get_key_value(&run.trip.route_id) {
@@ -839,7 +891,11 @@ impl ArchiveStore {
             }
             records.push(DictionaryRecord { routes, stops });
         }
-        self.blocks.write(&records)
+        let locations = self.blocks.write(&records)?;
+        Ok(slots
+            .into_iter()
+            .map(|slot| locations[slot].clone())
+            .collect())
     }
 
     fn read_dictionary(&self, record: &RecordRef) -> anyhow::Result<RetainedDictionary> {
@@ -868,20 +924,46 @@ impl ArchiveStore {
         }
     }
 
+    fn visit_query_heads(
+        &self,
+        node: &HeadNodeRef,
+        include: &impl Fn(&HeadNodeRef) -> bool,
+        visit: &mut impl FnMut(&RunHeadEntry) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !include(node) {
+            return Ok(());
+        }
+        let page = self
+            .service_heads
+            .try_get_with(node.record.clone(), || {
+                self.blocks.read::<HeadNode>(&node.record).map(Arc::new)
+            })
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        match page.as_ref() {
+            HeadNode::Leaf(entries) => {
+                for entry in entries {
+                    visit(entry)?;
+                }
+            }
+            HeadNode::Branch(children) => {
+                for child in children {
+                    self.visit_query_heads(child, include, visit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn load_selected_heads(
         &self,
-        root: &ArchiveManifest,
         date: &str,
         include: impl Fn(&HeadNodeRef) -> bool,
-    ) -> anyhow::Result<Option<ServiceDateHeadPage>> {
-        let Some(partition) = root.partitions.get(date) else {
+    ) -> anyhow::Result<Option<ServiceHeads>> {
+        let Some(partition) = self.manifest.partitions.get(date) else {
             return Ok(None);
         };
-        let mut result = ServiceDateHeadPage {
-            service_date: date.to_owned(),
-            runs: HashMap::new(),
-        };
-        self.collect_heads(&partition.root, &include, &mut result.runs)?;
+        let mut result = HashMap::new();
+        self.collect_heads(&partition.root, &include, &mut result)?;
         Ok(Some(result))
     }
 
@@ -912,8 +994,15 @@ impl ArchiveStore {
         Ok(())
     }
 
-    fn trace_node(&self, node: &HeadNodeRef, live: &mut HashSet<ContentId>) -> anyhow::Result<()> {
-        if !live.insert(node.record.block) {
+    fn trace_node(
+        &self,
+        node: &HeadNodeRef,
+        live: &mut HashSet<ContentId>,
+        visited: &mut HashSet<RecordRef>,
+    ) -> anyhow::Result<()> {
+        // Sibling slots share a block but can point to different descendants.
+        live.insert(node.record.block);
+        if !visited.insert(node.record.clone()) {
             return Ok(());
         }
         match self.blocks.read::<HeadNode>(&node.record)? {
@@ -927,14 +1016,18 @@ impl ArchiveStore {
             }
             HeadNode::Branch(children) => {
                 for child in children {
-                    self.trace_node(&child, live)?;
+                    self.trace_node(&child, live, visited)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn write_node(&self, node: HeadNode, budget: usize) -> anyhow::Result<Vec<HeadNodeRef>> {
+    fn split_node(
+        node: HeadNode,
+        budget: usize,
+        pending: &mut Vec<HeadNode>,
+    ) -> anyhow::Result<()> {
         let len = match &node {
             HeadNode::Leaf(items) => items.len(),
             HeadNode::Branch(items) => items.len(),
@@ -952,32 +1045,42 @@ impl ArchiveStore {
                     (HeadNode::Branch(items), HeadNode::Branch(right))
                 }
             };
-            let mut refs = self.write_node(left, budget)?;
-            refs.extend(self.write_node(right, budget)?);
-            return Ok(refs);
+            Self::split_node(left, budget, pending)?;
+            return Self::split_node(right, budget, pending);
         }
-        let (first, last, min_call, max_call) = match &node {
-            HeadNode::Leaf(items) => (
-                items.first().unwrap().run_id,
-                items.last().unwrap().run_id,
-                items.iter().map(|item| item.min_call).min().unwrap(),
-                items.iter().map(|item| item.max_call).max().unwrap(),
-            ),
-            HeadNode::Branch(items) => (
-                items.first().unwrap().first,
-                items.last().unwrap().last,
-                items.iter().map(|item| item.min_call).min().unwrap(),
-                items.iter().map(|item| item.max_call).max().unwrap(),
-            ),
-        };
-        let record = self.blocks.write(&[node])?.pop().expect("one archive node");
-        Ok(vec![HeadNodeRef {
-            record,
-            first,
-            last,
-            min_call,
-            max_call,
-        }])
+        pending.push(node);
+        Ok(())
+    }
+
+    fn write_nodes(&self, nodes: Vec<HeadNode>) -> anyhow::Result<Vec<HeadNodeRef>> {
+        let records = self.blocks.write(&nodes)?;
+        Ok(nodes
+            .into_iter()
+            .zip(records)
+            .map(|(node, record)| {
+                let (first, last, min_call, max_call) = match node {
+                    HeadNode::Leaf(items) => (
+                        items.first().unwrap().run_id,
+                        items.last().unwrap().run_id,
+                        items.iter().map(|item| item.min_call).min().unwrap(),
+                        items.iter().map(|item| item.max_call).max().unwrap(),
+                    ),
+                    HeadNode::Branch(items) => (
+                        items.first().unwrap().first,
+                        items.last().unwrap().last,
+                        items.iter().map(|item| item.min_call).min().unwrap(),
+                        items.iter().map(|item| item.max_call).max().unwrap(),
+                    ),
+                };
+                HeadNodeRef {
+                    record,
+                    first,
+                    last,
+                    min_call,
+                    max_call,
+                }
+            })
+            .collect())
     }
 
     fn insert_node(
@@ -985,9 +1088,10 @@ impl ArchiveStore {
         root: Option<&HeadNodeRef>,
         entries: Vec<RunHeadEntry>,
         budget: usize,
-    ) -> anyhow::Result<Vec<HeadNodeRef>> {
+        pending: &mut Vec<HeadNode>,
+    ) -> anyhow::Result<()> {
         let Some(root) = root else {
-            return self.write_node(HeadNode::Leaf(entries), budget);
+            return Self::split_node(HeadNode::Leaf(entries), budget, pending);
         };
         match self.blocks.read::<HeadNode>(&root.record)? {
             HeadNode::Leaf(items) => {
@@ -996,7 +1100,11 @@ impl ArchiveStore {
                     .map(|entry| (entry.run_id, entry))
                     .collect();
                 merged.extend(entries.into_iter().map(|entry| (entry.run_id, entry)));
-                self.write_node(HeadNode::Leaf(merged.into_values().collect()), budget)
+                Self::split_node(
+                    HeadNode::Leaf(merged.into_values().collect()),
+                    budget,
+                    pending,
+                )
             }
             HeadNode::Branch(children) => {
                 let mut groups: Vec<Vec<RunHeadEntry>> =
@@ -1008,14 +1116,23 @@ impl ArchiveStore {
                     groups[index].push(entry);
                 }
                 let mut updated = Vec::new();
+                let mut changed = Vec::new();
+                // A few untouched slots would otherwise pin nearly obsolete sibling blocks.
+                let repack =
+                    groups.iter().filter(|group| !group.is_empty()).count() > children.len() / 2;
                 for (child, entries) in children.into_iter().zip(groups) {
-                    if entries.is_empty() {
+                    if entries.is_empty() && !repack {
                         updated.push(child);
+                    } else if entries.is_empty() {
+                        let node = self.blocks.read::<HeadNode>(&child.record)?;
+                        Self::split_node(node, budget, &mut changed)?;
                     } else {
-                        updated.extend(self.insert_node(Some(&child), entries, budget)?);
+                        self.insert_node(Some(&child), entries, budget, &mut changed)?;
                     }
                 }
-                self.write_node(HeadNode::Branch(updated), budget)
+                updated.extend(self.write_nodes(changed)?);
+                updated.sort_unstable_by_key(|child| child.first);
+                Self::split_node(HeadNode::Branch(updated), budget, pending)
             }
         }
     }
@@ -1026,11 +1143,18 @@ impl ArchiveStore {
         entries: Vec<RunHeadEntry>,
         budget: usize,
     ) -> anyhow::Result<HeadNodeRef> {
-        let mut roots = self.insert_node(root, entries, budget)?;
-        while roots.len() > 1 {
-            roots = self.write_node(HeadNode::Branch(roots), budget)?;
+        let mut pending = Vec::new();
+        self.insert_node(root, entries, budget, &mut pending)?;
+        loop {
+            let mut roots = self.write_nodes(pending)?;
+            if roots.len() == 1 {
+                return Ok(roots.pop().unwrap());
+            }
+            let count = roots.len();
+            pending = Vec::new();
+            Self::split_node(HeadNode::Branch(roots), budget, &mut pending)?;
+            anyhow::ensure!(pending.len() < count, "archive budget cannot fit a branch");
         }
-        Ok(roots.pop().expect("inserted archive heads"))
     }
 
     fn read_passenger(&self, entry: &RunHeadEntry) -> anyhow::Result<ArchivedRun> {
@@ -1095,19 +1219,7 @@ fn stage_record<'a, T: Serialize + ?Sized>(
     previous: Option<&HashedRecord>,
     pending: &mut Vec<&'a T>,
 ) -> anyhow::Result<StagedRecord> {
-    struct HashWriter(blake3::Hasher);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = HashWriter(blake3::Hasher::new());
-    ciborium::ser::into_writer(value, &mut writer)?;
-    let hash = ContentId::hash(writer.0.finalize().as_bytes());
+    let hash = record_digest(value)?;
     if let Some(previous) = previous.filter(|old| old.hash == hash) {
         return Ok(StagedRecord::Reused(previous.clone()));
     }
@@ -1119,20 +1231,24 @@ fn stage_record<'a, T: Serialize + ?Sized>(
 pub fn build_dictionary(
     runs: &[ArchivedRun],
     revision: &crate::network::index::NetworkRevision,
-) -> anyhow::Result<RetainedDictionary> {
+) -> RetainedDictionary {
     let mut dictionary = RetainedDictionary {
         routes: HashMap::new(),
         stops: HashMap::new(),
     };
     for run in runs {
-        if let Some(route) = revision.routes.get(&run.trip.route_id) {
+        let route_id = &run.trip.route_id;
+        if !dictionary.routes.contains_key(route_id)
+            && let Some(route) = revision.routes.get(route_id)
+        {
             dictionary
                 .routes
-                .entry(run.trip.route_id.clone())
-                .or_insert_with(|| route.color.clone());
+                .insert(route_id.clone(), route.color.clone());
         }
         for visit in &run.visits {
-            if let Some(stop) = revision.stops.get(&visit.stop_id) {
+            if !dictionary.stops.contains_key(&visit.stop_id)
+                && let Some(stop) = revision.stops.get(&visit.stop_id)
+            {
                 dictionary.stops.insert(
                     visit.stop_id.clone(),
                     (stop.geom.clone(), stop.data.clone()),
@@ -1140,7 +1256,7 @@ pub fn build_dictionary(
             }
         }
     }
-    Ok(dictionary)
+    dictionary
 }
 
 pub fn archived_path(base: &Path, source: Source) -> PathBuf {

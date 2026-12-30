@@ -1,4 +1,4 @@
-//! Source-specific deterministic identifiers for persisted runs and alerts.
+//! Source-specific deterministic identifiers for persisted runs.
 
 use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -26,11 +26,6 @@ impl From<&super::types::trip::TripRun<RunId>> for RunRef {
         }
     }
 }
-
-/// Stable identifier for one provider alert occurrence within a source.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, ToSchema)]
-#[schema(value_type = String)]
-pub struct AlertId([u8; 32]);
 
 impl RunId {
     pub const ZERO: Self = Self([0u8; 32]);
@@ -80,25 +75,6 @@ impl RunId {
 fn hash_service_date(hash: &mut blake3::Hasher, date: Date) {
     hash.update(&date.year().to_le_bytes());
     hash.update(&[date.month() as u8, date.day() as u8]);
-}
-
-impl AlertId {
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        encode_hex(&self.0)
-    }
-
-    pub fn new(source: Source, original_id: &str, created_at: Timestamp) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(source.as_str().as_bytes());
-        hash.update(&(original_id.len() as u64).to_le_bytes());
-        hash.update(original_id.as_bytes());
-        hash.update(&created_at.as_microsecond().to_le_bytes());
-        Self(*hash.finalize().as_bytes())
-    }
 }
 
 /// Service calendar date in the source's agency-local timezone for a run start timestamp.
@@ -156,27 +132,17 @@ impl<'de> Deserialize<'de> for RunId {
     }
 }
 
-impl Serialize for AlertId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_digest(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for AlertId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_digest(deserializer).map(Self)
-    }
-}
-
 impl std::fmt::Display for RunId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(hex_str(&hex_ascii(&self.0)))
     }
 }
 
-impl std::fmt::Display for AlertId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(hex_str(&hex_ascii(&self.0)))
+impl std::str::FromStr for RunId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        decode_hex(s)
     }
 }
 

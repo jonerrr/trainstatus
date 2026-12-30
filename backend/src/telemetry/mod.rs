@@ -51,6 +51,7 @@ pub struct TelemetryGuard {
     tracer_provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger_provider: Option<SdkLoggerProvider>,
+    shutdown_called: bool,
 }
 
 /// Whether trace export was enabled by the first [`init`] call in this process.
@@ -71,13 +72,14 @@ impl TelemetryConfig {
     }
 
     fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let nonempty = |key: &str| get(key).is_some_and(|raw| !raw.trim().is_empty());
         let signal_enabled = |exporter_key: &str, endpoint_key: &str| {
-            if get("OTEL_SDK_DISABLED").as_deref() == Some("true")
-                || get(exporter_key).as_deref() == Some("none")
+            if get("OTEL_SDK_DISABLED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                || get(exporter_key).is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
             {
                 return false;
             }
-            get("OTEL_EXPORTER_OTLP_ENDPOINT").is_some() || get(endpoint_key).is_some()
+            nonempty("OTEL_EXPORTER_OTLP_ENDPOINT") || nonempty(endpoint_key)
         };
         Self {
             traces: signal_enabled("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
@@ -110,7 +112,9 @@ pub async fn init() -> TelemetryGuard {
                 let enabled = [(traces, "traces"), (metrics, "metrics"), (logs, "logs")];
                 let failed = enabled
                     .into_iter()
-                    .filter_map(|(on, name)| on.then_some(name))
+                    .filter_map(|(on, name)| {
+                        on.then_some((name, "initialization task panicked".to_owned()))
+                    })
                     .collect();
                 (Providers::default(), failed)
             })
@@ -121,11 +125,11 @@ pub async fn init() -> TelemetryGuard {
     let _ = TRACE_EXPORT_ENABLED.set(providers.tracer.is_some());
 
     install_subscriber(providers.tracer.as_ref(), providers.logger.as_ref());
-    for signal in failed_signals {
+    for (signal, error) in failed_signals {
         tracing::warn!(
             name: "telemetry.exporter.init_failed",
             target: "telemetry",
-            { trainstatus.telemetry.signal = signal },
+            { trainstatus.telemetry.signal = signal, error.message = %error },
             "telemetry exporter failed to initialize for this signal"
         );
     }
@@ -137,57 +141,76 @@ pub async fn init() -> TelemetryGuard {
         tracer_provider: providers.tracer,
         meter_provider: providers.meter,
         logger_provider: providers.logger,
+        shutdown_called: false,
     }
 }
 
 impl TelemetryGuard {
-    /// Flush pending telemetry on blocking threads; log warning-only diagnostics on errors.
-    pub async fn force_flush(&self) {
-        let tracer = self.tracer_provider.clone();
-        let meter = self.meter_provider.clone();
-        let logger = self.logger_provider.clone();
-
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(provider) = meter.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("metrics", "flush", err);
-            }
-            if let Some(provider) = tracer.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("traces", "flush", err);
-            }
-            if let Some(provider) = logger.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("logs", "flush", err);
-            }
-        })
-        .await;
+    /// Shut down meter, tracer, and logger in parallel under one shared 5s deadline.
+    pub async fn shutdown(mut self) {
+        self.shutdown_called = true;
+        let meter = self.meter_provider.take();
+        let tracer = self.tracer_provider.take();
+        let logger = self.logger_provider.take();
+        let _ =
+            tokio::task::spawn_blocking(move || shutdown_providers(meter, tracer, logger)).await;
     }
+}
 
-    /// Shut down meter, then tracer, then logger on blocking threads with bounded waits.
-    pub async fn shutdown(self) {
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(provider) = self.meter_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("metrics", "shutdown", err);
-            }
-            if let Some(provider) = self.tracer_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("traces", "shutdown", err);
-            }
-            if let Some(provider) = self.logger_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("logs", "shutdown", err);
-            }
-        })
-        .await;
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if self.shutdown_called {
+            return;
+        }
+        let meter = self.meter_provider.take();
+        let tracer = self.tracer_provider.take();
+        let logger = self.logger_provider.take();
+        if meter.is_none() && tracer.is_none() && logger.is_none() {
+            return;
+        }
+        // Avoid blocking directly on an async worker thread during unwind.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("telemetry-shutdown".into())
+                .spawn(move || shutdown_providers(meter, tracer, logger));
+        } else {
+            shutdown_providers(meter, tracer, logger);
+        }
     }
+}
+
+fn shutdown_providers(
+    meter: Option<SdkMeterProvider>,
+    tracer: Option<SdkTracerProvider>,
+    logger: Option<SdkLoggerProvider>,
+) {
+    let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
+    std::thread::scope(|scope| {
+        if let Some(provider) = meter.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("metrics", "shutdown", err);
+                }
+            });
+        }
+        if let Some(provider) = tracer.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("traces", "shutdown", err);
+                }
+            });
+        }
+        if let Some(provider) = logger.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("logs", "shutdown", err);
+                }
+            });
+        }
+    });
 }
 
 fn build_providers(
@@ -195,7 +218,7 @@ fn build_providers(
     metrics: bool,
     logs: bool,
     resource: Resource,
-) -> (Providers, Vec<&'static str>) {
+) -> (Providers, Vec<(&'static str, String)>) {
     let mut providers = Providers::default();
     let mut failed = Vec::new();
 
@@ -212,7 +235,7 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("traces"),
+            Err(err) => failed.push(("traces", err.to_string())),
         }
     }
 
@@ -229,7 +252,7 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("metrics"),
+            Err(err) => failed.push(("metrics", err.to_string())),
         }
     }
 
@@ -246,7 +269,7 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("logs"),
+            Err(err) => failed.push(("logs", err.to_string())),
         }
     }
 

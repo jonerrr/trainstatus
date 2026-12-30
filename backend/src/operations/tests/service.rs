@@ -88,6 +88,7 @@ fn revision(route_ids: &[&str]) -> Arc<NetworkRevision> {
         route_stop_shapes: Arc::new(HashMap::new()),
         trip_patterns: Arc::new(HashMap::new()),
         stop_remap: Arc::new(HashMap::new()),
+        gtfs_stop_to_station: Arc::new(HashMap::new()),
         scheduled_trips: Arc::new(HashMap::new()),
     })
 }
@@ -232,6 +233,134 @@ fn unknown_routes_are_omitted_and_malformed_lists_rejected() {
     for raw in ["", "A,", ",A", "A,,B"] {
         assert!(RouteSelection::parse(raw).is_none(), "{raw:?}");
     }
+    let too_many = (0..501)
+        .map(|i| format!("R{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(RouteSelection::parse(&too_many).is_none());
+    let at_limit = (0..500)
+        .map(|i| format!("R{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(RouteSelection::parse(&at_limit).is_some());
+}
+
+#[tokio::test]
+async fn historical_route_filter_includes_retired_routes() {
+    let data = crate::operations::tests::support::TempStore::new();
+    let source = Source::NjtBus;
+    let t0: Timestamp = "2026-10-06T12:00:00Z".parse().unwrap();
+    let clock = crate::utils::clock::Clock::Recorded(Arc::new(Mutex::new(t0)));
+    let index = NetworkIndex::new();
+    let live = LiveSnapshots::default();
+    let owner = crate::operations::owner::OperationsOwner::open(
+        crate::storage::store::Storage::open(&data.root).unwrap(),
+        index.clone(),
+        clock.clone(),
+        Some(live.clone()),
+        None,
+    )
+    .unwrap();
+    let mut initial = crate::network::dataset::NetworkDataset::new(source);
+    initial.routes.push(crate::network::types::route::Route {
+        id: "OLD".into(),
+        long_name: "Old".into(),
+        short_name: "OLD".into(),
+        color: "112233".into(),
+        text_color: "FFFFFF".into(),
+        data: crate::network::types::route::RouteData::NjtBus,
+    });
+    let id = RunId::arbitrary("retired-route-run");
+    let visit = StopVisit {
+        trip_id: id,
+        stop_sequence: 0,
+        stop_id: "S1".into(),
+        arrival: t0,
+        departure: t0,
+        updated_at: t0,
+        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+    };
+    initial.stops.push(crate::network::types::stop::Stop {
+        id: "S1".into(),
+        name: "Stop".into(),
+        geom: crate::geometry::Geom::from(geo::Point::new(-74.0, 40.7)),
+        nearby_stops: vec![],
+        routes: vec![],
+        data: crate::network::types::stop::StopData::NjtBus(
+            crate::network::types::stop::NjtBusStopData {
+                stop_code: "S1".into(),
+            },
+        ),
+    });
+    let initial_rev = Arc::new(NetworkRevision::from_dataset(&initial));
+    let trip = TripRun {
+        id,
+        original_id: "old-trip".into(),
+        vehicle_id: "bus".into(),
+        route_id: "OLD".into(),
+        shape_ids: vec![],
+        direction: 0,
+        created_at: t0,
+        updated_at: t0,
+        partition_date: crate::operations::identity::service_date(source, t0),
+        data: TripData::NjtBus(crate::operations::types::trip::NjtBusData {
+            deviation: None,
+            headsign: "Downtown".into(),
+        }),
+    };
+    owner
+        .commit(crate::operations::source::CollectedSnapshot {
+            source,
+            network_revision: Some(initial_rev),
+            renormalize: None,
+            trips: vec![(trip, vec![visit])],
+            positions: vec![],
+        })
+        .unwrap();
+    // Publish a newer revision where OLD is retired and only NEW is current.
+    let mut next = crate::network::dataset::NetworkDataset::new(source);
+    next.routes.push(crate::network::types::route::Route {
+        id: "NEW".into(),
+        long_name: "New".into(),
+        short_name: "NEW".into(),
+        color: "445566".into(),
+        text_color: "FFFFFF".into(),
+        data: crate::network::types::route::RouteData::NjtBus,
+    });
+    let next_rev = NetworkRevision::from_dataset(&next);
+    let mut retired = crate::network::retired::RetiredNetworkIndex::default();
+    retired.routes.entry(source).or_default().insert(
+        "OLD".into(),
+        crate::network::retired::RetiredRoute {
+            color: "#112233".into(),
+        },
+    );
+    let pub_meta = crate::network::publication::NetworkPublication {
+        id: "pub".into(),
+        published_at: t0,
+        sources: HashMap::new(),
+        retired_routes: retired.routes.clone(),
+        retired_stop_chunks: vec![],
+    };
+    index.publish_publication(&pub_meta, vec![next_rev], retired);
+
+    let ops = Operations::new(
+        History::from_owner(owner),
+        live,
+        index,
+        crate::api::dto::service::ENCODER,
+    );
+    let bytes = ops
+        .historical(source, t0, &RouteSelection::parse("old").unwrap())
+        .await
+        .unwrap();
+    let body = decode(&bytes);
+    assert_eq!(body["routes"]["OLD"]["trips"][0]["id"], id.to_string());
+    let unknown = ops
+        .historical(source, t0, &RouteSelection::parse("missing").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(decode(&unknown)["routes"], json!({}));
 }
 
 #[test]

@@ -204,10 +204,14 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
             })
             .collect::<Vec<_>>();
 
-        let current_stop = helium_trip
-            .stops
-            .iter()
-            .find(|s| s.stop_status == "EN_ROUTE" || s.stop_status == "AT_STOP");
+        let current_stop = helium_trip.stops.iter().find(|s| {
+            matches!(
+                SubwayStopStatus::from_provider(&s.stop_status),
+                SubwayStopStatus::EnRoute
+                    | SubwayStopStatus::Arriving
+                    | SubwayStopStatus::AtStation
+            )
+        });
 
         if let Some(stop) = current_stop {
             let geom = match (
@@ -294,25 +298,34 @@ fn parse_created_at_from_trip_id(trip_id: &str, now: Timestamp) -> Option<Timest
     // Helium HHMM is provider wall time, not elapsed GTFS service time.
     let origin_time = jiff::civil::Time::new(hh as i8, mm as i8, ss as i8, 0).ok()?;
 
-    // Determine the service date in the agency-local timezone
+    // Determine the service date in the agency-local timezone. Evaluate yesterday,
+    // today, and tomorrow independently so a DST spring-forward gap on one date
+    // does not abort selection of a valid adjacent date.
     let tz = Source::MtaSubway.timezone();
     let today_et = now.to_zoned_datetime(tz.clone()).date();
-
-    // Try today first
-    let candidate = CollectedTrip::created_at(today_et, origin_time, &tz)?;
-    let diff_hours = candidate.duration_since(now).as_hours();
-
-    if diff_hours > 6 {
-        // Origin time is far in the future — this trip is from yesterday's service
-        let yesterday = today_et.yesterday().ok()?;
-        CollectedTrip::created_at(yesterday, origin_time, &tz)
-    } else if diff_hours < -18 {
-        // Origin time is far in the past — this trip is from tomorrow's service (just past midnight)
-        let tomorrow = today_et.tomorrow().ok()?;
-        CollectedTrip::created_at(tomorrow, origin_time, &tz)
-    } else {
-        Some(candidate)
+    let min_diff = jiff::SignedDuration::from_hours(-18);
+    let max_diff = jiff::SignedDuration::from_hours(6);
+    let mut best: Option<(jiff::SignedDuration, Timestamp)> = None;
+    for date in [
+        today_et.yesterday().ok(),
+        Some(today_et),
+        today_et.tomorrow().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(candidate) = CollectedTrip::created_at(date, origin_time, &tz) else {
+            continue;
+        };
+        let diff = candidate.duration_since(now);
+        if diff >= min_diff && diff <= max_diff {
+            let abs = diff.abs();
+            if best.is_none_or(|(best_abs, _)| abs < best_abs) {
+                best = Some((abs, candidate));
+            }
+        }
     }
+    best.map(|(_, ts)| ts)
 }
 
 #[cfg(test)]

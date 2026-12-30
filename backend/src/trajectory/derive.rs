@@ -1,12 +1,11 @@
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use futures::future::join_all;
-use jiff::Timestamp;
+use jiff::SignedDuration;
 use opentelemetry::KeyValue;
 
 use super::{
     cache::TrajectoryCache,
-    calculator::{TrajectoryCalculator, compute_trajectory_async},
+    calculator::{TrajectoryCalculator, compute_trajectory},
     continuity::ContinuityStatsBatch,
     render_units::build_trip_render,
     snapshot::snapshot_from_persisted_trip,
@@ -22,14 +21,18 @@ use crate::telemetry::metrics;
 /// belong to the source engine, which supplies only committed snapshots.
 #[derive(Clone)]
 pub struct TrajectoryDeriver {
-    engine: Arc<TrajectoryCalculator>,
+    _engine: Arc<TrajectoryCalculator>,
     cache: Arc<TrajectoryCache>,
 }
 
 impl TrajectoryDeriver {
     pub fn new(engine: Arc<TrajectoryCalculator>, cache: Arc<TrajectoryCache>) -> Self {
-        Self { engine, cache }
+        Self {
+            _engine: engine,
+            cache,
+        }
     }
+
     pub async fn derive(
         &self,
         snapshot: impl Borrow<SourceSnapshot>,
@@ -45,114 +48,147 @@ impl TrajectoryDeriver {
             { trainstatus.source = source.as_str(), trainstatus.trips = snapshot.trips.len() },
             "deriving trajectories from committed snapshot"
         );
-        let at = Timestamp::now();
+        let at = snapshot.committed_at;
         let previous = self.cache.get_hot(source).await;
-        let mut stops: HashMap<crate::operations::identity::RunId, Vec<StopVisit>> = HashMap::new();
-        let mut positions: HashMap<crate::operations::identity::RunId, Vec<VehicleObservation>> =
-            HashMap::new();
-        for stop in &snapshot.stop_times {
-            stops.entry(stop.trip_id).or_default().push(stop.clone());
-        }
-        for position in &snapshot.positions {
-            if let Some(id) = position.trip_id {
-                positions.entry(id).or_default().push(position.clone());
+        let cache = self.cache.clone();
+        let trips = snapshot.trips.clone();
+        let stop_times = snapshot.stop_times.clone();
+        let positions = snapshot.positions.clone();
+        let revision = snapshot.network_revision.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut stops: HashMap<crate::operations::identity::RunId, Vec<StopVisit>> =
+                HashMap::new();
+            let mut pos_by_trip: HashMap<
+                crate::operations::identity::RunId,
+                Vec<VehicleObservation>,
+            > = HashMap::new();
+            for stop in stop_times {
+                stops.entry(stop.trip_id).or_default().push(stop);
             }
-        }
-        let config = TrajectoryConfig::for_source(source);
-        let futures = snapshot.trips.iter().map(|trip| {
-            let stops = stops.remove(&trip.id).unwrap_or_default();
-            let positions = positions.remove(&trip.id).unwrap_or_default();
-            let revision = snapshot.network_revision.clone();
-            let prev = previous.as_ref().and_then(|hot| hot.plans.get(&trip.id).cloned());
-            let history = previous.as_ref().and_then(|hot| hot.gps_history.get(&trip.id)).cloned().unwrap_or_default();
-            async move {
-                let result = async {
-                    let mut input = snapshot_from_persisted_trip(trip, stops, positions, &revision, &self.cache, at).await?;
-                    let compatible = prev.as_deref().filter(|p| p.shape.key == input.shape_key);
-                    if compatible.is_some() {
+            for position in positions {
+                if let Some(id) = position.trip_id {
+                    pos_by_trip.entry(id).or_default().push(position);
+                }
+            }
+            let config = TrajectoryConfig::for_source(source);
+            let max_history_age = SignedDuration::from_secs(super::gps::HISTORY_AGE_S as i64);
+            let mut hot = HotSnapshot {
+                generated_at: at,
+                committed_at: Some(at),
+                trips: Vec::new(),
+                plans: HashMap::new(),
+                gps_history: HashMap::new(),
+                encoded: Arc::new(std::sync::OnceLock::new()),
+            };
+            let mut stats = ContinuityStatsBatch::default();
+            let mut trip_successes = 0usize;
+            let mut trip_errors = 0usize;
+
+            for trip in &trips {
+                let trip_stops = stops.remove(&trip.id).unwrap_or_default();
+                let trip_positions = pos_by_trip.remove(&trip.id).unwrap_or_default();
+                let prev = previous
+                    .as_ref()
+                    .and_then(|hot| hot.plans.get(&trip.id).map(Arc::as_ref));
+                let history = previous
+                    .as_ref()
+                    .and_then(|hot| hot.gps_history.get(&trip.id));
+
+                let result = (|| {
+                    let (mut input, shape_geom) = snapshot_from_persisted_trip(
+                        trip,
+                        trip_stops,
+                        trip_positions,
+                        &revision,
+                        &cache,
+                        at,
+                    )?;
+                    // Positions are WGS84 observations, independent of shape changes.
+                    if let Some(history) = history {
                         for old in history {
-                            if !input.positions.iter().any(|p| p.updated_at == old.updated_at && p.vehicle_id == old.vehicle_id) {
-                                input.positions.push(old);
+                            if !input.positions.iter().any(|p| {
+                                p.updated_at == old.updated_at && p.vehicle_id == old.vehicle_id
+                            }) {
+                                input.positions.push(old.clone());
                             }
                         }
                     }
-                    input.positions.retain(|p| (at - p.updated_at).as_secs() <= super::gps::HISTORY_AGE_S as i64);
+                    input.positions.retain(|p| {
+                        let age = at.duration_since(p.updated_at);
+                        p.geom.is_some() && age >= SignedDuration::ZERO && age <= max_history_age
+                    });
                     input.positions.sort_by_key(|p| p.updated_at);
                     if input.positions.len() > 8 {
                         input.positions.drain(..input.positions.len() - 8);
                     }
-                    let computed = compute_trajectory_async(&self.engine, source, &input, compatible, &self.cache, &config).await?;
+                    let compatible = prev.filter(|p| p.shape.key == input.shape_key);
+                    let computed =
+                        compute_trajectory(source, &input, compatible, &shape_geom, &config)?;
                     let render = build_trip_render(source, &input, &computed.trajectory);
-                    Ok::<_, anyhow::Error>((trip.id, computed, render, compatible.is_some(), input.positions))
-                }.await;
-                if let Err(error) = &result {
-                    tracing::debug!(
-                        { trainstatus.source = source.as_str(), trainstatus.trip.id = %trip.id, error.message = %format_args!("{error:#}") },
-                        "skipping invalid trajectory input"
+                    Ok::<_, anyhow::Error>((
+                        trip.id,
+                        computed,
+                        render,
+                        compatible.is_some(),
+                        input.positions,
+                    ))
+                })();
+
+                match result {
+                    Ok((id, computed, render, had_prev, positions)) => {
+                        trip_successes += 1;
+                        if let (Some(m), Some(gap)) = (
+                            metrics::metrics(),
+                            computed.continuity_stats.live_anchor_gap_m,
+                        ) {
+                            m.anchor_gap.record(gap, m.attrs(source));
+                        }
+                        stats.record(computed.continuity_stats, had_prev);
+                        hot.plans.insert(id, render.trajectory.clone());
+                        hot.gps_history.insert(id, positions);
+                        hot.trips.push(render);
+                    }
+                    Err(error) => {
+                        trip_errors += 1;
+                        tracing::debug!(
+                            { trainstatus.source = source.as_str(), trainstatus.trip.id = %trip.id, error.message = %format_args!("{error:#}") },
+                            "skipping invalid trajectory input"
+                        );
+                    }
+                }
+            }
+
+            if let Some(m) = metrics::metrics() {
+                let base = m.attrs(source)[0].clone();
+                if trip_successes > 0 {
+                    m.trajectory_inputs.add(
+                        trip_successes as u64,
+                        &[
+                            base.clone(),
+                            KeyValue::new("trainstatus.outcome", "success"),
+                        ],
                     );
                 }
-                result
+                if trip_errors > 0 {
+                    m.trajectory_inputs.add(
+                        trip_errors as u64,
+                        &[base, KeyValue::new("trainstatus.outcome", "error")],
+                    );
+                }
             }
-        });
-        let mut hot = HotSnapshot {
-            generated_at: at,
-            committed_at: Some(snapshot.committed_at),
-            trips: Vec::new(),
-            plans: HashMap::new(),
-            gps_history: HashMap::new(),
-            encoded: Arc::new(std::sync::OnceLock::new()),
-        };
-        let mut stats = ContinuityStatsBatch::default();
-        let trip_results = join_all(futures).await;
-        if let Some(m) = metrics::metrics() {
-            let (trip_successes, trip_errors) =
-                trip_results
-                    .iter()
-                    .fold((0usize, 0usize), |(ok, err), result| {
-                        if result.is_ok() {
-                            (ok + 1, err)
-                        } else {
-                            (ok, err + 1)
-                        }
-                    });
-            let base = m.attrs(source)[0].clone();
-            if trip_successes > 0 {
-                m.trajectory_inputs.add(
-                    trip_successes as u64,
-                    &[
-                        base.clone(),
-                        KeyValue::new("trainstatus.outcome", "success"),
-                    ],
-                );
+
+            hot.trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
+            if let Some(m) = metrics::metrics() {
+                m.continuity(source, &stats);
             }
-            if trip_errors > 0 {
-                m.trajectory_inputs.add(
-                    trip_errors as u64,
-                    &[base, KeyValue::new("trainstatus.outcome", "error")],
-                );
-            }
-        }
-        for (id, computed, render, had_prev, positions) in trip_results.into_iter().flatten() {
-            if let (Some(m), Some(gap)) = (
-                metrics::metrics(),
-                computed.continuity_stats.live_anchor_gap_m,
-            ) {
-                m.anchor_gap.record(gap, m.attrs(source));
-            }
-            stats.record(computed.continuity_stats, had_prev);
-            hot.plans.insert(id, render.trajectory.clone());
-            hot.gps_history.insert(id, positions);
-            hot.trips.push(render);
-        }
-        hot.trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
-        if let Some(m) = metrics::metrics() {
-            m.continuity(source, &stats);
-        }
-        stats.log_summary(source.as_str());
-        tracing::debug!(
-            { trainstatus.source = source.as_str(), elapsed_ms = started.elapsed().as_millis(), trainstatus.render_units = hot.render_unit_count() },
-            "trajectory derivation completed"
-        );
-        Ok(hot)
+            stats.log_summary(source.as_str());
+            tracing::debug!(
+                { trainstatus.source = source.as_str(), elapsed_ms = started.elapsed().as_millis(), trainstatus.render_units = hot.render_unit_count() },
+                "trajectory derivation completed"
+            );
+            Ok(hot)
+        })
+        .await?
     }
 }

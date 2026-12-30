@@ -79,7 +79,12 @@ impl ColdArchiveStore {
         self.storage.root()
     }
 
-    fn open_day(&self, source: Source, date: Date) -> anyhow::Result<Arc<ArchiveStore>> {
+    fn open_day(
+        &self,
+        archive: &ArchiveStore,
+        source: Source,
+        date: Date,
+    ) -> anyhow::Result<Arc<ArchiveStore>> {
         let key = (source, date);
         if let Some(store) = self.open_days.get(&key) {
             return Ok(store);
@@ -98,7 +103,7 @@ impl ColdArchiveStore {
             "opening cold archive day-pack"
         );
         let samples = SampleStore::open(dir.join("blocks"))?;
-        let store = Arc::new(ArchiveStore::open(dir, source, samples)?);
+        let store = Arc::new(archive.open_cold_day(dir, samples)?);
         self.open_days.insert(key, Arc::clone(&store));
         Ok(store)
     }
@@ -109,7 +114,7 @@ impl ColdArchiveStore {
         source: Source,
         date: Date,
     ) -> anyhow::Result<Arc<ArchiveStore>> {
-        let result = self.open_day(source, date).and_then(|day| {
+        let result = self.open_day(archive, source, date).and_then(|day| {
             archive.check_cold_day(date, &day)?;
             Ok(day)
         });

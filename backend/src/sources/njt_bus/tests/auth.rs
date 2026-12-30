@@ -5,34 +5,39 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
+    let providers = ProviderConfig::for_test();
+    let token_cache = providers.njt_token.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let attempts = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
+    let server_cache = token_cache.clone();
     let app = Router::new().route(
         "/",
-        post(move || async move {
-            if counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                *NJT_GTFS_TOKEN.get().unwrap().lock().await = Some(("new".into(), Instant::now()));
-                (StatusCode::UNAUTHORIZED, "rejected")
-            } else {
-                (StatusCode::OK, "accepted")
+        post(move || {
+            let counter = counter.clone();
+            let server_cache = server_cache.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                    *server_cache.lock().await = Some(("new".into(), Instant::now()));
+                    (StatusCode::UNAUTHORIZED, "rejected")
+                } else {
+                    (StatusCode::OK, "accepted")
+                }
             }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let cache = NJT_GTFS_TOKEN.get_or_init(|| Mutex::new(None));
-    *cache.lock().await = Some(("old".into(), Instant::now()));
+    *token_cache.lock().await = Some(("old".into(), Instant::now()));
     let capture = Capture::default();
     let body = download(
-        Inputs::Record(&ProviderConfig::for_test(), &capture),
+        Inputs::Record(&providers, &capture),
         "feed",
         http::realtime(),
         &url,
     )
     .await
     .unwrap();
-    *cache.lock().await = None;
     server.abort();
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     let captured = capture.finish().unwrap();
@@ -40,7 +45,7 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
     assert!(matches!(responses[0].outcome, ResponseOutcome::Http(401)));
     assert_eq!(body, "accepted");
     assert_eq!(
-        download(Inputs::Replay(responses), "feed", http::realtime(), &url,)
+        download(Inputs::Replay(responses), "feed", http::realtime(), &url)
             .await
             .unwrap(),
         body
@@ -61,4 +66,23 @@ async fn stale_rejection_reuses_refreshed_token_and_replays_final_attempt() {
             .map(|status| status.status),
         Some(401)
     );
+}
+
+#[tokio::test]
+async fn authenticate_rejects_empty_user_token() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/",
+        post(|| async { (StatusCode::OK, r#"{"UserToken":"   "}"#) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resp: AuthResponse = crate::integrations::http::fetch(
+        crate::integrations::http::realtime().post(&url),
+        |response| async move { response.error_for_status()?.json().await },
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert!(parse_user_token(resp).is_err());
 }

@@ -6,10 +6,18 @@ use anyhow::{Context, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::content::ContentId;
 use super::format::{CODEC_MAGIC, FORMAT_EPOCH, MAX_CODEC_UNCOMPRESSED, payload_checksum};
 use super::sync::replace_file;
 
 const CODEC_HEADER_LEN: usize = 16;
+
+/// Digest uncompressed CBOR for reuse decisions without buffering the record.
+pub fn record_digest<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<ContentId> {
+    let mut hash = blake3::Hasher::new();
+    ciborium::ser::into_writer(value, &mut hash)?;
+    Ok(ContentId::from_bytes(*hash.finalize().as_bytes()))
+}
 
 /// Read a typed value from a codec file (`TSCB` envelope, zstd-compressed self-describing CBOR).
 pub fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
@@ -29,12 +37,30 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 
 /// Encode a value to on-disk codec bytes (for content-addressed reuse).
 pub fn encode_to_file_bytes<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<Vec<u8>> {
-    encode_codec_file(value)
+    encode_codec_file(value, |bytes| zstd::bulk::compress(bytes, 3))
+}
+
+/// Encode one value reusing an existing zstd compressor workspace.
+pub fn encode_with_compressor<T: Serialize + ?Sized>(
+    value: &T,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+) -> anyhow::Result<Vec<u8>> {
+    encode_codec_file(value, |bytes| compressor.compress(bytes))
+}
+
+/// Reuse compression workspace, not frame history: every slot must decode independently.
+pub fn encode_batch<T: Serialize>(
+    records: &[T],
+) -> anyhow::Result<impl ExactSizeIterator<Item = anyhow::Result<Vec<u8>>>> {
+    let mut compressor = zstd::bulk::Compressor::new(3)?;
+    Ok(records
+        .iter()
+        .map(move |record| encode_codec_file(record, |bytes| compressor.compress(bytes))))
 }
 
 /// Atomically write a typed value to `path` with magic/epoch, size bound, checksum, compression, and durable replace.
 pub fn write_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
-    let file_bytes = encode_codec_file(value)?;
+    let file_bytes = encode_to_file_bytes(value)?;
     write_encoded_atomic(path, &file_bytes)
 }
 
@@ -44,7 +70,10 @@ pub fn write_encoded_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("replace encoded file {}", path.display()))
 }
 
-fn encode_codec_file<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<Vec<u8>> {
+fn encode_codec_file<T: Serialize + ?Sized>(
+    value: &T,
+    compress: impl FnOnce(&[u8]) -> std::io::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
     let mut cbor = Vec::new();
     ciborium::ser::into_writer(value, &mut cbor).context("encode value as CBOR")?;
     if cbor.len() > MAX_CODEC_UNCOMPRESSED {
@@ -56,8 +85,7 @@ fn encode_codec_file<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<Vec<u8>
     }
 
     let checksum = payload_checksum(&cbor);
-    let compressed =
-        zstd::encode_all(Cursor::new(&cbor), 3).context("zstd-compress codec payload")?;
+    let compressed = compress(&cbor).context("zstd-compress codec payload")?;
 
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + compressed.len());
     out.extend_from_slice(&CODEC_MAGIC);

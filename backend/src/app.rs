@@ -7,29 +7,41 @@ use crate::utils::clock::Clock;
 use crate::{AppState, alerts, network};
 use anyhow::Context;
 use axum::{
-    Json,
     body::Body,
-    error_handling::HandleErrorLayer,
+    error_handling::HandleError,
     response::{IntoResponse, Response},
     routing::get,
 };
-use http::StatusCode;
+use bytes::Bytes;
+use http::{StatusCode, header};
 use std::{
     convert::Infallible,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tower::{BoxError, Layer, ServiceBuilder, buffer::BufferLayer, limit::RateLimitLayer};
 use tower_http::{
-    compression::CompressionLayer,
-    normalize_path::{NormalizePath, NormalizePathLayer},
+    compression::CompressionLayer, normalize_path::NormalizePathLayer, timeout::TimeoutLayer,
 };
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_scalar::{Scalar, Servable};
 
 /// Production HTTP assembly, shared by the binary and wire verification.
-pub fn http_service(state: AppState, api_prefix: &str) -> NormalizePath<axum::Router> {
+pub fn http_service(
+    state: AppState,
+    api_prefix: &str,
+) -> impl tower::Service<
+    axum::extract::Request,
+    Response = Response,
+    Error = Infallible,
+    Future: Send + 'static,
+> + Clone
++ Send
++ 'static {
     let api_v1_prefix = crate::config::prefixed_path(api_prefix, "v1");
     let map_prefix = crate::config::prefixed_path(api_prefix, "map");
     let docs_path = crate::config::prefixed_path(api_prefix, "docs");
@@ -38,7 +50,7 @@ pub fn http_service(state: AppState, api_prefix: &str) -> NormalizePath<axum::Ro
     let (router, api) = OpenApiRouter::with_openapi(crate::api::ApiDoc::openapi())
         .nest(&api_v1_prefix, crate::api::router(state))
         .split_for_parts();
-    let openapi_schema = api.clone();
+    let openapi_json = Bytes::from(serde_json::to_vec(&api).expect("serialize OpenAPI spec"));
     let app = router
         .merge(Scalar::with_url(docs_path, api))
         .route(
@@ -50,24 +62,41 @@ pub fn http_service(state: AppState, api_prefix: &str) -> NormalizePath<axum::Ro
                 ))))
             }),
         )
-        .route(&openapi_path, get(move || async { Json(openapi_schema) }))
+        .route(
+            &openapi_path,
+            get(move || {
+                let openapi_json = openapi_json.clone();
+                async move { ([(header::CONTENT_TYPE, "application/json")], openapi_json) }
+            }),
+        )
         .layer(CompressionLayer::new())
         // Serve PMTiles outside CompressionLayer so HTTP Range responses stay uncompressed.
         .nest(&map_prefix, crate::api::map::router(&map_assets))
-        .layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(|err: BoxError| async move {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Unhandled error: {}", err),
-                    )
-                }))
-                .layer(BufferLayer::new(1024))
-                .layer(RateLimitLayer::new(750, Duration::from_secs(1))),
-        )
         .fallback(handler_404)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
         .layer(axum::middleware::from_fn(crate::telemetry::http::observe));
-    NormalizePathLayer::trim_trailing_slash().layer(app)
+    let normalized = NormalizePathLayer::trim_trailing_slash().layer(app);
+    // Apply buffer and rate limit outside the router so one global bucket covers every route and 404.
+    let limited = ServiceBuilder::new()
+        .layer(BufferLayer::new(1024))
+        .layer(RateLimitLayer::new(750, Duration::from_secs(1)))
+        .service(normalized);
+    HandleError::new(limited, |err: BoxError| async move {
+        tracing::warn!(error = %err, "HTTP middleware error");
+        if err.is::<tower::buffer::error::Closed>()
+            || err.is::<tower::buffer::error::ServiceError>()
+        {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Service temporarily unavailable",
+            )
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong :(")
+        }
+    })
 }
 
 async fn handler_404() -> impl IntoResponse {
@@ -79,9 +108,10 @@ async fn handler_404() -> impl IntoResponse {
 #[derive(Clone)]
 pub struct Readiness {
     storage: Storage,
-    network_uncertain: Arc<std::sync::atomic::AtomicBool>,
-    alerts_uncertain: Arc<std::sync::atomic::AtomicBool>,
-    operations_unhealthy: Arc<[std::sync::atomic::AtomicBool; crate::source::Source::ALL.len()]>,
+    network_uncertain: Arc<AtomicBool>,
+    alerts_uncertain: Arc<AtomicBool>,
+    operations_unhealthy: Arc<[AtomicBool; crate::source::Source::ALL.len()]>,
+    shutting_down: Arc<AtomicBool>,
 }
 impl Readiness {
     pub fn new(
@@ -95,13 +125,21 @@ impl Readiness {
             network_uncertain: network.publication_uncertain(),
             alerts_uncertain: alerts.publication_uncertain(),
             operations_unhealthy: ingestor.unhealthy_flags(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
     pub async fn check(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.storage.root().is_dir(),
-            "Storage directory is unavailable"
+            !self.shutting_down.load(Ordering::Acquire),
+            "Server is shutting down"
         );
+        let root_ok = tokio::fs::metadata(self.storage.root())
+            .await
+            .is_ok_and(|meta| meta.is_dir());
+        anyhow::ensure!(root_ok, "Storage directory is unavailable");
         anyhow::ensure!(
             !self.network_uncertain.load(Ordering::Acquire),
             "Network storage publication is uncertain"
@@ -129,7 +167,11 @@ pub struct Application {
     workers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Application {
+    pub fn begin_shutdown(&self) {
+        self.state.readiness.mark_shutting_down();
+    }
     pub async fn shutdown(mut self) {
+        self.begin_shutdown();
         let _ = self.stop.send(true);
         let timeout = Duration::from_secs(5);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -144,9 +186,10 @@ impl Application {
             }
         }
         self.workers.clear();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        self.network.join(remaining).await;
+        self.network.join(timeout).await;
         self.capture.shutdown(timeout).await;
+        // Dropping OperationsOwner joins OS writer threads; keep that off Tokio workers.
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 impl Drop for Application {
@@ -164,6 +207,7 @@ pub struct LocalApplication {
     pub state: AppState,
     pub ingestor: OperationsIngestor,
     pub network: network::store::Network,
+    pub live: LiveSnapshots,
 }
 
 impl LocalApplication {
@@ -175,7 +219,12 @@ impl LocalApplication {
     ) -> anyhow::Result<Self> {
         let live = LiveSnapshots::default();
         let index = network::index::NetworkIndex::new();
-        let network = network::store::Network::new(storage.clone(), index.clone(), clock.clone())?;
+        let network = network::store::Network::new(
+            storage.clone(),
+            index.clone(),
+            clock.clone(),
+            crate::api::dto::catalog::encode,
+        )?;
         let ingestor = OperationsIngestor::new(
             storage.clone(),
             live.clone(),
@@ -184,13 +233,15 @@ impl LocalApplication {
             archive,
         )?;
         let history = ingestor.history();
-        let alerts = alerts::store::Alerts::new(storage.clone(), index.clone(), clock)?;
-        let trajectories =
-            crate::trajectory::service::TrajectoryService::open(history.clone(), &storage)?;
-        crate::telemetry::metrics::register_state(live.clone(), index.clone());
+        let alerts = alerts::store::Alerts::new(storage.clone(), index.clone(), clock.clone())?;
+        let trajectories = crate::trajectory::service::TrajectoryService::open(
+            history.clone(),
+            &storage,
+            clock.clone(),
+        )?;
         let operations = crate::operations::service::Operations::new(
             history,
-            live,
+            live.clone(),
             index.clone(),
             crate::api::dto::service::ENCODER,
         );
@@ -202,11 +253,13 @@ impl LocalApplication {
                 operations,
                 trajectories,
                 map_assets,
+                clock,
                 history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
                 history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
             },
             ingestor,
             network,
+            live,
         })
     }
 }
@@ -225,6 +278,7 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
     )?;
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let network_index = local.network.network_index();
+    crate::telemetry::metrics::register_state(local.live.clone(), network_index.clone());
     let static_controller = network::controller::run(
         &local.network,
         &clock,
@@ -282,7 +336,7 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
                     Ok(Ok(moved)) => {
                         if moved > 0 {
                             tracing::info!(
-                                name = "trainstatus.archive.maintenance",
+                                name: "trainstatus.archive.maintenance",
                                 moved,
                                 "cold archive maintenance finished"
                             );
@@ -290,14 +344,14 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(
-                            name = "trainstatus.archive.maintenance_failed",
+                            name: "trainstatus.archive.maintenance_failed",
                             error = %format_args!("{error:#}"),
                             "cold archive maintenance failed"
                         );
                     }
                     Err(error) => {
                         tracing::warn!(
-                            name = "trainstatus.archive.maintenance_failed",
+                            name: "trainstatus.archive.maintenance_failed",
                             error = %error,
                             "cold archive maintenance task failed"
                         );

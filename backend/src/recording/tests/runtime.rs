@@ -40,6 +40,7 @@ async fn shutdown_closes_full_queue_without_waiting_for_stalled_writer() {
             session_id: Uuid::nil(),
             inbox: inbox.clone(),
             telemetry,
+            writer_handle: Mutex::new(None),
         })),
     };
     runtime.shutdown(Duration::from_secs(5)).await;
@@ -304,4 +305,78 @@ async fn static_staging_preserves_same_source_order_and_allows_other_sources() {
     assert_eq!(bus_summary.realtime.successful, 1);
     let sub_summary = inspect(&dir.0, Source::MtaSubway, false).unwrap();
     assert_eq!(sub_summary.realtime.successful, 1);
+}
+
+#[test]
+fn dropping_runtime_joins_writer_and_releases_spool_lock() {
+    let dir = super::super::tests::TempDir::new("drop-joins");
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig::All {
+        dir: dir.0.clone(),
+        max_bytes: 64 * 1024 * 1024,
+    }));
+    assert!(runtime.is_active());
+    drop(runtime);
+
+    // Dropping the last CaptureRuntime must have stopped the writer and released spool.lock.
+    let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024)
+        .expect("spool lock should be released when runtime drops");
+    assert!(!spool.had_unclean_previous(Source::MtaSubway));
+    spool.finish().unwrap();
+}
+
+#[tokio::test]
+async fn failures_mode_byte_budget_overflow_on_ordinary_success_records_no_gap() {
+    let dir = super::super::tests::TempDir::new("failures-overflow");
+    let runtime = CaptureRuntime::start(Ok(CaptureConfig::Failures {
+        dir: dir.0.clone(),
+        max_bytes: 64 * 1024 * 1024,
+    }));
+    assert!(runtime.is_active());
+
+    let source = Source::MtaBus;
+    let tiny_budget = Arc::new(CaptureBudget::new(16));
+    let capture = Capture::bounded(tiny_budget);
+    // Exceeds the 16-byte capture budget so capture.finish() returns Err(bytes).
+    capture.record_body_if_fits(
+        crate::integrations::provider::Input::new("mta_bus-trips"),
+        &bytes::Bytes::from(vec![0u8; 64]),
+    );
+    let active = runtime.active.as_ref().unwrap().clone();
+    let now = Timestamp::now();
+    let attempt = Attempt {
+        active,
+        source,
+        payload: AttemptPayload::Provider(capture),
+        record: AttemptRecord {
+            event_id: Uuid::now_v7(),
+            session_id: runtime.active.as_ref().unwrap().session_id,
+            mode: CaptureMode::Failures,
+            kind: StreamKind::Realtime,
+            started_at: now,
+            completed_at: now,
+            captured_at: now,
+            outcome: AttemptOutcome::Cancelled,
+            failure_stage: None,
+            failed_input: None,
+            static_revision_id: None,
+            static_binding: None,
+            baseline_missing: false,
+            retry_of: None,
+            payload: PayloadRef::Inline(vec![]),
+        },
+    };
+    assert!(
+        attempt
+            .finish(AttemptOutcome::Success, None, None, false)
+            .is_none()
+    );
+
+    runtime.shutdown(Duration::from_secs(5)).await;
+    Spool::open(&dir.0, 64 * 1024 * 1024)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let summary = inspect(&dir.0, source, false).unwrap();
+    assert_eq!(summary.gaps, 0);
+    assert_eq!(summary.dropped_events, 0);
 }

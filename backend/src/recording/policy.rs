@@ -49,6 +49,7 @@ impl FromStr for CaptureMode {
     }
 }
 
+#[repr(u8)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum CaptureStateReason {
     Off,
@@ -81,23 +82,15 @@ pub enum CaptureConfig {
     All { dir: PathBuf, max_bytes: u64 },
 }
 
-pub fn validate_disjoint_dir(
+pub fn ensure_disjoint_pair(
     capture_dir: &Path,
-    data_dir: &Path,
-) -> Result<PathBuf, (CaptureStateReason, String)> {
-    let resolved_data = resolve_path(data_dir).map_err(|err| {
+    other_dir: &Path,
+    other_label: &str,
+) -> Result<(PathBuf, PathBuf), (CaptureStateReason, String)> {
+    let resolved_other = resolve_path(other_dir).map_err(|err| {
         (
             CaptureStateReason::InvalidConfig,
-            format!("cannot resolve TRAINSTATUS_DATA_DIR: {err}"),
-        )
-    })?;
-    std::fs::create_dir_all(capture_dir).map_err(|err| {
-        (
-            CaptureStateReason::StorageUnavailable,
-            format!(
-                "cannot create capture directory {}: {err}",
-                capture_dir.display()
-            ),
+            format!("cannot resolve {other_label}: {err}"),
         )
     })?;
     let resolved_capture = resolve_path(capture_dir).map_err(|err| {
@@ -109,26 +102,62 @@ pub fn validate_disjoint_dir(
             ),
         )
     })?;
-    if resolved_capture.starts_with(&resolved_data) || resolved_data.starts_with(&resolved_capture)
+    if resolved_capture.starts_with(&resolved_other)
+        || resolved_other.starts_with(&resolved_capture)
     {
         return Err((
             CaptureStateReason::InvalidConfig,
             format!(
-                "TRAINSTATUS_CAPTURE_DIR ({}) and TRAINSTATUS_DATA_DIR ({}) must be disjoint",
+                "TRAINSTATUS_CAPTURE_DIR ({}) and {other_label} ({}) must be disjoint",
                 resolved_capture.display(),
-                resolved_data.display()
+                resolved_other.display()
             ),
         ));
     }
+    Ok((resolved_capture, resolved_other))
+}
+
+pub fn validate_disjoint_dir(
+    capture_dir: &Path,
+    data_dir: &Path,
+) -> Result<PathBuf, (CaptureStateReason, String)> {
+    let (resolved_capture, _) =
+        ensure_disjoint_pair(capture_dir, data_dir, "TRAINSTATUS_DATA_DIR")?;
+    std::fs::create_dir_all(&resolved_capture).map_err(|err| {
+        (
+            CaptureStateReason::StorageUnavailable,
+            format!(
+                "cannot create capture directory {}: {err}",
+                resolved_capture.display()
+            ),
+        )
+    })?;
     Ok(resolved_capture)
 }
 
+/// Canonicalize via the longest existing ancestor so disjointness checks never
+/// require creating `capture_dir` before validation succeeds.
 fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
-    match path.canonicalize() {
-        Ok(canonical) => Ok(canonical),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(path),
-        Err(error) => Err(error),
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            break;
+        };
+        missing.push(name);
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
     }
+    let mut resolved = ancestor
+        .canonicalize()
+        .unwrap_or_else(|_| ancestor.to_path_buf());
+    for part in missing.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
 }
 
 /// Classifies a completed poll using only the **final** captured attempt for each

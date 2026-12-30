@@ -3,6 +3,8 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Context, anyhow, ensure};
@@ -10,7 +12,8 @@ use anyhow::{Context, anyhow, ensure};
 use crate::{
     operations::cold::{ArchiveConfig, DEFAULT_HOT_RETENTION_DAYS, DEFAULT_MAX_OPEN_DAYS},
     recording::policy::{
-        CaptureConfig, CaptureMode, CaptureStateReason, DEFAULT_MAX_GIB, validate_disjoint_dir,
+        CaptureConfig, CaptureMode, CaptureStateReason, DEFAULT_MAX_GIB, ensure_disjoint_pair,
+        validate_disjoint_dir,
     },
 };
 
@@ -52,12 +55,25 @@ impl Default for MapAssetsConfig {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+pub type NjtTokenCache = Arc<tokio::sync::Mutex<Option<(String, Instant)>>>;
+
+#[derive(Clone)]
 pub struct ProviderConfig {
     pub mta_oba_api_key: String,
     pub njt_username: String,
     pub njt_password: String,
+    pub njt_token: NjtTokenCache,
 }
+
+impl PartialEq for ProviderConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.mta_oba_api_key == other.mta_oba_api_key
+            && self.njt_username == other.njt_username
+            && self.njt_password == other.njt_password
+    }
+}
+
+impl Eq for ProviderConfig {}
 
 #[cfg(test)]
 impl ProviderConfig {
@@ -66,6 +82,7 @@ impl ProviderConfig {
             mta_oba_api_key: "test-key".into(),
             njt_username: "test-user".into(),
             njt_password: "test-password".into(),
+            njt_token: NjtTokenCache::default(),
         }
     }
 }
@@ -113,9 +130,14 @@ impl AppConfig {
             mta_oba_api_key: required_string(&lookup, "TRAINSTATUS_MTA_OBA_API_KEY")?,
             njt_username: required_string(&lookup, "TRAINSTATUS_NJT_USERNAME")?,
             njt_password: required_string(&lookup, "TRAINSTATUS_NJT_PASSWORD")?,
+            njt_token: NjtTokenCache::default(),
         };
         let archive = parse_archive_config(&lookup)?;
-        let capture = parse_capture_config(&lookup, &data_dir);
+        let capture = parse_capture_config(
+            &lookup,
+            &data_dir,
+            archive.as_ref().map(|cfg| cfg.root.as_path()),
+        );
 
         Ok(Self {
             server,
@@ -184,6 +206,13 @@ fn required_string(
 
 fn optional_path(lookup: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBuf> {
     let raw = lookup(key)?;
+    if let Some(text) = raw.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
     if raw.is_empty() {
         return None;
     }
@@ -235,6 +264,7 @@ fn parse_archive_config(
 fn parse_capture_config(
     lookup: &impl Fn(&str) -> Option<OsString>,
     data_dir: &Path,
+    archive_dir: Option<&Path>,
 ) -> Result<CaptureConfig, (CaptureStateReason, String)> {
     let mode_raw = optional_string(lookup, "TRAINSTATUS_CAPTURE_MODE")
         .map_err(|err| (CaptureStateReason::InvalidConfig, err.to_string()))?
@@ -244,11 +274,11 @@ fn parse_capture_config(
     match mode {
         CaptureMode::Off => Ok(CaptureConfig::Disabled),
         CaptureMode::Failures => {
-            let (dir, max_bytes) = capture_storage(lookup, data_dir)?;
+            let (dir, max_bytes) = capture_storage(lookup, data_dir, archive_dir)?;
             Ok(CaptureConfig::Failures { dir, max_bytes })
         }
         CaptureMode::All => {
-            let (dir, max_bytes) = capture_storage(lookup, data_dir)?;
+            let (dir, max_bytes) = capture_storage(lookup, data_dir, archive_dir)?;
             Ok(CaptureConfig::All { dir, max_bytes })
         }
     }
@@ -257,6 +287,7 @@ fn parse_capture_config(
 fn capture_storage(
     lookup: &impl Fn(&str) -> Option<OsString>,
     data_dir: &Path,
+    archive_dir: Option<&Path>,
 ) -> Result<(PathBuf, u64), (CaptureStateReason, String)> {
     let dir = optional_path(lookup, "TRAINSTATUS_CAPTURE_DIR").ok_or_else(|| {
         (
@@ -276,6 +307,9 @@ fn capture_storage(
                 "TRAINSTATUS_CAPTURE_MAX_GIB must be a positive integer".into(),
             )
         })?;
+    if let Some(archive_dir) = archive_dir {
+        ensure_disjoint_pair(&dir, archive_dir, "TRAINSTATUS_ARCHIVE_DIR")?;
+    }
     let dir = validate_disjoint_dir(&dir, data_dir)?;
     Ok((dir, max_bytes))
 }
@@ -365,6 +399,7 @@ mod tests {
                 mta_oba_api_key: "oba-secret".into(),
                 njt_username: "njt-user".into(),
                 njt_password: "njt-pass".into(),
+                njt_token: super::NjtTokenCache::default(),
             }
         );
     }
@@ -519,6 +554,28 @@ mod tests {
             .capture
             .unwrap_err();
         assert_eq!(err.0, CaptureStateReason::InvalidConfig);
+        assert!(
+            !nested.exists(),
+            "disjointness check must not create capture dir on failure"
+        );
+
+        let archive_dir = dir.path().join("archive");
+        let nested_in_archive = archive_dir.join("capture");
+        env.insert(
+            "TRAINSTATUS_ARCHIVE_DIR",
+            archive_dir.as_os_str().to_owned(),
+        );
+        env.insert(
+            "TRAINSTATUS_CAPTURE_DIR",
+            nested_in_archive.as_os_str().to_owned(),
+        );
+        let err = AppConfig::from_lookup(lookup_from(&env))
+            .expect("archive-overlapping capture dir stays fail-open")
+            .capture
+            .unwrap_err();
+        assert_eq!(err.0, CaptureStateReason::InvalidConfig);
+        assert!(!nested_in_archive.exists());
+        env.remove("TRAINSTATUS_ARCHIVE_DIR");
 
         env.insert(
             "TRAINSTATUS_CAPTURE_DIR",

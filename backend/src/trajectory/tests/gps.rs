@@ -1,12 +1,12 @@
 use super::super::{
-    builders::{mta_bus::MtaBusBuilder, njt_bus::NjtBusBuilder},
-    calculator::{TrajectoryCalculator, compute_trajectory},
-    geometry::{build_shape_geometry, ordered_stop_distances, project_wgs84_point_to_epsg},
-    interpolation::{PchipMethod, evaluate_motion, validate_motion},
+    calculator::compute_trajectory,
+    geometry::{build_shape_geometry, ordered_stop_distances},
+    interpolation::{evaluate_motion, validate_motion},
     tests::distance_to_coord,
     types::{TrajectoryConfig, TrajectoryStop},
 };
 use super::*;
+use crate::geometry::project_wgs84_point_to_epsg;
 use crate::{
     network::types::stop::{CompassDirection, MtaBusStopData, StopData},
     operations::types::{
@@ -77,7 +77,7 @@ fn distinct_fixes_compensate_latency_without_redating_or_smoothing_evidence() {
         assert_eq!(raw.t_event, 1020.0);
         assert!((raw.s_m - 100.0).abs() < 0.1);
         let mut knots = vec![raw];
-        let fix = compensate(&trip, &g, source, &mut knots, None).unwrap();
+        let fix = compensate(&trip, &g, source, &mut knots, None, None).unwrap();
         assert_eq!(fix.observed_at, 1020.0);
         assert!((knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - 150.0).abs() < 0.2);
         assert_eq!(
@@ -96,7 +96,7 @@ fn duplicates_out_of_order_and_stationary_fixes_do_not_invent_velocity() {
     trip.positions = vec![second.clone(), first, second];
     assert_eq!(accepted_fixes(&trip, &g, source).len(), 2);
     let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, None).unwrap();
+    compensate(&trip, &g, source, &mut knots, None, None).unwrap();
     assert!((knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - 100.0).abs() < 0.1);
 }
 #[test]
@@ -108,7 +108,7 @@ fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected
         report(&trip, &g, source, 1020, 100.0),
     ];
     let mut initial = vec![];
-    let gps_fix = compensate(&trip, &g, source, &mut initial, None).unwrap();
+    let gps_fix = compensate(&trip, &g, source, &mut initial, None, None).unwrap();
     let previous = super::super::types::Trajectory {
         generated_at: 1030.0,
         trip_id: trip.trip_id.to_string(),
@@ -120,7 +120,7 @@ fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected
     };
     trip.as_of = jiff::Timestamp::from_second(1100).unwrap();
     let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, Some(&previous)).unwrap();
+    compensate(&trip, &g, source, &mut knots, Some(&previous), None).unwrap();
     assert_eq!(knots.len(), 2);
     assert_eq!(knots[0].s_m, knots[1].s_m);
     assert!((knots[0].s_m - 300.0).abs() < 0.2);
@@ -234,15 +234,8 @@ fn published_plan_stops_without_another_feed_commit_and_preserves_present_estima
         report(&trip, &g, source, 1020, 100.0),
     ];
     trip.stops = vec![stop("C", 1200.0, 1000.0)];
-    let computed = compute_trajectory(
-        &MtaBusBuilder,
-        &trip,
-        None,
-        &g,
-        &PchipMethod,
-        &TrajectoryConfig::default(),
-    )
-    .unwrap();
+    let computed =
+        compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
     let motion = &computed.trajectory.motion;
     assert_eq!(motion.last().unwrap().t1, 1070.0);
     assert!((evaluate_motion(motion, 1030.0).s_m - 150.0).abs() < 0.2);
@@ -264,20 +257,11 @@ fn late_stop_inside_cruise_window_does_not_reverse_synthetic_motion() {
     ];
     // The cruise point lands at 1050 s / 250 m; the schedule reaches 200 m later.
     trip.stops = vec![stop("C", 1060.0, 200.0)];
-    compute_trajectory(
-        &MtaBusBuilder,
-        &trip,
-        None,
-        &g,
-        &PchipMethod,
-        &TrajectoryConfig::default(),
-    )
-    .unwrap();
+    compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
 }
 
 #[test]
 fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
-    let calculator = TrajectoryCalculator::new();
     for source in [Source::MtaBus, Source::NjtBus] {
         for history in [false, true] {
             let (mut trip, g) = fixture(source);
@@ -301,11 +285,10 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             }
             trip.stops = vec![next_stop];
             let computed = compute_trajectory(
-                calculator.builder(source).unwrap().as_ref(),
+                source,
                 &trip,
                 None,
                 &g,
-                &PchipMethod,
                 &TrajectoryConfig::for_source(source),
             )
             .unwrap();
@@ -390,11 +373,10 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
                 })
                 .collect();
             let computed = compute_trajectory(
-                &NjtBusBuilder,
+                Source::NjtBus,
                 &trip,
                 previous.as_ref(),
                 &g,
-                &PchipMethod,
                 &TrajectoryConfig::for_source(source),
             )
             .unwrap();

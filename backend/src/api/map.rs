@@ -1,5 +1,5 @@
 use axum::{Router, middleware::map_response, response::Response};
-use http::{HeaderValue, header};
+use http::{HeaderValue, StatusCode, header};
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Serves the static PMTiles basemap and pre-generated SDF font glyphs without compression.
@@ -18,7 +18,7 @@ pub fn router(config: &crate::config::MapAssetsConfig) -> Router {
 }
 
 async fn cache_control_if_success(mut response: Response, value: &'static str) -> Response {
-    if response.status().is_success() {
+    if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));

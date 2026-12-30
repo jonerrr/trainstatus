@@ -4,7 +4,6 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::support;
 use backend::{
-    fixtures::{FixtureKind, load_manifest_for, read_json_payload},
     geometry::Geom,
     network::{index::NetworkRevision, shape_index::ShapeIndex, types::stop::StopData},
     operations::{
@@ -22,12 +21,13 @@ use backend::{
     sources::mta_subway::realtime::build_realtime_from_fixture,
     trajectory::{
         cache::TrajectoryCache,
-        calculator::{TrajectoryCalculator, compute_trajectory_async},
+        calculator::{TrajectoryCalculator, compute_trajectory},
         derive::TrajectoryDeriver,
         snapshot::snapshot_from_persisted_trip,
         types::TrajectoryConfig,
     },
 };
+use fixtures::{FixtureKind, load_manifest_for, read_json_payload};
 
 fn fixture() -> SourceSnapshot {
     let now = Timestamp::now();
@@ -120,7 +120,7 @@ async fn trajectory_from_persisted_snapshot() {
 async fn trajectory_uses_pinned_stop_geometry_and_color() {
     let snapshot = fixture();
     let cache = TrajectoryCache::new();
-    let first = snapshot_from_persisted_trip(
+    let (first, _) = snapshot_from_persisted_trip(
         &snapshot.trips[0],
         snapshot.stop_times.clone(),
         vec![],
@@ -128,7 +128,6 @@ async fn trajectory_uses_pinned_stop_geometry_and_color() {
         &cache,
         Timestamp::now(),
     )
-    .await
     .unwrap();
     let mut replacement = (*snapshot.network_revision).clone();
     std::sync::Arc::make_mut(&mut replacement.routes)
@@ -139,7 +138,7 @@ async fn trajectory_uses_pinned_stop_geometry_and_color() {
         .get_mut("504409")
         .unwrap()
         .geom = Geom::from(geo::Point::new(-73.995, 40.7));
-    let second = snapshot_from_persisted_trip(
+    let (second, _) = snapshot_from_persisted_trip(
         &snapshot.trips[0],
         snapshot.stop_times.clone(),
         vec![],
@@ -147,7 +146,6 @@ async fn trajectory_uses_pinned_stop_geometry_and_color() {
         &cache,
         Timestamp::now(),
     )
-    .await
     .unwrap();
     assert!(first.stops[0].stop_distance_m < 1.0);
     assert!(
@@ -297,9 +295,8 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
         })
         .collect::<Vec<_>>();
     let cache = Arc::new(TrajectoryCache::new());
-    let input =
+    let (input, _) =
         snapshot_from_persisted_trip(&trip, stop_times.clone(), vec![], &revision, &cache, now)
-            .await
             .unwrap();
     assert_eq!(input.shape, geo::LineString::from(vec![a, b, c, d]));
     assert_eq!(input.consist_car_count, Some(8));
@@ -359,7 +356,6 @@ async fn trajectory_disconnected_subway_segments_are_rejected() {
         &TrajectoryCache::new(),
         Timestamp::now(),
     )
-    .await
     .err()
     .unwrap();
     assert!(error.to_string().contains("Disconnected"));
@@ -377,7 +373,6 @@ async fn trajectory_bus_uses_one_resolved_whole_route_shape() {
         &TrajectoryCache::new(),
         Timestamp::now(),
     )
-    .await
     .err()
     .unwrap();
     assert!(error.to_string().contains("one resolved whole-route shape"));
@@ -435,7 +430,7 @@ async fn trajectory_subway_preserves_ordered_segment_junctions_and_gaps() {
             ])),
         ),
     ]));
-    let input = snapshot_from_persisted_trip(
+    let (input, _) = snapshot_from_persisted_trip(
         &trip,
         snapshot.stop_times,
         vec![],
@@ -443,7 +438,6 @@ async fn trajectory_subway_preserves_ordered_segment_junctions_and_gaps() {
         &TrajectoryCache::new(),
         Timestamp::now(),
     )
-    .await
     .unwrap();
     assert_eq!(
         input.shape.0,
@@ -496,8 +490,7 @@ async fn trajectory_subway_rejects_unrelated_topological_legs_even_with_shared_c
         &revision,
         &TrajectoryCache::new(),
         Timestamp::now(),
-    )
-    .await;
+    );
     assert!(
         result.is_err(),
         "different station identities must not join just because coordinates coincide"
@@ -514,17 +507,14 @@ async fn captured_subway_trajectories_stay_below_speed_limit_over_ten_minutes() 
     let at = jiff::Timestamp::from_second(1783352000).unwrap();
     let revision = NetworkRevision::from_dataset(&support::mta_subway_dataset());
     let cache = TrajectoryCache::new();
-    let engine = TrajectoryCalculator::new();
     let config = TrajectoryConfig::for_source(Source::MtaSubway);
     let mut worst = (0.0_f64, String::new(), 0.0);
     let mut frames = 0;
     for (trip, stops) in collected.trips {
-        let input = snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at)
-            .await
-            .unwrap();
+        let (input, shape_geom) =
+            snapshot_from_persisted_trip(&trip, stops, vec![], &revision, &cache, at).unwrap();
         let Ok(computed) =
-            compute_trajectory_async(&engine, Source::MtaSubway, &input, None, &cache, &config)
-                .await
+            compute_trajectory(Source::MtaSubway, &input, None, &shape_geom, &config)
         else {
             continue;
         };

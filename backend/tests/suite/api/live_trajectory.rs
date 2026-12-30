@@ -194,12 +194,20 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
     assert_eq!(shape.coords.len(), 6);
     assert_eq!(shape.distances_m.len(), 3);
 
+    server
+        .get("/api/v1/shapes/mta_bus?keys=missing")
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    let missing = "0".repeat(64);
     let partial = server
-        .get(&format!("/api/v1/shapes/mta_bus?keys={shape_key},missing"))
+        .get(&format!(
+            "/api/v1/shapes/mta_bus?keys={shape_key},{missing}"
+        ))
         .await;
     partial.assert_status_ok();
     partial.assert_header("cache-control", "no-store");
     let partial_body: ShapesResponse = partial.json();
     assert!(partial_body.shapes.contains_key(&shape_key));
-    assert!(!partial_body.shapes.contains_key("missing"));
+    assert!(!partial_body.shapes.contains_key(&missing));
 }

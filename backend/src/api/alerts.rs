@@ -50,7 +50,7 @@ pub async fn alerts_handler(
             };
             let alerts = state.alerts.get_all(source, Some(at)).await?;
             let bytes = encode_alerts(&alerts)?;
-            Ok(historical_json_response(at, bytes))
+            Ok(historical_json_response(at, state.clock.now(), bytes))
         })
         .await?
 }

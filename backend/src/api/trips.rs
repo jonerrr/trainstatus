@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     response::{IntoResponse, Response},
 };
 use http::header;
@@ -8,7 +8,11 @@ use jiff::{Timestamp, civil::Date};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use super::{dto::samples::RunSamples, error::AppError, extract::bad_request};
+use super::{
+    dto::samples::RunSamples,
+    error::AppError,
+    extract::{SourceRunPath, bad_request},
+};
 use crate::AppState;
 use crate::operations::identity::RunId;
 use crate::source::Source;
@@ -55,10 +59,9 @@ pub struct TripSamplesQuery {
 )]
 pub async fn trip_samples_handler(
     State(state): State<AppState>,
-    Path((source, run_id)): Path<(Source, RunId)>,
+    SourceRunPath(source, run_id): SourceRunPath,
     Query(params): Query<TripSamplesQuery>,
 ) -> Result<Response, AppError> {
-    tracing::Span::current().record("trainstatus.source", source.as_str());
     let window = match (params.start, params.end) {
         (Some(start), Some(end)) if start <= end => Some((start, end)),
         (Some(_), Some(_)) => {

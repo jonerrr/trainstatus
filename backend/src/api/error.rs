@@ -1,6 +1,6 @@
 use crate::operations::history::HistoryOverloaded;
 use axum::response::{IntoResponse, Response};
-use http::StatusCode;
+use http::{StatusCode, header};
 use tracing::error;
 
 pub struct AppError(anyhow::Error);
@@ -10,6 +10,7 @@ impl IntoResponse for AppError {
         if self.0.downcast_ref::<HistoryOverloaded>().is_some() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "5")],
                 "historical reads are overloaded; retry later",
             )
                 .into_response();

@@ -88,3 +88,29 @@ fn periods_require_a_valid_start_and_preserve_open_ends() {
     assert_eq!(periods[1].start_time.as_second(), 200);
     assert_eq!(periods[1].end_time.unwrap().as_second(), 300);
 }
+
+#[test]
+fn invalid_or_inverted_ends_reject_the_period_instead_of_opening_forever() {
+    let alert = Alert {
+        active_period: vec![
+            TimeRange {
+                start: Some(100),
+                end: Some(u64::MAX),
+            },
+            TimeRange {
+                start: Some(100),
+                end: Some(i64::MAX as u64),
+            },
+            TimeRange {
+                start: Some(300),
+                end: Some(200),
+            },
+            TimeRange {
+                start: Some(u64::MAX),
+                end: None,
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(active_periods(&alert).is_empty());
+}

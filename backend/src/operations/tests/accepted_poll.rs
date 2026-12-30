@@ -3,12 +3,11 @@ use crate::network::assets::ShapeAssets;
 use crate::network::dataset::NetworkDataset;
 use crate::network::index::NetworkRevision;
 use crate::network::types::shape::Shape;
-use crate::operations::active::{
-    AcceptedPoll, ActiveState, DeltaPayload, PreparedPoll, apply_accepted, apply_prepared,
-    prepare_poll,
-};
 use crate::operations::identity::{RunId, RunRef};
-use crate::operations::native_state::SourceState;
+use crate::operations::native_poll::{
+    AcceptedPoll, DeltaPayload, PreparedPoll, apply_accepted, apply_prepared, prepare_poll,
+};
+use crate::operations::native_state::ActiveState;
 use crate::operations::samples::SampleStore;
 use crate::operations::types::position::{NjtBusPositionData, PositionData, VehicleObservation};
 use crate::operations::types::trip::{
@@ -65,14 +64,21 @@ fn apply_accepted_replays_retained_run() {
         &revision,
         &Default::default(),
         &assets,
-        &Default::default(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     apply_prepared(&mut accepted, frame.clone());
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
     let frame: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-    apply_accepted(&mut recovered, &frame, &[]).unwrap();
+    let mut invalid = frame.clone();
+    let DeltaPayload::NjtBus(delta) = &mut invalid.payload else {
+        panic!("wrong source")
+    };
+    delta.runs.push(delta.runs[0].clone());
+    assert!(apply_accepted(&mut recovered, invalid, &[]).is_err());
+    assert!(recovered.get_trip(&run_id).is_none());
+    apply_accepted(&mut recovered, frame, &[]).unwrap();
 
     assert_eq!(recovered.get_trip(&run_id).unwrap().id, run_id);
     assert_eq!(recovered.max_departure(&run_id), Some(t));
@@ -84,13 +90,13 @@ fn apply_accepted_replays_retained_run() {
         &revision,
         &Default::default(),
         &assets,
-        &Default::default(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     let DeltaPayload::NjtBus(delta) = &repeat.payload else {
         panic!("wrong source")
     };
-    assert!(delta.shadows.is_empty());
+    assert!(repeat.baselines.is_empty());
     assert!(delta.runs.is_empty());
     assert!(delta.positions.is_empty());
     assert!(delta.samples.is_empty());
@@ -162,14 +168,14 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
             &revision,
             &Default::default(),
             &assets,
-            &Default::default(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         apply_prepared(&mut accepted, frame.clone());
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
         let frame: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        apply_accepted(&mut recovered, &frame, &[]).unwrap();
+        apply_accepted(&mut recovered, frame, &[]).unwrap();
         if index == 1 {
             let vehicle = recovered
                 .positions()
@@ -185,11 +191,11 @@ fn accepted_poll_replay_preserves_gps_history_and_equal_time_enrichment() {
             );
         }
     }
-    let SourceState::NjtBus(state) = &recovered.state else {
+    let ActiveState::NjtBus(state) = &recovered else {
         panic!("expected NJT bus state");
     };
     let samples: Vec<_> = recovered
-        .sample_store
+        .sample_store()
         .all(&state.samples[&run_id])
         .unwrap()
         .into_iter()
@@ -266,14 +272,14 @@ fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
             &revision,
             &Default::default(),
             &assets,
-            &Default::default(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         apply_prepared(&mut accepted, frame.clone());
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
         let frame: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        apply_accepted(&mut recovered, &frame, &[]).unwrap();
+        apply_accepted(&mut recovered, frame, &[]).unwrap();
         assert_eq!(recovered.get_trip(&run_id).unwrap().shape_ids, [alias]);
         if alias == "unknown" {
             assert!(trips[0].shape_ids.is_empty());
@@ -299,10 +305,10 @@ fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
         &revision,
         &Default::default(),
         &assets,
-        &Default::default(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
-    apply_accepted(&mut recovered, &frame, &[]).unwrap();
+    apply_accepted(&mut recovered, frame, &[]).unwrap();
     assert!(trips[0].shape_ids.is_empty());
     assert_eq!(
         recovered.get_trip(&run_id).unwrap().shape_ids,
@@ -373,14 +379,14 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
             &revision,
             &Default::default(),
             &assets,
-            &Default::default(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
         let decoded: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         apply_prepared(accepted, frame);
-        apply_accepted(recovered, &decoded, &[]).unwrap();
+        apply_accepted(recovered, decoded.clone(), &[]).unwrap();
         (decoded, changes)
     };
 
@@ -406,8 +412,7 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
     };
     assert!(delta2.runs[0].visits.is_empty());
     assert!(delta2.runs[0].frozen_visits.is_empty());
-    let trips_vec = vec![trip.clone()];
-    let visits2 = recovered.state.stop_times_for(&trips_vec);
+    let visits2 = recovered.visits(&trip.id);
     assert_eq!(visits2[0].updated_at, t2);
     assert_eq!(visits2[1].updated_at, t2);
 
@@ -427,7 +432,7 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
     assert_eq!(delta3.runs[0].frozen_visits.len(), 1);
     assert_eq!(delta3.runs[0].frozen_visits[0].stop_sequence, 1);
     assert_eq!(delta3.runs[0].frozen_visits[0].last_seen_at, t2);
-    let visits3 = recovered.state.stop_times_for(&trips_vec);
+    let visits3 = recovered.visits(&trip.id);
     assert_eq!(visits3[0].stop_sequence, 1);
     assert_eq!(visits3[0].updated_at, t2);
     assert_eq!(visits3[1].stop_sequence, 2);
@@ -448,7 +453,7 @@ fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
     assert_eq!(delta4.runs[0].visits.len(), 1);
     assert_eq!(delta4.runs[0].visits[0].stop_sequence, 1);
     assert_eq!(delta4.runs[0].visits[0].last_seen_at, None);
-    let visits4 = recovered.state.stop_times_for(&trips_vec);
+    let visits4 = recovered.visits(&trip.id);
     assert_eq!(visits4[0].updated_at, t4);
     assert_eq!(visits4[1].updated_at, t4);
 
@@ -524,14 +529,14 @@ fn invalid_points_are_dropped_without_rejecting_observations() {
             &revision,
             &Default::default(),
             &assets,
-            &Default::default(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         apply_prepared(&mut active, frame.clone());
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
         let frame: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        apply_accepted(&mut replay, &frame, &[]).unwrap();
+        apply_accepted(&mut replay, frame, &[]).unwrap();
         if index == 1 {
             let position = replay
                 .positions()
@@ -567,10 +572,10 @@ fn invalid_points_are_dropped_without_rejecting_observations() {
             .geom,
         Some(Geom::from(geo::Point::new(180.0, 90.0)))
     );
-    let SourceState::NjtBus(state) = &replay.state else {
+    let ActiveState::NjtBus(state) = &replay else {
         panic!("expected NJT state")
     };
-    let samples = replay.sample_store.all(&state.samples[&run_id]).unwrap();
+    let samples = replay.sample_store().all(&state.samples[&run_id]).unwrap();
     assert_eq!(samples.len(), 2);
     assert_eq!(samples[0].point, Some(first));
     assert_eq!(samples[1].point, None);

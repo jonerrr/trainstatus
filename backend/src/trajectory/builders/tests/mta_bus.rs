@@ -1,6 +1,6 @@
 use super::super::super::{
     geometry::build_shape_geometry,
-    interpolation::{InterpolationMethod, PchipMethod, evaluate_motion},
+    interpolation::{evaluate_motion, pchip_motion},
     types::TrajectoryStop,
 };
 use super::*;
@@ -58,7 +58,7 @@ fn dwell_knots_preserve_stationary_plateau() {
     let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
     let result = MtaBusBuilder.generate_knots(&trip, &shape_geom).unwrap();
 
-    let motion = PchipMethod.motion(&result.knots).unwrap();
+    let motion = pchip_motion(&result.knots).unwrap();
     for t in [1005.0, 1014.9] {
         let state = evaluate_motion(&motion, t);
         assert_eq!(state.s_m, 200.0);

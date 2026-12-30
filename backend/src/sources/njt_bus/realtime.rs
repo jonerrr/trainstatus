@@ -62,6 +62,7 @@ impl NjtBusRealtime {
         let raw = feeds.clone();
         let mut trips = Vec::new();
         let mut positions = Vec::new();
+        let mut position_trip_hints = Vec::new();
         for feed in feeds.iter() {
             let observed_at = feed
                 .header
@@ -75,20 +76,58 @@ impl NjtBusRealtime {
                         trips.push((trip, times));
                     }
                 }
-                if let Some(vehicle) = entity.vehicle.clone()
-                    && let Some(position) = Self::process_vehicle(vehicle, observed_at)
-                {
-                    positions.push(position);
+                if let Some(vehicle) = entity.vehicle.clone() {
+                    let hint = vehicle.trip.as_ref().and_then(|t| {
+                        let trip_id = t.trip_id.as_deref()?;
+                        let date = t
+                            .start_date
+                            .as_deref()
+                            .and_then(|d| jiff::civil::Date::strptime("%Y%m%d", d).ok());
+                        Some((trip_id.to_owned(), date))
+                    });
+                    if let Some(position) = Self::process_vehicle(vehicle, observed_at) {
+                        position_trip_hints.push(hint);
+                        positions.push(position);
+                    }
                 }
             }
         }
         gtfs_realtime::remap_realtime_stop_ids(&revision, &mut trips, &mut positions);
+        let run_by_id: std::collections::HashMap<_, _> = trips
+            .iter()
+            .map(|(trip, _)| (trip.id, (RunRef::from(trip), trip.vehicle_id.as_str())))
+            .collect();
+        let mut by_original_id: std::collections::HashMap<&str, Vec<(RunRef, &str)>> =
+            std::collections::HashMap::new();
         let vehicle_to_trip: std::collections::HashMap<_, _> = trips
             .iter()
-            .map(|(trip, _)| (trip.vehicle_id.as_str(), RunRef::from(trip)))
+            .map(|(trip, _)| {
+                let run_ref = RunRef::from(trip);
+                by_original_id
+                    .entry(trip.original_id.as_str())
+                    .or_default()
+                    .push((run_ref, trip.vehicle_id.as_str()));
+                (trip.vehicle_id.as_str(), run_ref)
+            })
             .collect();
-        for position in &mut positions {
-            position.trip_id = vehicle_to_trip.get(position.vehicle_id.as_str()).copied();
+        for (position, hint) in positions.iter_mut().zip(position_trip_hints) {
+            let from_trip = hint.and_then(|(trip_id, start_date)| {
+                if let Some(date) = start_date {
+                    run_by_id
+                        .get(&RunId::scheduled_bus(Source::NjtBus, &trip_id, date))
+                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str())
+                        .map(|(run_ref, _)| *run_ref)
+                } else {
+                    let mut matching = by_original_id
+                        .get(trip_id.as_str())?
+                        .iter()
+                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str());
+                    let (only, _) = matching.next()?;
+                    matching.next().is_none().then_some(*only)
+                }
+            });
+            position.trip_id =
+                from_trip.or_else(|| vehicle_to_trip.get(position.vehicle_id.as_str()).copied());
         }
         Ok(CollectedSnapshot {
             source: Source::NjtBus,
@@ -117,16 +156,7 @@ impl NjtBusRealtime {
 
         // NJT includes inactive trips with an empty vehicle descriptor. They
         // have no run to identify or predictions to publish.
-        let Some(vehicle_id) = update
-            .vehicle
-            .as_ref()
-            .and_then(|v| {
-                v.id.as_ref()
-                    .filter(|id| !id.is_empty())
-                    .or_else(|| v.label.as_ref().filter(|label| !label.is_empty()))
-            })
-            .cloned()
-        else {
+        let Some(vehicle_id) = gtfs_realtime::vehicle_id(update.vehicle.as_ref()) else {
             return (None, vec![]);
         };
 
@@ -225,7 +255,12 @@ impl NjtBusRealtime {
             .stop_time_update
             .into_iter()
             .filter_map(|st| {
-                let stop_id = st.stop_id?;
+                let raw_stop_id = st.stop_id?;
+                let stop_id = revision
+                    .stop_remap
+                    .get(raw_stop_id.as_str())
+                    .cloned()
+                    .unwrap_or(raw_stop_id);
                 let stop_sequence = visit_sequence(
                     st.stop_sequence,
                     &stop_id,
@@ -260,8 +295,7 @@ impl NjtBusRealtime {
         vehicle: VehiclePosition,
         observed_at: Option<Timestamp>,
     ) -> Option<CollectedObservation> {
-        let vehicle_desc = vehicle.vehicle.as_ref()?;
-        let vehicle_id = vehicle_desc.id.clone()?;
+        let vehicle_id = gtfs_realtime::vehicle_id(vehicle.vehicle.as_ref())?;
 
         let position = vehicle.position?;
         let stop_id = vehicle.stop_id.clone();

@@ -2,13 +2,13 @@ use super::{NJT_ALERTS_URL, njt_post_future};
 use crate::alerts::{
     gtfs::{GtfsAlertSource, active_periods},
     types::{
-        AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection, AlertTranslation,
+        AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertId, AlertSection,
+        AlertTranslation,
     },
 };
 use crate::feed::{Alert, FeedMessage};
 use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
-use crate::operations::identity::AlertId;
 use crate::source::Source;
 use jiff::Timestamp;
 
@@ -35,14 +35,16 @@ impl GtfsAlertSource for NjtBusAlerts {
 
     fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert> {
         // Derive a stable created_at from the first active period start time so repeated
-        // runs upsert to the same row on (created_at, original_id, source).
+        // runs upsert to the same row on (created_at, original_id, source). Alerts without
+        // declared active periods use observed-presence windows anchored at `at`.
         let first_period_start = alert
             .active_period
             .first()
             .and_then(|ap| ap.start)
-            .and_then(|s| Timestamp::from_second(s as i64).ok());
+            .and_then(|s| i64::try_from(s).ok())
+            .and_then(|s| Timestamp::from_second(s).ok());
 
-        let created_at = first_period_start?;
+        let created_at = first_period_start.unwrap_or(at);
 
         let alert_id = AlertId::new(Source::NjtBus, &entity_id, created_at);
 
@@ -74,10 +76,6 @@ impl GtfsAlertSource for NjtBusAlerts {
         }
 
         let active_periods = active_periods(&alert);
-
-        if active_periods.is_empty() {
-            return None;
-        }
 
         // TODO: maybe also handle agency_id. from what i've seen its only "NJB"
         let affected_entities: Vec<AffectedEntity> = alert
@@ -113,3 +111,7 @@ impl GtfsAlertSource for NjtBusAlerts {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/alerts.rs"]
+mod tests;

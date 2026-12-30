@@ -20,45 +20,51 @@ pub struct PchipInterpolator {
     c3: Vec<f64>,
 }
 
+fn slopes_and_increments(x: &[f64], y: &[f64]) -> anyhow::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if x.len() != y.len() {
+        anyhow::bail!("x and y must have the same length");
+    }
+    let n = x.len();
+    if n < 2 {
+        anyhow::bail!("need at least 2 data points");
+    }
+    if !x.iter().all(|v| v.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+        anyhow::bail!("x and y values must be finite");
+    }
+
+    let mut h = Vec::with_capacity(n - 1);
+    let mut dk = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let hi = x[i + 1] - x[i];
+        if hi <= 0.0 {
+            anyhow::bail!(
+                "x values must be strictly increasing: x[{i}]={} >= x[{}]={}",
+                x[i],
+                i + 1,
+                x[i + 1]
+            );
+        }
+        h.push(hi);
+        dk.push((y[i + 1] - y[i]) / hi);
+    }
+
+    let d = PchipInterpolator::compute_derivatives(&h, &dk, n);
+    Ok((h, dk, d))
+}
+
+/// Compute Fritsch-Carlson PCHIP endpoint slopes without allocating cubic coefficients.
+pub fn pchip_slopes(x: &[f64], y: &[f64]) -> anyhow::Result<Vec<f64>> {
+    Ok(slopes_and_increments(x, y)?.2)
+}
+
 impl PchipInterpolator {
     /// Create a new PCHIP interpolator from matched x and y data.
     ///
     /// # Errors
-    /// Returns an error if `x.len() != y.len()` or `x.len() < 2`.
+    /// Returns an error if `x.len() != y.len()`, `x.len() < 2`, or values are non-finite.
     pub fn try_new(x: &[f64], y: &[f64]) -> anyhow::Result<Self> {
-        if x.len() != y.len() {
-            anyhow::bail!("x and y must have the same length");
-        }
-        let n = x.len();
-        if n < 2 {
-            anyhow::bail!("need at least 2 data points");
-        }
-
-        let mut h = Vec::with_capacity(n - 1);
-        let mut dk = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            let hi = x[i + 1] - x[i];
-            if hi <= 0.0 {
-                anyhow::bail!(
-                    "x values must be strictly increasing: x[{i}]={} >= x[{}]={}",
-                    x[i],
-                    i + 1,
-                    x[i + 1]
-                );
-            }
-            h.push(hi);
-            dk.push((y[i + 1] - y[i]) / hi);
-        }
-
-        // Compute derivatives at each point using Fritsch-Carlson method
-        let d = Self::compute_derivatives(&h, &dk, n);
-
-        // Convert to polynomial coefficients in Hermite form
-        // For each segment [x_i, x_{i+1}] of width h_i:
-        //   c1 = d[i] * h[i]
-        //   c2 = 3*dk[i] - 2*d[i] - d[i+1]  (scaled by h[i] in the Hermite basis)
-        //   c3 = d[i] + d[i+1] - 2*dk[i]
-        let m = n - 1;
+        let (h, dk, d) = slopes_and_increments(x, y)?;
+        let m = x.len() - 1;
         let mut c1 = Vec::with_capacity(m);
         let mut c2 = Vec::with_capacity(m);
         let mut c3 = Vec::with_capacity(m);

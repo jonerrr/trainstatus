@@ -1,4 +1,5 @@
 use super::{
+    archive::RetainedDictionary,
     identity::RunId,
     owner::OperationsOwner,
     types::{
@@ -42,10 +43,41 @@ pub struct RetainedGeometry {
 }
 
 /// All visits and observation anchors for eligible runs, materialized from one consistent owner read.
+#[derive(Default)]
 pub struct RetainedService {
     pub trips: Vec<TripRun>,
     pub stop_times: Vec<StopVisit>,
     pub anchors: HashMap<RunId, ObservationSample>,
+}
+
+#[derive(Clone, Copy)]
+pub enum HistoryProjection {
+    Passenger,
+    Trajectory,
+}
+
+/// Unsorted inputs accumulated across the hot snapshot, SSD archive and cold days.
+#[derive(Default)]
+pub struct HistoryWindow {
+    pub service: RetainedService,
+    pub gps: HashMap<RunId, GpsSample>,
+    pub dictionary: RetainedDictionary,
+}
+
+impl HistoryWindow {
+    pub fn extend_cold(&mut self, day: Self) {
+        self.service.trips.extend(day.service.trips);
+        self.service.stop_times.extend(day.service.stop_times);
+        self.service.anchors.extend(day.service.anchors);
+        self.gps.extend(day.gps);
+        // Prefer SSD descriptions, then the first cold day that supplied the ID.
+        for (id, color) in day.dictionary.routes {
+            self.dictionary.routes.entry(id).or_insert(color);
+        }
+        for (id, stop) in day.dictionary.stops {
+            self.dictionary.stops.entry(id).or_insert(stop);
+        }
+    }
 }
 
 /// Passenger inputs plus the geometry needed to render their trajectories.

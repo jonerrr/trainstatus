@@ -1,12 +1,13 @@
+use crate::geometry::{project_point_onto_line, project_wgs84_point_to_epsg};
 use crate::network::types::stop::{PlatformEdge, StopData};
 use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
 
 use super::super::builder::{
-    TrajectoryBuilder, collapse_backtracking_knots_with_stats, retain_anchor_consistent_knots,
+    collapse_backtracking_knots_with_stats, dedup_equal_time_knots, retain_anchor_consistent_knots,
 };
 use super::super::cache::PlatformMatch;
-use super::super::geometry::{ShapeGeometry, project_point_onto_line, project_wgs84_point_to_epsg};
+use super::super::geometry::ShapeGeometry;
 use super::super::types::{
     GeneratedKnots, KnotGenerationStats, TrajectoryKnot, TrajectoryStop, TripSnapshot,
 };
@@ -115,14 +116,25 @@ impl MtaSubwayBuilder {
                 Source::MtaSubway,
             );
         }
+        let now = trip.as_of.as_microsecond() as f64 / 1e6;
         let position = trip
             .positions
             .iter()
-            .find(|position| position.geom.is_some())?;
-        let geom = position.geom.as_ref()?;
-        let point = match &geom.0 {
-            geo::Geometry::Point(point) => point,
-            _ => return None,
+            .filter(|position| {
+                let age = now - position.updated_at.as_microsecond() as f64 / 1e6;
+                (0.0..=super::super::gps::MAX_AGE_S).contains(&age)
+                    && matches!(
+                        position.geom.as_ref().map(|g| &g.0),
+                        Some(geo::Geometry::Point(point))
+                            if point.x().is_finite()
+                                && point.y().is_finite()
+                                && point.x().abs() <= 180.0
+                                && point.y().abs() <= 90.0
+                    )
+            })
+            .max_by_key(|position| position.updated_at)?;
+        let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|g| &g.0) else {
+            return None;
         };
         let projected_point = project_wgs84_point_to_epsg(
             point,
@@ -135,17 +147,14 @@ impl MtaSubwayBuilder {
         )?;
 
         Some(TrajectoryKnot::new(
-            trip.as_of.as_second() as f64,
+            now,
             projected_s.clamp(0.0, trip.shape_length_m),
         ))
     }
 }
 
-impl TrajectoryBuilder for MtaSubwayBuilder {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-    fn generate_knots(
+impl MtaSubwayBuilder {
+    pub fn generate_knots(
         &self,
         trip: &TripSnapshot,
         shape_geom: &ShapeGeometry,
@@ -193,8 +202,8 @@ impl TrajectoryBuilder for MtaSubwayBuilder {
 
         all_knots.sort_by(|a, b| {
             a.t_event
-                .partial_cmp(&b.t_event)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.t_event)
+                .then(a.s_m.total_cmp(&b.s_m))
         });
 
         let mut stats = KnotGenerationStats::default();
@@ -206,13 +215,13 @@ impl TrajectoryBuilder for MtaSubwayBuilder {
             all_knots.push(anchor);
             all_knots.sort_by(|a, b| {
                 a.t_event
-                    .partial_cmp(&b.t_event)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&b.t_event)
+                    .then(a.s_m.total_cmp(&b.s_m))
             });
         }
 
-        let (knots, backtracking_knots_removed) =
-            collapse_backtracking_knots_with_stats(&all_knots);
+        let unique = dedup_equal_time_knots(all_knots);
+        let (knots, backtracking_knots_removed) = collapse_backtracking_knots_with_stats(&unique);
         stats.backtracking_knots_removed = backtracking_knots_removed;
 
         Ok(GeneratedKnots { knots, stats })

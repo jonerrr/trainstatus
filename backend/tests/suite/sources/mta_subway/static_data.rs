@@ -1,10 +1,9 @@
 use crate::support::contracts;
 use crate::support::fixture_root;
 use crate::support::mta_subway_dataset;
-use backend::fixtures;
-use backend::fixtures::FixtureKind;
 use backend::network::types::stop::{RouteStopData, StopType};
 use backend::source::Source;
+use fixtures::FixtureKind;
 
 #[test]
 fn static_fixture_normalizes_routes_stops_and_shapes() {

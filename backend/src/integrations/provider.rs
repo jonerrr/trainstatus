@@ -59,6 +59,10 @@ impl<'a> Input<'a> {
         Self { name, key: None }
     }
 
+    pub const fn label(&self) -> &'static str {
+        self.name
+    }
+
     pub const fn keyed(name: &'static str, key: &'a str) -> Self {
         Self {
             name,
@@ -216,6 +220,13 @@ impl Capture {
     pub fn record_body(&self, input: Input<'_>, body: &Bytes) {
         let index = self.start(input).expect("reserve capture slot");
         self.finish_body(index, body);
+    }
+
+    #[cfg(test)]
+    pub fn record_body_if_fits(&self, input: Input<'_>, body: &Bytes) {
+        if let Some(index) = self.start(input) {
+            self.finish_body(index, body);
+        }
     }
 
     fn finish_error(&self, index: usize, error: &reqwest::Error) {

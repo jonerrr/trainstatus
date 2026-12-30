@@ -23,7 +23,7 @@ pub struct Stop {
     pub routes: Vec<RouteStop>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 pub struct NearbyStop {
     pub stop_id: String,
     pub source: Source,

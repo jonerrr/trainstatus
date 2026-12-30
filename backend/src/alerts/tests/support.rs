@@ -81,6 +81,6 @@ pub fn install_bus_route(index: &NetworkIndex, route_id: &str) {
     index.publish_bundle(vec![NetworkRevision::from_dataset(&dataset)]);
 }
 
-pub fn manifest_generation(dir: &TestDir) -> u64 {
-    test_support::manifest_generation(&dir.alerts_root()).unwrap()
+pub fn manifest_generation(dir: &TestDir, source: Source) -> u64 {
+    test_support::manifest_generation(&dir.alerts_root(), source).unwrap()
 }

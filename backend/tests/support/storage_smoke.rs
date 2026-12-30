@@ -19,7 +19,6 @@ use backend::{
     api::dto::{shapes::ShapesResponse, trajectories::Trajectories},
     app::{LocalApplication, http_service},
     config::{DEFAULT_API_PREFIX, MapAssetsConfig, prefixed_path},
-    fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
     source::Source,
     sources::{
@@ -36,6 +35,7 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
+use fixtures::FixtureKind;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex,
         atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
@@ -177,6 +177,8 @@ struct WriterInbox {
     wake: Condvar,
 }
 
+const STATIC_QUEUE_HEADROOM: usize = 32;
+
 impl WriterQueue {
     /// Assign times under the same lock as queue admission so FIFO order is also time order.
     fn submit(&mut self, mut attempt: QueuedAttempt, now: Timestamp) -> (bool, bool) {
@@ -184,7 +186,12 @@ impl WriterQueue {
             return (false, false);
         }
         let state = &mut self.sources[attempt.source.index()];
-        if self.commands.len() >= MAX_QUEUE_EVENTS {
+        let limit = if attempt.static_activate.is_some() {
+            MAX_QUEUE_EVENTS + STATIC_QUEUE_HEADROOM
+        } else {
+            MAX_QUEUE_EVENTS
+        };
+        if self.commands.len() >= limit {
             state.record_drop(
                 attempt.record.kind,
                 attempt.capture.bytes(),
@@ -212,6 +219,22 @@ struct ActiveRuntime {
     session_id: Uuid,
     inbox: Arc<WriterInbox>,
     telemetry: Arc<CaptureTelemetry>,
+    writer_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Drop for ActiveRuntime {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.inbox.queue.lock().unwrap();
+            queue.open = false;
+            self.inbox.wake.notify_all();
+        }
+        if let Some(handle) = self.writer_handle.get_mut().unwrap().take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -338,17 +361,31 @@ impl CaptureRuntime {
             session_id,
             inbox: inbox.clone(),
             telemetry: telemetry.clone(),
+            writer_handle: Mutex::new(None),
         });
-        let writer_active = Arc::downgrade(&active);
         let writer_telemetry = telemetry.clone();
         let spawned = thread::Builder::new()
             .name("capture-writer".into())
             .spawn(move || {
+                let mut static_worker = match StaticStagerWorker::start(&spool, inbox.clone()) {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        disable_writer(
+                            &writer_telemetry,
+                            &inbox,
+                            CaptureStateReason::WriterFault,
+                            &error,
+                        );
+                        drop(spool);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                };
                 if let Err(error) = writer_loop(
                     &mut spool,
                     inbox.clone(),
-                    writer_active,
                     &writer_telemetry,
+                    &mut static_worker,
                     session_id,
                 ) {
                     let budget_exhausted = error.is::<BudgetExhausted>()
@@ -361,25 +398,15 @@ impl CaptureRuntime {
                     } else {
                         CaptureStateReason::WriterFault
                     };
-                    writer_telemetry.set_disabled(reason);
-                    {
-                        let mut queue = inbox.queue.lock().unwrap();
-                        queue.open = false;
-                        queue.commands.clear();
-                        queue.static_ready.clear();
-                    }
-                    tracing::error!(
-                        name: "trainstatus.capture.disabled",
-                        reason = reason.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "capture writer stopped after error; production ingestion continues"
-                    );
+                    disable_writer(&writer_telemetry, &inbox, reason, &error);
                 }
+                static_worker.join();
                 drop(spool);
                 let _ = done_tx.send(());
             });
         match spawned {
-            Ok(_) => {
+            Ok(handle) => {
+                *active.writer_handle.lock().unwrap() = Some(handle);
                 tracing::info!(
                     name: "trainstatus.capture.started",
                     mode = mode.as_str(),
@@ -510,9 +537,9 @@ impl CaptureRuntime {
             }
         };
         if !sent {
-            return false;
+            return !self.telemetry.is_active();
         }
-        rx.await.unwrap_or(false)
+        rx.await.unwrap_or(true)
     }
 
     pub async fn shutdown(&self, timeout: Duration) {
@@ -641,6 +668,12 @@ impl Attempt {
                 match capture.finish() {
                     Ok(responses) => Arc::new(responses),
                     Err(bytes) => {
+                        if record.mode == CaptureMode::Failures
+                            && matches!(outcome, AttemptOutcome::Success | AttemptOutcome::Empty)
+                            && static_activate.is_none()
+                        {
+                            return None;
+                        }
                         active.inbox.queue.lock().unwrap().sources[source.index()].record_drop(
                             record.kind,
                             bytes,
@@ -718,7 +751,10 @@ impl StaticStagerWorker {
             .name("capture-static".into())
             .spawn(move || {
                 for StaticJob { attempt } in receiver {
-                    let digest = stager.stage_static(attempt.source, &attempt.capture.responses);
+                    let digest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stager.stage_static(attempt.source, &attempt.capture.responses)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("capture static stager panicked")));
                     let mut queue = inbox.queue.lock().unwrap();
                     queue
                         .static_ready
@@ -754,14 +790,34 @@ impl Drop for StaticStagerWorker {
     }
 }
 
+fn disable_writer(
+    telemetry: &CaptureTelemetry,
+    inbox: &WriterInbox,
+    reason: CaptureStateReason,
+    error: &anyhow::Error,
+) {
+    telemetry.set_disabled(reason);
+    {
+        let mut queue = inbox.queue.lock().unwrap();
+        queue.open = false;
+        queue.commands.clear();
+        queue.static_ready.clear();
+    }
+    tracing::error!(
+        name: "trainstatus.capture.disabled",
+        reason = reason.as_str(),
+        error = %format_args!("{error:#}"),
+        "capture writer stopped after error; production ingestion continues"
+    );
+}
+
 fn writer_loop(
     spool: &mut Spool,
     inbox: Arc<WriterInbox>,
-    active: Weak<ActiveRuntime>,
     telemetry: &CaptureTelemetry,
+    static_worker: &mut StaticStagerWorker,
     session_id: Uuid,
 ) -> anyhow::Result<()> {
-    let mut static_worker = StaticStagerWorker::start(spool, inbox.clone())?;
     let mut pending_static = [0usize; Source::ALL.len()];
     let mut held: [VecDeque<WriterCommand>; Source::ALL.len()] =
         std::array::from_fn(|_| VecDeque::new());
@@ -827,7 +883,7 @@ fn writer_loop(
                     dispatch_command(
                         spool,
                         telemetry,
-                        &static_worker,
+                        static_worker,
                         &mut pending_static,
                         command,
                     )?;
@@ -837,12 +893,46 @@ fn writer_loop(
             NextItem::Command(command) => {
                 let source = command_source(&command);
                 if pending_static[source.index()] > 0 {
-                    held[source.index()].push_back(command);
+                    let should_drop = held[source.index()].len() >= MAX_QUEUE_EVENTS
+                        && matches!(
+                            &command,
+                            WriterCommand::Attempt(attempt) if attempt.static_activate.is_none()
+                        );
+                    if should_drop {
+                        if let WriterCommand::Attempt(attempt) = command {
+                            let bytes = attempt.capture.bytes();
+                            let mut queue = inbox.queue.lock().unwrap();
+                            let state = &mut queue.sources[source.index()];
+                            if let Some((_, gap)) = attempt.gap {
+                                match &mut state.gap {
+                                    Some(entry) => {
+                                        if entry.kind != gap.kind {
+                                            entry.kind = None;
+                                        }
+                                        entry.dropped_events += gap.dropped_events;
+                                        entry.dropped_bytes += gap.dropped_bytes;
+                                    }
+                                    None => state.gap = Some(gap),
+                                }
+                            }
+                            state.record_drop(attempt.record.kind, bytes, GapReason::QueueOverflow);
+                            drop(queue);
+                            if let Some(metrics) = crate::telemetry::metrics::metrics() {
+                                metrics.record_capture_drop(
+                                    source,
+                                    GapReason::QueueOverflow,
+                                    bytes,
+                                );
+                            }
+                        }
+                    } else {
+                        held[source.index()].push_back(command);
+                    }
                 } else {
                     dispatch_command(
                         spool,
                         telemetry,
-                        &static_worker,
+                        static_worker,
                         &mut pending_static,
                         command,
                     )?;
@@ -854,12 +944,9 @@ fn writer_loop(
     }
 
     static_worker.join();
-    // A graceful shutdown can drain a final gap even if no further attempt arrived.
-    let Some(active) = active.upgrade() else {
-        return spool.flush_and_close_fast();
-    };
+    // A graceful shutdown (or final runtime drop) drains any pending gap and closes the session.
     let gaps = {
-        let mut queue = active.inbox.queue.lock().unwrap();
+        let mut queue = inbox.queue.lock().unwrap();
         Source::ALL.map(|source| queue.sources[source.index()].gap.take())
     };
     let now = Timestamp::now();

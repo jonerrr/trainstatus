@@ -4,11 +4,9 @@ use super::support::TempStore;
 use crate::{
     network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision},
     operations::{
-        active::{
-            AcceptedPoll, ActiveState, PreparedPoll, apply_accepted, apply_prepared, prepare_poll,
-        },
         identity::{RunId, RunRef},
-        native_state::SourceState,
+        native_poll::{AcceptedPoll, PreparedPoll, apply_accepted, apply_prepared, prepare_poll},
+        native_state::ActiveState,
         types::{
             position::{
                 NjtBusPositionData, NjtBusSampleData, OccupancyStatus, PositionData, SampleData,
@@ -56,7 +54,7 @@ impl Replay {
             &self.revision,
             &Default::default(),
             &self.assets,
-            &Default::default(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         let mut bytes = Vec::new();
@@ -137,9 +135,9 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     let mut recovered = context.active(Source::NjtBus);
     for frame in replay.frames {
         let frame: AcceptedPoll = ciborium::de::from_reader(frame.as_slice()).unwrap();
-        apply_accepted(&mut recovered, &frame, &[]).unwrap();
+        apply_accepted(&mut recovered, frame, &[]).unwrap();
     }
-    let SourceState::NjtBus(state) = &recovered.state else {
+    let ActiveState::NjtBus(state) = &recovered else {
         panic!("expected NJT bus state");
     };
     let series = &state.samples[&id];
@@ -148,7 +146,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
         .collect();
     expected.push(late_at);
     expected.sort_unstable();
-    let all = recovered.sample_store.all(series).unwrap();
+    let all = recovered.sample_store().all(series).unwrap();
     assert_eq!(
         all.iter()
             .map(|sample| sample.observed_at)
@@ -170,7 +168,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     );
 
     let late = recovered
-        .sample_store
+        .sample_store()
         .latest_anchor(series, late_at)
         .unwrap()
         .unwrap();
@@ -178,7 +176,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     assert_eq!(late.point, late_point);
     assert_eq!(
         recovered
-            .sample_store
+            .sample_store()
             .latest_anchor(series, late_at - SignedDuration::from_micros(1))
             .unwrap()
             .unwrap()
@@ -187,7 +185,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     );
     assert_eq!(
         recovered
-            .sample_store
+            .sample_store()
             .latest_anchor(series, at + SignedDuration::from_secs(400))
             .unwrap()
             .unwrap()
@@ -196,7 +194,7 @@ fn sealed_history_preserves_late_fixes_first_coordinates_and_future_exclusion_on
     );
     assert!(
         recovered
-            .sample_store
+            .sample_store()
             .latest_anchor(series, at - SignedDuration::from_micros(1))
             .unwrap()
             .is_none()

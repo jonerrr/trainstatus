@@ -1,5 +1,4 @@
 use backend::{
-    fixtures::workload::{Workload, decode_static},
     integrations::provider::{CapturedResponse, ResponseOutcome},
     recording::{
         format::{AttemptOutcome, PayloadRef, Record, StreamKind},
@@ -7,6 +6,7 @@ use backend::{
     },
     source::Source,
 };
+use fixtures::workload::{Workload, decode_static};
 use jiff::Timestamp;
 use uuid::Uuid;
 

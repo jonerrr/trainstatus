@@ -1,10 +1,6 @@
 use std::{fs, path::Path};
 
 use backend::{
-    fixtures::{
-        failures,
-        replay::{self, Options},
-    },
     integrations::provider::{CapturedResponse, ResponseOutcome},
     recording::{
         format::{AttemptOutcome, AttemptRecord, FailureStage, PayloadRef, Record, StreamKind},
@@ -13,6 +9,10 @@ use backend::{
     source::Source,
     storage::store::Storage,
     utils::clock::Clock,
+};
+use fixtures::{
+    failures,
+    replay::{self, Options},
 };
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
@@ -586,4 +586,70 @@ async fn replay_keeps_new_catalog_while_deriving_trajectories_for_an_older_pinne
         .unwrap()
         .expect("live trajectory snapshot must be derived during replay");
     assert!(!snap.trips.is_empty());
+}
+
+#[test]
+fn list_failures_and_extract_reject_missing_spool_root() {
+    let ctx = TestContext::new();
+    let empty = ctx.path().join("not-a-spool");
+    fs::create_dir(&empty).unwrap();
+    assert!(failures::list_failures(&empty, &[Source::MtaSubway], None, None).is_err());
+    assert!(
+        failures::extract_event(&empty, Uuid::now_v7(), &ctx.path().join("out"), None).is_err()
+    );
+}
+
+#[test]
+fn extract_event_does_not_double_count_retry_chain_in_warmup_events() {
+    let ctx = TestContext::new();
+    let spool = ctx.path().join("retry-warmup-spool");
+    let source = Source::MtaSubway;
+    let session = Uuid::now_v7();
+    let t0 = base_time();
+    let mut writer = Spool::open(&spool, 64 * 1024 * 1024).unwrap();
+    let parent_id = Uuid::now_v7();
+    let child_id = Uuid::now_v7();
+    let unrelated_id = Uuid::now_v7();
+
+    for (id, offset, retry_of) in [
+        (unrelated_id, -20, None),
+        (parent_id, -10, None),
+        (child_id, 0, Some(parent_id)),
+    ] {
+        let at = t0 + SignedDuration::from_secs(offset);
+        writer
+            .append(
+                source,
+                Record::Attempt(AttemptRecord {
+                    event_id: id,
+                    session_id: session,
+                    mode: backend::recording::policy::CaptureMode::All,
+                    kind: StreamKind::Realtime,
+                    started_at: at,
+                    completed_at: at,
+                    captured_at: at,
+                    outcome: AttemptOutcome::Failed,
+                    failure_stage: Some(FailureStage::Fetch),
+                    failed_input: Some("trips".into()),
+                    static_revision_id: None,
+                    static_binding: None,
+                    baseline_missing: false,
+                    retry_of,
+                    payload: PayloadRef::Inline(vec![]),
+                }),
+            )
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let out = ctx.path().join("extracted-retry");
+    let case = failures::extract_event(
+        &spool,
+        child_id,
+        &out,
+        Some(t0 - SignedDuration::from_secs(30)),
+    )
+    .unwrap();
+    assert_eq!(case.retry_chain, vec![parent_id, child_id]);
+    assert_eq!(case.warmup_events, 1);
 }

@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr};
 
 use anyhow::{Context, Result};
-use backend::fixtures::{self, daily, failures, replay};
 use backend::recording::{coverage::Coverage, format::SPOOL_VERSION_DIR, spool};
 use backend::source::Source;
+use fixtures::{self, daily, failures, replay};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]

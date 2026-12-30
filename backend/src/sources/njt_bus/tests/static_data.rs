@@ -4,6 +4,7 @@ use gtfs_structures::{
     DirectionType::{Inbound, Outbound},
     Gtfs, LocationType, Stop as GtfsStop,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
 fn make_stop(id: &str, code: &str, location_type: LocationType, parent: Option<&str>) -> GtfsStop {

@@ -1,10 +1,9 @@
 use super::types::{
-    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
-    AlertTranslation, MtaAlert, MtaAlertData,
+    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertId,
+    AlertSection, AlertTranslation, MtaAlert, MtaAlertData,
 };
 use crate::feed::{Alert, FeedMessage};
 use crate::integrations::provider::Inputs;
-use crate::operations::identity::AlertId;
 use crate::source::Source;
 use crate::utils::clock::Clock;
 use jiff::Timestamp;
@@ -41,10 +40,21 @@ pub fn active_periods(alert: &Alert) -> Vec<ActivePeriod> {
         .active_period
         .iter()
         .filter_map(|period| {
-            let start = Timestamp::from_second(period.start? as i64).ok()?;
-            let end = period
-                .end
-                .and_then(|end| Timestamp::from_second(end as i64).ok());
+            let start = i64::try_from(period.start?)
+                .ok()
+                .and_then(|s| Timestamp::from_second(s).ok())?;
+            let end = match period.end {
+                Some(raw_end) => {
+                    let end = i64::try_from(raw_end)
+                        .ok()
+                        .and_then(|s| Timestamp::from_second(s).ok())?;
+                    if end < start {
+                        return None;
+                    }
+                    Some(end)
+                }
+                None => None,
+            };
             Some(ActivePeriod {
                 start_time: start,
                 end_time: end,
@@ -61,11 +71,16 @@ pub fn mta_alert<T: GtfsAlertSource>(
     at: Timestamp,
 ) -> Option<MtaAlert> {
     let mercury = alert.mercury_alert.as_ref()?;
-    let created_at = Timestamp::from_second(mercury.created_at as i64).ok()?;
-    let updated_at = Timestamp::from_second(mercury.updated_at as i64).ok()?;
+    let created_at = i64::try_from(mercury.created_at)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())?;
+    let updated_at = i64::try_from(mercury.updated_at)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())?;
     Some(MtaAlert {
         data: MtaAlertData {
-            display_before_active: mercury.display_before_active.unwrap_or(0) as i32,
+            display_before_active: i32::try_from(mercury.display_before_active.unwrap_or(0))
+                .unwrap_or(i32::MAX),
             alert_type: mercury.alert_type.clone(),
             clone_id: mercury.clone_id.clone(),
         },
@@ -144,6 +159,7 @@ pub async fn collect<T: GtfsAlertSource>(
         return Ok(None);
     }
 
+    let at = clock.now();
     let mut processed = Vec::new();
 
     for feed in feeds {
@@ -153,7 +169,7 @@ pub async fn collect<T: GtfsAlertSource>(
             };
 
             // Process the alert using the adapter
-            let Some(parsed_alert) = adapter.process_alert(entity.id, alert, clock.now()) else {
+            let Some(parsed_alert) = adapter.process_alert(entity.id, alert, at) else {
                 continue;
             };
 

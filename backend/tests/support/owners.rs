@@ -20,8 +20,13 @@ pub fn test_owners(storage: Storage, clock: Clock) -> TestOwners {
     let index = NetworkIndex::new();
     let live_snapshots = LiveSnapshots::default();
     let catalog = CatalogReader::new(index.clone());
-    let network =
-        Network::new(storage.clone(), index.clone(), clock.clone()).expect("network owner");
+    let network = Network::new(
+        storage.clone(),
+        index.clone(),
+        clock.clone(),
+        backend::api::dto::catalog::encode,
+    )
+    .expect("network owner");
     let ingestor = OperationsIngestor::new(
         storage.clone(),
         live_snapshots.clone(),

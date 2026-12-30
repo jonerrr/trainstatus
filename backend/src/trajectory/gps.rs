@@ -1,11 +1,11 @@
 //! GPS observations supply present position and velocity estimates before continuity reconciliation.
 use super::{
-    geometry::{
-        ShapeGeometry, project_point_wgs84_to_epsg, projection_candidates, wgs84_to_epsg_projectors,
-    },
-    interpolation::{PchipMethod, bounded_prediction_motion, evaluate_motion},
+    builder::dedup_equal_time_knots,
+    geometry::{ShapeGeometry, projection_candidates},
+    interpolation::{bounded_prediction_motion, evaluate_motion},
     types::{GpsFix, TrajectoryKnot, TripSnapshot},
 };
+use crate::geometry::{project_point_wgs84_to_epsg, with_wgs84_projectors};
 use crate::operations::types::position::VehicleObservation;
 use crate::source::Source;
 
@@ -21,78 +21,114 @@ pub struct AcceptedFix {
     pub vehicle_id: String,
 }
 
+/// Precomputed live GPS fix state shared between bus knot generation and GPS compensation.
+pub struct LiveFixContext {
+    pub fixes: Vec<AcceptedFix>,
+    pub anchor: Option<TrajectoryKnot>,
+    pub ceiling: Option<f64>,
+}
+
+pub fn live_fix_context(
+    trip: &TripSnapshot,
+    geometry: &ShapeGeometry,
+    source: Source,
+) -> LiveFixContext {
+    if trip.recorded_anchor.is_some() {
+        let anchor = super::builder::recorded_anchor_knot(trip, geometry, source);
+        let ceiling = anchor.and_then(|knot| next_stop_ceiling(trip, knot));
+        return LiveFixContext {
+            fixes: Vec::new(),
+            anchor,
+            ceiling,
+        };
+    }
+    let fixes = accepted_fixes(trip, geometry, source);
+    let now = trip.as_of.as_microsecond() as f64 / 1e6;
+    let anchor = fixes
+        .last()
+        .filter(|p| now - p.knot.t_event <= MAX_AGE_S)
+        .map(|p| p.knot);
+    let ceiling = anchor.and_then(|knot| next_stop_ceiling(trip, knot));
+    LiveFixContext {
+        fixes,
+        anchor,
+        ceiling,
+    }
+}
+
 pub fn accepted_fixes(
     trip: &TripSnapshot,
     geometry: &ShapeGeometry,
     source: Source,
 ) -> Vec<AcceptedFix> {
-    let Some((proj_wgs84, proj_target)) = wgs84_to_epsg_projectors(6538) else {
-        return Vec::new();
-    };
-    let now = trip.as_of.as_microsecond() as f64 / 1e6;
-    let mut reports: Vec<&VehicleObservation> = trip
-        .positions
-        .iter()
-        .filter(|p| p.data.source() == source && p.geom.is_some())
-        .collect();
-    reports.sort_by_key(|p| p.updated_at);
-    reports.dedup_by_key(|p| p.updated_at);
-    let mut accepted: Vec<AcceptedFix> = Vec::new();
-    for report in reports {
-        let time = report.updated_at.as_microsecond() as f64 / 1e6;
-        if !(0.0..=HISTORY_AGE_S).contains(&(now - time)) {
-            continue;
-        }
-        let Some(geo::Geometry::Point(point)) = report.geom.as_ref().map(|g| &g.0) else {
-            continue;
-        };
-        if !point.x().is_finite()
-            || !point.y().is_finite()
-            || point.x().abs() > 180.0
-            || point.y().abs() > 90.0
-        {
-            continue;
-        }
-        let Some(point) = project_point_wgs84_to_epsg(point, &proj_wgs84, &proj_target) else {
-            continue;
-        };
-        let mut candidates = projection_candidates(&point, geometry);
-        let prev_same_vehicle_s = accepted
-            .last()
-            .filter(|p| p.vehicle_id == report.vehicle_id)
-            .map(|prev| {
-                let dt = time - prev.knot.t_event;
-                candidates.retain(|c| {
-                    c.0 + 5.0 >= prev.knot.s_m && c.0 - prev.knot.s_m <= MAX_SPEED_MPS * dt + 30.0
-                });
-                prev.knot.s_m
-            });
-        // Use an unambiguous, time-consistent visit occurrence to exclude other
-        // loop branches. Never use the first matching stop ID as an occurrence.
-        if candidates.len() > 1 {
-            let upcoming: Vec<_> = trip
-                .stops
-                .iter()
-                .filter(|s| {
-                    Some(s.stop_id.as_str()) == report.stop_id.as_deref()
-                        && s.departure_unix >= time
-                })
-                .collect();
-            if upcoming.len() == 1 {
-                let ceiling = upcoming[0].stop_distance_m;
-                candidates.retain(|c| c.0 <= ceiling + 5.0);
+    with_wgs84_projectors(6538, |proj_wgs84, proj_target| {
+        let now = trip.as_of.as_microsecond() as f64 / 1e6;
+        let mut reports: Vec<&VehicleObservation> = trip
+            .positions
+            .iter()
+            .filter(|p| p.data.source() == source && p.geom.is_some())
+            .collect();
+        reports.sort_by_key(|p| p.updated_at);
+        reports.dedup_by_key(|p| p.updated_at);
+        let mut accepted: Vec<AcceptedFix> = Vec::new();
+        for report in reports {
+            let time = report.updated_at.as_microsecond() as f64 / 1e6;
+            if !(0.0..=HISTORY_AGE_S).contains(&(now - time)) {
+                continue;
             }
+            let Some(geo::Geometry::Point(point)) = report.geom.as_ref().map(|g| &g.0) else {
+                continue;
+            };
+            if !point.x().is_finite()
+                || !point.y().is_finite()
+                || point.x().abs() > 180.0
+                || point.y().abs() > 90.0
+            {
+                continue;
+            }
+            let Some(point) = project_point_wgs84_to_epsg(point, proj_wgs84, proj_target) else {
+                continue;
+            };
+            let mut candidates = projection_candidates(&point, geometry);
+            let prev_same_vehicle_s = accepted
+                .last()
+                .filter(|p| p.vehicle_id == report.vehicle_id)
+                .map(|prev| {
+                    let dt = time - prev.knot.t_event;
+                    candidates.retain(|c| {
+                        c.0 + 5.0 >= prev.knot.s_m
+                            && c.0 - prev.knot.s_m <= MAX_SPEED_MPS * dt + 30.0
+                    });
+                    prev.knot.s_m
+                });
+            // Use an unambiguous, time-consistent visit occurrence to exclude other
+            // loop branches. Never use the first matching stop ID as an occurrence.
+            if candidates.len() > 1 {
+                let upcoming: Vec<_> = trip
+                    .stops
+                    .iter()
+                    .filter(|s| {
+                        Some(s.stop_id.as_str()) == report.stop_id.as_deref()
+                            && s.departure_unix >= time
+                    })
+                    .collect();
+                if upcoming.len() == 1 {
+                    let ceiling = upcoming[0].stop_distance_m;
+                    candidates.retain(|c| c.0 <= ceiling + 5.0);
+                }
+            }
+            let Some(distance) = resolve_candidates(trip, candidates, time) else {
+                continue;
+            };
+            let distance = prev_same_vehicle_s.map_or(distance, |prev_s| distance.max(prev_s));
+            accepted.push(AcceptedFix {
+                knot: TrajectoryKnot::new(time, distance),
+                vehicle_id: report.vehicle_id.clone(),
+            });
         }
-        let Some(distance) = resolve_candidates(trip, candidates, time) else {
-            continue;
-        };
-        let distance = prev_same_vehicle_s.map_or(distance, |prev_s| distance.max(prev_s));
-        accepted.push(AcceptedFix {
-            knot: TrajectoryKnot::new(time, distance),
-            vehicle_id: report.vehicle_id.clone(),
-        });
-    }
-    accepted
+        accepted
+    })
+    .unwrap_or_default()
 }
 
 pub fn anchor(
@@ -142,15 +178,21 @@ pub fn compensate(
     source: Source,
     knots: &mut Vec<TrajectoryKnot>,
     previous: Option<&super::types::Trajectory>,
+    precomputed: Option<&LiveFixContext>,
 ) -> Option<GpsFix> {
     if trip.recorded_anchor.is_some() {
         return None;
     }
-    let fixes = accepted_fixes(trip, geometry, source);
-    let fix = fixes
-        .last()
-        .filter(|p| trip.as_of.as_microsecond() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)?;
+    let owned_fixes;
+    let (fixes, precomputed_ceiling) = match precomputed {
+        Some(ctx) => (ctx.fixes.as_slice(), Some(ctx.ceiling)),
+        None => {
+            owned_fixes = accepted_fixes(trip, geometry, source);
+            (owned_fixes.as_slice(), None)
+        }
+    };
     let now = trip.as_of.as_microsecond() as f64 / 1e6;
+    let fix = fixes.last().filter(|p| now - p.knot.t_event <= MAX_AGE_S)?;
     let accepted_at = previous
         .and_then(|p| p.gps_fix.as_ref())
         .filter(|f| f.observed_at == fix.knot.t_event && f.vehicle_id == fix.vehicle_id)
@@ -178,7 +220,7 @@ pub fn compensate(
                         - decaying * decaying / (2.0 * (horizon - cruise))))
                     .min(budget)
             };
-            let ceiling = next_stop_ceiling(trip, fix.knot);
+            let ceiling = precomputed_ceiling.unwrap_or_else(|| next_stop_ceiling(trip, fix.knot));
             // Supported predictions may stop extrapolation sooner, but an old
             // report behind a newer GPS fix cannot pull the estimate backwards.
             let dwell_ceiling = trip
@@ -246,9 +288,9 @@ pub fn compensate(
                 .total_cmp(&b.t_event)
                 .then(a.s_m.total_cmp(&b.s_m))
         });
-        knots.dedup_by(|a, b| a.t_event == b.t_event);
-        let motion =
-            bounded_prediction_motion(&PchipMethod, knots, MAX_SPEED_MPS, Some(now)).ok()?;
+        let deduped = dedup_equal_time_knots(std::mem::take(knots));
+        *knots = deduped;
+        let motion = bounded_prediction_motion(knots, MAX_SPEED_MPS, Some(now)).ok()?;
         let horizon = fix.knot.t_event + EXTRAPOLATION_S;
         let end = evaluate_motion(&motion, horizon)
             .s_m

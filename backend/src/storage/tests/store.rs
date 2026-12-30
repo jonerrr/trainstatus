@@ -39,8 +39,8 @@ fn reopen_removes_only_recognized_abandoned_publications() {
         "operations/mta_bus/checkpoint/.manifest.trst.12-2.part".into(),
         "operations/mta_bus/checkpoint/generations/3/.global.trst.12-3.part".into(),
         "operations/mta_bus/archive/.manifest.trst.12-4.part".into(),
-        format!("alerts/records/.{hash}.trsb.12-5.part"),
-        "alerts/.manifest.cbor.zst.12-6.part".into(),
+        format!("alerts/mta_bus/blocks/.{hash}.trsb.12-5.part"),
+        "alerts/mta_bus/.manifest.trst.12-6.part".into(),
         "network/.current.trst.12-10.part".into(),
         format!("network/blobs/.{hash}.trst.12-11.part"),
         format!("network/shapes/mta_bus/.{hash}.trsb.12-12.part"),
@@ -66,7 +66,7 @@ fn reopen_removes_only_recognized_abandoned_publications() {
         "network/other/.current.trst.12-1.part".into(),
         "other/.journal.12-1.part".into(),
         "native/mta_bus/not-a-date/.manifest.trst.12-20.part".into(),
-        "alerts/manifest.cbor.zst".into(),
+        "alerts/mta_bus/manifest.trst".into(),
     ];
     for path in &preserved {
         let path = root.path().join(path);
@@ -76,7 +76,7 @@ fn reopen_removes_only_recognized_abandoned_publications() {
     let outside_temp = external.path().join(".journal.12-1.part");
     fs::write(&outside_temp, b"outside").unwrap();
     symlink(external.path(), root.path().join("operations/njt_bus")).unwrap();
-    let link = root.path().join("alerts/.manifest.cbor.zst.12-20.part");
+    let link = root.path().join("alerts/mta_bus/.manifest.trst.12-20.part");
     symlink(&outside_temp, &link).unwrap();
     drop(storage);
 
@@ -95,8 +95,9 @@ fn reopen_removes_only_recognized_abandoned_publications() {
 fn rejected_second_open_preserves_active_publication() {
     let root = TempDir::new();
     let storage = Storage::open(root.path()).unwrap();
-    let dir = storage.directory("alerts").unwrap();
-    let temp = dir.join(".manifest.cbor.zst.123-4.part");
+    let dir = storage.directory("alerts").unwrap().join("mta_bus");
+    fs::create_dir_all(&dir).unwrap();
+    let temp = dir.join(".manifest.trst.123-4.part");
     std::fs::write(&temp, b"active").unwrap();
 
     assert!(Storage::open(root.path()).is_err());

@@ -1,11 +1,10 @@
 use jiff::Timestamp;
 
 use super::super::{
-    builders::{mta_subway::MtaSubwayBuilder, njt_bus::NjtBusBuilder},
     calculator::compute_trajectory,
     continuity::ContinuityDiscardReason,
     geometry::build_shape_geometry,
-    interpolation::{PchipMethod, evaluate_motion},
+    interpolation::evaluate_motion,
     types::{TrajectoryConfig, TrajectoryStop, TripSnapshot},
 };
 use crate::{
@@ -108,11 +107,10 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
             })
             .collect();
         let computed = compute_trajectory(
-            &MtaSubwayBuilder,
+            Source::MtaSubway,
             &trip,
             previous.as_ref(),
             &geometry,
-            &PchipMethod,
             &TrajectoryConfig::for_source(Source::MtaSubway),
         )
         .unwrap();
@@ -181,11 +179,10 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
             })
             .collect();
         let computed = compute_trajectory(
-            &NjtBusBuilder,
+            Source::NjtBus,
             &trip,
             previous.as_ref(),
             &geometry,
-            &PchipMethod,
             &TrajectoryConfig::for_source(Source::NjtBus),
         )
         .unwrap();

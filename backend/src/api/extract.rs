@@ -7,19 +7,20 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
+use crate::operations::identity::RunId;
 use crate::source::Source;
 
 /// Returns `true` if the client's `If-None-Match` header matches the stored ETag hash.
 /// Uses weak comparison, so validators weakened by intermediaries still match.
 pub fn etag_matches(request_headers: &HeaderMap, etag_hash: &str) -> bool {
-    let quoted = format!("\"{}\"", etag_hash);
+    let quoted = format!("\"{etag_hash}\"");
     request_headers
         .get_all(http::header::IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .any(|tag| tag == "*" || tag.trim_start_matches("W/") == quoted)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == quoted)
 }
 
 pub fn etag_json_response(
@@ -28,13 +29,15 @@ pub fn etag_json_response(
     etag_hash: &str,
     cache_control: &'static str,
 ) -> Response {
-    let quoted_etag = format!("\"{}\"", etag_hash);
+    // Emit weak validators because responses pass through CompressionLayer (RFC 9110).
+    let weak_etag = format!("W/\"{etag_hash}\"");
     if etag_matches(request_headers, etag_hash) {
         return (
             StatusCode::NOT_MODIFIED,
             [
-                (header::ETAG, quoted_etag.as_str()),
+                (header::ETAG, weak_etag.as_str()),
                 (header::CACHE_CONTROL, cache_control),
+                (header::VARY, "Accept-Encoding"),
             ],
         )
             .into_response();
@@ -42,7 +45,7 @@ pub fn etag_json_response(
     (
         [
             (header::CONTENT_TYPE, "application/json"),
-            (header::ETAG, quoted_etag.as_str()),
+            (header::ETAG, weak_etag.as_str()),
             (header::CACHE_CONTROL, cache_control),
         ],
         body,
@@ -50,8 +53,8 @@ pub fn etag_json_response(
         .into_response()
 }
 
-pub fn historical_json_response(at: Timestamp, body: Bytes) -> Response {
-    let cache_control = if at <= Timestamp::now() - SignedDuration::from_hours(6) {
+pub fn historical_json_response(at: Timestamp, now: Timestamp, body: Bytes) -> Response {
+    let cache_control = if at <= now - SignedDuration::from_hours(6) {
         "public, max-age=3600"
     } else {
         "no-store"
@@ -96,6 +99,27 @@ where
     }
 }
 
+/// Validated `{source}/{run_id}` path segments: records `trainstatus.source` before validating `run_id`.
+pub struct SourceRunPath(pub Source, pub RunId);
+
+impl<S> FromRequestParts<S> for SourceRunPath
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path((source, raw_run_id)) = Path::<(Source, String)>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        tracing::Span::current().record("trainstatus.source", source.as_str());
+        let run_id = raw_run_id
+            .parse::<RunId>()
+            .map_err(|_| bad_request("run_id must be a 64-character hex RunId"))?;
+        Ok(Self(source, run_id))
+    }
+}
+
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TimeQuery {
@@ -105,7 +129,7 @@ pub struct TimeQuery {
     pub at: Option<Timestamp>,
 }
 
-fn historical_time<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+pub fn historical_time<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::{TestContext, TestOwners, local_application};
 use backend::{
     AppState, network::catalog::CatalogReader, operations::service::Operations,
-    storage::store::Storage, trajectory::service::TrajectoryService,
+    storage::store::Storage, trajectory::service::TrajectoryService, utils::clock::Clock,
 };
 
 pub fn app_state(storage: Storage) -> AppState {
@@ -35,8 +35,9 @@ pub fn app_state_from_owners(stores: TestOwners) -> AppState {
             backend::api::dto::service::ENCODER,
         ),
         alerts: stores.alerts.clone(),
-        trajectories: TrajectoryService::open(history, &stores.storage).unwrap(),
+        trajectories: TrajectoryService::open(history, &stores.storage, Clock::System).unwrap(),
         map_assets: backend::config::MapAssetsConfig::default(),
+        clock: Clock::System,
         history_budget: Arc::new(tokio::sync::Semaphore::new(2)),
         history_admission: Arc::new(tokio::sync::Semaphore::new(8)),
     }

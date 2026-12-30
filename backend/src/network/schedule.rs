@@ -75,23 +75,23 @@ pub fn merge_schedules_on_import(
     imported: &[ScheduledTrip],
     imported_at: Timestamp,
 ) -> Vec<ScheduledTripRecord> {
+    if imported.is_empty() {
+        return Vec::new();
+    }
     let expires_at = imported_at + SCHEDULE_RETENTION;
     let service_dates: HashSet<_> = imported.iter().map(|trip| trip.start_date).collect();
     let mut schedules: Vec<_> = existing
         .iter()
-        .filter(|entry| entry.expires_at > imported_at)
+        .filter(|entry| {
+            entry.expires_at > imported_at && !service_dates.contains(&entry.trip.start_date)
+        })
         .cloned()
         .collect();
-    if imported.is_empty() {
-        schedules.clear();
-    } else {
-        schedules.retain(|entry| !service_dates.contains(&entry.trip.start_date));
-        schedules.extend(
-            imported
-                .iter()
-                .cloned()
-                .map(|trip| ScheduledTripRecord { trip, expires_at }),
-        );
-    }
+    schedules.extend(
+        imported
+            .iter()
+            .cloned()
+            .map(|trip| ScheduledTripRecord { trip, expires_at }),
+    );
     schedules
 }

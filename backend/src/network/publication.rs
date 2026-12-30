@@ -1,16 +1,12 @@
 use super::artifact::{
-    MANIFEST_NAME, NetworkBundle, NetworkManifest, ShapeRecord, revision_from_bundle,
-    write_source_tree,
+    MANIFEST_NAME, NetworkBundle, NetworkManifest, revision_from_bundle, write_source_tree,
 };
 use super::chunks::{
-    RetiredShapeRecord, RetiredStopRecord, append_retired_shape_chunks, append_retired_stop_chunks,
-    gc_stale_publications, gc_unreferenced_blobs, unflatten_retired_shapes,
-    unflatten_retired_stops,
+    flatten_retired_stops, gc_stale_publications, gc_unreferenced_blobs, unflatten_retired_stops,
+    write_retired_stops,
 };
 use super::index::{NetworkIndex, NetworkRevision};
-use super::retired::{
-    RetiredImportDelta, RetiredNetworkIndex, RetiredRoute, RetiredShape, RetiredStop,
-};
+use super::retired::{RetiredNetworkIndex, RetiredRoute, RetiredStop};
 use crate::network::types::stop::Stop;
 use crate::source::Source;
 use crate::storage::store::Storage;
@@ -35,7 +31,6 @@ pub struct NetworkCurrentPointer {
 pub struct SourcePublicationRef {
     pub relative_dir: String,
     pub updated_at: Timestamp,
-    pub catalog_etag: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,43 +40,45 @@ pub struct NetworkPublication {
     pub sources: HashMap<Source, SourcePublicationRef>,
     pub retired_routes: HashMap<Source, HashMap<String, RetiredRoute>>,
     pub retired_stop_chunks: Vec<String>,
-    pub retired_shape_chunks: Vec<String>,
 }
 
 impl NetworkPublication {
     pub fn retired_index(&self, storage_root: &Path) -> anyhow::Result<RetiredNetworkIndex> {
         let stop_records =
             super::chunks::read_retired_stops(storage_root, &self.retired_stop_chunks)?;
-        let shape_records =
-            super::chunks::read_blob_union(storage_root, &self.retired_shape_chunks)?;
         Ok(RetiredNetworkIndex {
             routes: self.retired_routes.clone(),
             stops: unflatten_retired_stops(stop_records),
-            shapes: unflatten_retired_shapes(shape_records),
         })
     }
 }
 
 pub struct PublicationDraft {
     pub id: String,
+    pub published_at: Timestamp,
     pub sources: HashMap<Source, NetworkBundle>,
     pub retired: RetiredNetworkIndex,
-    pub retired_delta: RetiredImportDelta,
+    pub retired_stops_changed: bool,
+    pub previous_retired_stop_chunks: Vec<String>,
     pub reused: HashMap<Source, NetworkManifest>,
 }
 
 impl PublicationDraft {
     pub fn new(
+        published_at: Timestamp,
         sources: HashMap<Source, NetworkBundle>,
         retired: RetiredNetworkIndex,
-        retired_delta: RetiredImportDelta,
+        retired_stops_changed: bool,
+        previous_retired_stop_chunks: Vec<String>,
     ) -> Self {
         Self {
             id: uuid::Uuid::now_v7().to_string(),
+            published_at,
             sources,
             retired,
+            retired_stops_changed,
+            previous_retired_stop_chunks,
             reused: HashMap::new(),
-            retired_delta,
         }
     }
 
@@ -111,6 +108,7 @@ pub fn publication_manifest(
     );
     Ok(Some(manifest))
 }
+
 pub fn load_current_pointer(root: &Path) -> anyhow::Result<Option<NetworkCurrentPointer>> {
     let path = root.join(CURRENT_POINTER_FILE);
     if !path.is_file() {
@@ -172,10 +170,12 @@ pub fn commit_publication(
         storage.root(),
         &build_dir,
         draft.id,
+        draft.published_at,
         draft.sources,
         draft.reused,
         &retired,
-        &draft.retired_delta,
+        draft.retired_stops_changed,
+        draft.previous_retired_stop_chunks,
         index,
     )?;
     std::fs::rename(&build_dir, &pub_dir).map_err(anyhow::Error::from)?;
@@ -189,10 +189,9 @@ pub fn retire_removed_sections(
     source: Source,
     previous_routes: &[crate::network::types::route::Route],
     previous_stops: &[Stop],
-    previous_shapes: &[ShapeRecord],
     current: &NetworkBundle,
-    delta: &mut RetiredImportDelta,
-) -> RetiredNetworkIndex {
+) -> (RetiredNetworkIndex, bool) {
+    let mut stops_changed = false;
     let new_routes: HashSet<_> = current
         .routes
         .iter()
@@ -203,17 +202,10 @@ pub fn retire_removed_sections(
         if new_routes.contains(&id) {
             continue;
         }
-        let shape_ids = match &route.data {
-            crate::network::types::route::RouteData::MtaBus(data) => data.shape_ids.clone(),
-            _ => Vec::new(),
-        };
         retired.routes.entry(source).or_default().insert(
             id,
             RetiredRoute {
                 color: crate::utils::color::normalize_hex_color(&route.color),
-                long_name: route.long_name.clone(),
-                short_name: route.short_name.clone(),
-                shape_ids,
             },
         );
     }
@@ -229,7 +221,6 @@ pub fn retire_removed_sections(
             continue;
         }
         let retired_stop = RetiredStop {
-            name: stop.name.clone(),
             data: stop.data.clone(),
             geom: stop.geom.clone(),
         };
@@ -237,37 +228,8 @@ pub fn retire_removed_sections(
             .stops
             .entry(source)
             .or_default()
-            .insert(id.clone(), retired_stop.clone());
-        delta.stop_logs.push(RetiredStopRecord {
-            source,
-            id,
-            stop: retired_stop,
-        });
-    }
-
-    let new_shapes: HashSet<_> = current
-        .shapes
-        .iter()
-        .map(|shape| shape.id.clone())
-        .collect();
-    for shape in previous_shapes {
-        if new_shapes.contains(&shape.id) {
-            continue;
-        }
-        let shape_id = shape.id.clone();
-        let retired_shape = RetiredShape {
-            asset_id: shape.geometry,
-        };
-        retired
-            .shapes
-            .entry(source)
-            .or_default()
-            .insert(shape_id.clone(), retired_shape.clone());
-        delta.shape_logs.push(RetiredShapeRecord {
-            source,
-            id: shape_id,
-            shape: retired_shape,
-        });
+            .insert(id, retired_stop);
+        stops_changed = true;
     }
 
     if let Some(routes) = retired.routes.get_mut(&source) {
@@ -278,25 +240,19 @@ pub fn retire_removed_sections(
     if let Some(stops) = retired.stops.get_mut(&source) {
         for stop in &current.stops {
             if stops.remove(&stop.id.to_uppercase()).is_some() {
-                delta.compact_stop_shapes = true;
-            }
-        }
-    }
-    if let Some(shapes) = retired.shapes.get_mut(&source) {
-        for shape in &current.shapes {
-            if shapes.remove(&shape.id).is_some() {
-                delta.compact_stop_shapes = true;
+                stops_changed = true;
             }
         }
     }
 
-    retired
+    (retired, stops_changed)
 }
 
 pub fn merge_publication_revisions(
     root: &Path,
     publication: &NetworkPublication,
     index: &NetworkIndex,
+    catalog_encoder: super::catalog::CatalogEncoder,
 ) -> anyhow::Result<Vec<NetworkRevision>> {
     publication
         .sources
@@ -309,6 +265,7 @@ pub fn merge_publication_revisions(
                 &manifest,
                 index.shape_assets(root, *source)?,
                 index.shape_cache(*source),
+                catalog_encoder,
             )
         })
         .collect()
@@ -319,10 +276,12 @@ fn write_publication_tree(
     storage_root: &Path,
     pub_dir: &Path,
     draft_id: String,
+    published_at: Timestamp,
     sources: HashMap<Source, NetworkBundle>,
     reused: HashMap<Source, NetworkManifest>,
     retired: &RetiredNetworkIndex,
-    retired_delta: &RetiredImportDelta,
+    retired_stops_changed: bool,
+    previous_retired_stop_chunks: Vec<String>,
     index: &NetworkIndex,
 ) -> anyhow::Result<(NetworkPublication, Vec<NetworkRevision>)> {
     crate::storage::sync::create_dir_durable(pub_dir).map_err(anyhow::Error::from)?;
@@ -338,7 +297,6 @@ fn write_publication_tree(
             SourcePublicationRef {
                 relative_dir,
                 updated_at: bundle.updated_at,
-                catalog_etag: bundle.catalog_etag.clone(),
             },
         );
         revisions.push(revision_from_bundle(
@@ -358,30 +316,20 @@ fn write_publication_tree(
             SourcePublicationRef {
                 relative_dir,
                 updated_at: manifest.updated_at,
-                catalog_etag: manifest.catalog_etag.clone(),
             },
         );
     }
-    let previous = load_current_publication(storage_root)?;
-    let prev_stop_ids = previous
-        .as_ref()
-        .map(|publication| publication.retired_stop_chunks.as_slice())
-        .unwrap_or(&[]);
-    let prev_shape_ids = previous
-        .as_ref()
-        .map(|publication| publication.retired_shape_chunks.as_slice())
-        .unwrap_or(&[]);
-    let retired_stop_chunks =
-        append_retired_stop_chunks(storage_root, prev_stop_ids, retired_delta, retired)?;
-    let retired_shape_chunks =
-        append_retired_shape_chunks(storage_root, prev_shape_ids, retired_delta, retired)?;
+    let retired_stop_chunks = if retired_stops_changed {
+        write_retired_stops(storage_root, &flatten_retired_stops(&retired.stops))?
+    } else {
+        previous_retired_stop_chunks
+    };
     let publication = NetworkPublication {
         id: draft_id,
-        published_at: Timestamp::now(),
+        published_at,
         sources: refs,
         retired_routes: retired.routes.clone(),
         retired_stop_chunks,
-        retired_shape_chunks,
     };
     let manifest_path = pub_dir.join(PUBLICATION_MANIFEST);
     crate::storage::codec::write_atomic(&manifest_path, &publication)?;
@@ -406,14 +354,14 @@ fn install_current_pointer(root: &Path, publication: &NetworkPublication) -> any
         published_at: publication.published_at,
     };
     crate::storage::codec::write_atomic(&root.join(CURRENT_POINTER_FILE), &pointer)?;
-    if let Err(err) = gc_stale_publications(root, &publication.id) {
+    if let Err(err) = gc_stale_publications(root, Some(&publication.id)) {
         warn!(
             error = %err,
             publication_id = %publication.id,
             "stale publication GC failed after current pointer install"
         );
     }
-    if let Err(err) = gc_unreferenced_blobs(root, &publication.id) {
+    if let Err(err) = gc_unreferenced_blobs(root, Some(&publication.id)) {
         warn!(
             error = %err,
             publication_id = %publication.id,

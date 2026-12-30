@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 
 use super::{
     cache::TrajectoryCache,
+    geometry::ShapeGeometry,
     snapshot::{GeometryInputs, snapshot_from_geometry},
     types::TripSnapshot,
 };
@@ -17,7 +19,7 @@ pub async fn load_historical_inputs(
     cache: &TrajectoryCache,
     source: Source,
     at: Timestamp,
-) -> anyhow::Result<Vec<TripSnapshot>> {
+) -> anyhow::Result<Vec<(TripSnapshot, Arc<ShapeGeometry>)>> {
     let retained = history.load_trajectories(source, at).await?;
     let Some(network) = retained.network else {
         return Ok(vec![]);
@@ -46,12 +48,10 @@ pub async fn load_historical_inputs(
             &geometry,
             cache,
             at,
-        )
-        .await
-        {
-            Ok(mut input) => {
+        ) {
+            Ok((mut input, shape_geom)) => {
                 input.recorded_anchor = anchors.remove(&trip.id);
-                inputs.push(input);
+                inputs.push((input, shape_geom));
             }
             Err(error) => {
                 tracing::debug!(

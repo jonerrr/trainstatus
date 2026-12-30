@@ -16,7 +16,7 @@ steps {
   ["clippy"] = (Builtins.cargo_clippy) {
     glob = code
     // Clippy compiles provider URLs but never fetches them.
-    check = "MTA_API_URL=https://mta.invalid cargo clippy --locked --all-targets -- -D warnings"
+    check = "MTA_API_URL=https://mta.invalid cargo clippy --locked --workspace --all-targets -- -D warnings"
     fix = check
   }
   ["tests"] {
@@ -25,7 +25,7 @@ steps {
     depends = "clippy"
   }
   ["no-scoped-pub"] {
-    glob = List("src/**/*.rs", "tests/**/*.rs")
+    glob = List("src/**/*.rs", "crates/**/*.rs", "tests/**/*.rs")
     check = "! rg -n 'pub ?\\((crate|super|in )' {{files}}"
   }
   ["mise-format"] = Builtins.mise

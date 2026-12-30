@@ -163,51 +163,81 @@ impl<S: SourceSpec> SampleSeries<S> {
                 data: sample.data,
             });
     }
+
+    /// Latest timestamp present in either the unsealed tail or the sealed root summary.
+    pub fn latest_us(&self) -> Option<i64> {
+        self.tail
+            .keys()
+            .next_back()
+            .copied()
+            .into_iter()
+            .chain(self.root.as_ref().map(|root| root.summary.last_us))
+            .max()
+    }
 }
 
-/// Source-tagged sample series used across the archive boundary.
+/// Shared sample handles for unlocked history reads and archive retirement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SourceSampleSeries {
-    MtaBus(SampleSeries<MtaBus>),
-    MtaSubway(SampleSeries<MtaSubway>),
-    NjtBus(SampleSeries<NjtBus>),
+    MtaBus(Arc<SampleSeries<MtaBus>>),
+    MtaSubway(Arc<SampleSeries<MtaSubway>>),
+    NjtBus(Arc<SampleSeries<NjtBus>>),
 }
 
 impl SourceSampleSeries {
-    /// Creates an empty series for `source`.
-    pub fn empty(source: Source) -> Self {
-        match source {
-            Source::MtaBus => Self::MtaBus(SampleSeries::default()),
-            Source::MtaSubway => Self::MtaSubway(SampleSeries::default()),
-            Source::NjtBus => Self::NjtBus(SampleSeries::default()),
-        }
-    }
-
-    /// Creates a sealed-only series for `source` from a durable root.
-    pub fn from_root(source: Source, root: Option<Arc<SampleRoot>>) -> Self {
-        match source {
-            Source::MtaBus => Self::MtaBus(SampleSeries::from_root(root)),
-            Source::MtaSubway => Self::MtaSubway(SampleSeries::from_root(root)),
-            Source::NjtBus => Self::NjtBus(SampleSeries::from_root(root)),
-        }
-    }
-
-    /// Returns the sealed root if any samples have been packed into pages.
-    pub fn root(&self) -> Option<&Arc<SampleRoot>> {
-        match self {
-            Self::MtaBus(series) => series.root.as_ref(),
-            Self::MtaSubway(series) => series.root.as_ref(),
-            Self::NjtBus(series) => series.root.as_ref(),
-        }
-    }
-
-    /// Returns the owning transit source.
     pub fn source(&self) -> Source {
         match self {
             Self::MtaBus(_) => Source::MtaBus,
             Self::MtaSubway(_) => Source::MtaSubway,
             Self::NjtBus(_) => Source::NjtBus,
         }
+    }
+
+    /// Creates an empty series for `source`.
+    pub fn empty(source: Source) -> Self {
+        Self::from_root(source, None)
+    }
+
+    /// Creates a sealed-only series for `source` from a durable root.
+    pub fn from_root(source: Source, root: Option<Arc<SampleRoot>>) -> Self {
+        match source {
+            Source::MtaBus => Self::MtaBus(Arc::new(SampleSeries::from_root(root))),
+            Source::MtaSubway => Self::MtaSubway(Arc::new(SampleSeries::from_root(root))),
+            Source::NjtBus => Self::NjtBus(Arc::new(SampleSeries::from_root(root))),
+        }
+    }
+
+    /// Reads the latest located GPS anchor in `[at - 5 min, at]`.
+    pub fn latest_anchor(
+        &self,
+        store: &SampleStore,
+        at: Timestamp,
+    ) -> anyhow::Result<Option<GpsSample>> {
+        with_source!(Self, self, |series| store.latest_anchor(series, at))
+    }
+
+    /// Reads the latest full observation sample in `[at - 5 min, at]`.
+    pub fn latest_observation(
+        &self,
+        store: &SampleStore,
+        at: Timestamp,
+    ) -> anyhow::Result<Option<ObservationSample>> {
+        with_source!(Self, self, |series| store.latest_observation(series, at))
+    }
+
+    /// Reads all observation samples retained in this hot series.
+    pub fn all(&self, store: &SampleStore) -> anyhow::Result<Vec<ObservationSample>> {
+        with_source!(Self, self, |series| store.all(series))
+    }
+
+    /// Reads all observation samples in inclusive `[start, end]`.
+    pub fn window(
+        &self,
+        store: &SampleStore,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> anyhow::Result<Vec<ObservationSample>> {
+        with_source!(Self, self, |series| store.window(series, start, end))
     }
 }
 
@@ -220,12 +250,6 @@ impl SourceSampleSeries {
 pub struct SampleSeal<S: SourceSpec> {
     pub run: RunId,
     pub series: SampleSeries<S>,
-}
-
-/// Borrowed sample history and store used during poll preparation.
-pub struct SampleRead<'a, S: SourceSpec> {
-    pub series: &'a HashMap<RunId, Arc<SampleSeries<S>>>,
-    pub store: &'a SampleStore,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1007,9 +1031,9 @@ impl SampleStore {
         &self.blocks
     }
 
-    /// Validates a durable sealed root without decoding sample payloads.
+    /// Validates a durable sealed root without decoding sample payloads or using the query cache.
     pub fn validate_root(&self, root: &Arc<SampleRoot>) -> anyhow::Result<()> {
-        self.read_node(root)?;
+        self.read_node_uncached(root)?;
         self.track_root(root);
         Ok(())
     }
@@ -1188,11 +1212,11 @@ impl SampleStore {
             return Ok(());
         }
         live.insert(root.record.block);
-        match self.read_node(root)?.as_ref() {
+        match self.read_node_uncached(root)? {
             Node::Leaf(pages) => live.extend(pages.iter().map(|page| page.record.block)),
             Node::Branch(children) => {
                 for child in children {
-                    self.trace(child, live, visited)?;
+                    self.trace(&child, live, visited)?;
                 }
             }
         }
@@ -1349,19 +1373,16 @@ impl SampleStore {
     }
 
     /// Packs full 256-sample pages before WAL append without modifying in-memory tails.
-    pub fn prepare_seals<S: SamplePageCodec>(
+    pub fn prepare_seals<'a, S: SamplePageCodec + 'a>(
         &self,
-        current: &HashMap<RunId, Arc<SampleSeries<S>>>,
-        baselines: &HashMap<RunId, &SampleSeries<S>>,
+        lookup: impl Fn(&RunId) -> Option<&'a SampleSeries<S>>,
         accepted: &[(RunId, RunSample<S>)],
     ) -> anyhow::Result<Vec<SampleSeal<S>>> {
         let mut tails: HashMap<RunId, BTreeMap<i64, TailEntry<S>>> = HashMap::new();
         for (run, sample) in accepted {
             let tail = tails.entry(*run).or_insert_with(|| {
-                current
-                    .get(run)
+                lookup(run)
                     .map(|series| series.tail.clone())
-                    .or_else(|| baselines.get(run).map(|series| series.tail.clone()))
                     .unwrap_or_default()
             });
             tail.entry(sample.observed_at.as_microsecond())
@@ -1392,11 +1413,7 @@ impl SampleStore {
                 records.push(encode_page::<S>(&borrowed));
             }
             let remainder: BTreeMap<i64, TailEntry<S>> = items.into_iter().skip(split_at).collect();
-            let root = current
-                .get(&run)
-                .map(Arc::as_ref)
-                .or_else(|| baselines.get(&run).copied())
-                .and_then(|series| series.root.clone());
+            let root = lookup(&run).and_then(|series| series.root.clone());
             prepared.push(PreparedRun {
                 run,
                 root,
@@ -1420,19 +1437,19 @@ impl SampleStore {
         let mut records = Vec::with_capacity(runs.len());
         let mut prepared = Vec::with_capacity(runs.len());
         for (run, series) in runs {
-            ensure!(
-                series.tail.len() < PAGE_SAMPLES,
-                "sample tail exceeds page capacity"
-            );
             let borrowed: Vec<(i64, &TailEntry<S>)> =
                 series.tail.iter().map(|(&t, entry)| (t, entry)).collect();
-            let first = borrowed.first().expect("nonempty tail").0;
-            let last = borrowed.last().expect("nonempty tail").0;
-            records.push(encode_page::<S>(&borrowed));
+            let mut ranges = Vec::with_capacity(borrowed.len().div_ceil(PAGE_SAMPLES));
+            for chunk in borrowed.chunks(PAGE_SAMPLES) {
+                let first = chunk.first().expect("nonempty sample chunk").0;
+                let last = chunk.last().expect("nonempty sample chunk").0;
+                ranges.push((first, last));
+                records.push(encode_page::<S>(chunk));
+            }
             prepared.push(PreparedRun {
                 run: *run,
                 root: series.root.clone(),
-                ranges: vec![(first, last)],
+                ranges,
                 tail: BTreeMap::new(),
             });
         }
@@ -1443,56 +1460,37 @@ impl SampleStore {
     pub fn flush_source_tails(
         &self,
         source: Source,
-        runs: Vec<(RunId, SourceSampleSeries)>,
-    ) -> anyhow::Result<HashMap<RunId, Option<Arc<SampleRoot>>>> {
+        runs: impl Iterator<Item = (RunId, SourceSampleSeries)>,
+    ) -> anyhow::Result<HashMap<RunId, Arc<SampleRoot>>> {
         match source {
-            Source::MtaBus => {
-                let map = runs
-                    .into_iter()
-                    .map(|(id, s)| match s {
-                        SourceSampleSeries::MtaBus(typed) => Ok((id, Arc::new(typed))),
-                        _ => anyhow::bail!("archive sample source mismatch"),
-                    })
-                    .collect::<anyhow::Result<HashMap<_, _>>>()?;
-                self.flush_into_roots(map)
-            }
-            Source::MtaSubway => {
-                let map = runs
-                    .into_iter()
-                    .map(|(id, s)| match s {
-                        SourceSampleSeries::MtaSubway(typed) => Ok((id, Arc::new(typed))),
-                        _ => anyhow::bail!("archive sample source mismatch"),
-                    })
-                    .collect::<anyhow::Result<HashMap<_, _>>>()?;
-                self.flush_into_roots(map)
-            }
-            Source::NjtBus => {
-                let map = runs
-                    .into_iter()
-                    .map(|(id, s)| match s {
-                        SourceSampleSeries::NjtBus(typed) => Ok((id, Arc::new(typed))),
-                        _ => anyhow::bail!("archive sample source mismatch"),
-                    })
-                    .collect::<anyhow::Result<HashMap<_, _>>>()?;
-                self.flush_into_roots(map)
-            }
+            Source::MtaBus => self.flush_into_roots::<MtaBus>(runs),
+            Source::MtaSubway => self.flush_into_roots::<MtaSubway>(runs),
+            Source::NjtBus => self.flush_into_roots::<NjtBus>(runs),
         }
+    }
+
+    pub fn seal_tails<S: SamplePageCodec>(
+        &self,
+        series: &mut HashMap<RunId, Arc<SampleSeries<S>>>,
+    ) -> anyhow::Result<HashMap<RunId, Arc<SampleRoot>>> {
+        for seal in self.flush_tails(series)? {
+            self.track_series(&seal.series);
+            series.insert(seal.run, Arc::new(seal.series));
+        }
+        Ok(series
+            .iter()
+            .filter_map(|(&id, entry)| entry.root.as_ref().map(|root| (id, Arc::clone(root))))
+            .collect())
     }
 
     fn flush_into_roots<S: SamplePageCodec>(
         &self,
-        mut map: HashMap<RunId, Arc<SampleSeries<S>>>,
-    ) -> anyhow::Result<HashMap<RunId, Option<Arc<SampleRoot>>>> {
-        for seal in self.flush_tails(&map)? {
-            self.apply_seal(
-                Arc::make_mut(map.get_mut(&seal.run).expect("retiring sample tail exists")),
-                seal,
-            );
-        }
-        Ok(map
-            .into_iter()
-            .map(|(id, series)| (id, series.root.clone()))
-            .collect())
+        runs: impl Iterator<Item = (RunId, SourceSampleSeries)>,
+    ) -> anyhow::Result<HashMap<RunId, Arc<SampleRoot>>> {
+        let mut map = runs
+            .map(|(id, series)| Ok((id, S::series_from_edge(series)?)))
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
+        self.seal_tails(&mut map)
     }
 
     fn seal_records<S: SamplePageCodec>(
@@ -1773,6 +1771,17 @@ impl SampleStore {
         Ok(false)
     }
 
+    fn read_node_uncached(&self, root: &SampleRoot) -> anyhow::Result<Node> {
+        validate_summary(root.summary)?;
+        let node: Node = self.blocks.read(&root.record)?;
+        let summary = match &node {
+            Node::Leaf(pages) => leaf_summary(pages)?,
+            Node::Branch(children) => branch_summary(children.iter().map(|child| child.summary))?,
+        };
+        ensure!(summary == root.summary, "sample index summary mismatch");
+        Ok(node)
+    }
+
     fn read_node(&self, root: &SampleRoot) -> anyhow::Result<Arc<Node>> {
         validate_summary(root.summary)?;
         let node = self
@@ -1804,15 +1813,20 @@ impl SampleStore {
         let vehicle_ids = encoded.v.decode(count)?;
         let stop_ids = encoded.s.decode(count)?;
         let payloads = S::decode_payload(encoded.p, count)?;
-        Ok((0..count)
-            .map(|i| {
+        Ok(times
+            .into_iter()
+            .zip(points)
+            .zip(vehicle_ids)
+            .zip(stop_ids)
+            .zip(payloads)
+            .map(|((((time, point), vehicle_id), stop_id), data)| {
                 (
-                    times[i],
+                    time,
                     TailEntry {
-                        point: points[i],
-                        vehicle_id: vehicle_ids[i].clone(),
-                        stop_id: stop_ids[i].clone(),
-                        data: payloads[i].clone(),
+                        point,
+                        vehicle_id,
+                        stop_id,
+                        data,
                     },
                 )
             })

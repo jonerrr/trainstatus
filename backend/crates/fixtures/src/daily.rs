@@ -9,7 +9,7 @@ use super::Staging;
 use anyhow::{Context, Result, ensure};
 use jiff::{civil::Date, tz::TimeZone};
 
-use crate::{
+use backend::{
     recording::{
         coverage::{Coverage, MAX_GAP},
         format::SPOOL_VERSION_DIR,
@@ -36,7 +36,7 @@ pub fn export_day(root: &Path, date: Date, output: &Path) -> Result<()> {
         let mut coverage = Coverage::default();
         let mut static_ids = BTreeSet::new();
         let mut payload_ids = BTreeSet::new();
-        for segment in spool::scan_segments_in_range(root, source, Some(from), Some(to))? {
+        for segment in spool::sealed_segments_in_range(root, source, Some(from), Some(to))? {
             if segment.first_at < to && segment.last_at >= from {
                 let file = segment
                     .path
@@ -47,7 +47,7 @@ pub fn export_day(root: &Path, date: Date, output: &Path) -> Result<()> {
                     &segment.path,
                     &relative.join("segments").join(file),
                 )?;
-                let verified = segment.verify()?;
+                let verified = spool::verify_segment(&segment.path)?;
                 coverage.extend(verified.coverage);
                 static_ids.extend(verified.static_ids);
                 payload_ids.extend(verified.payload_ids);

@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::replay::{self, Options, Report};
-use crate::{
+use anyhow::{Context, Result, bail, ensure};
+use backend::{
     app::LocalApplication,
     config::MapAssetsConfig,
     recording::{coverage::Coverage, spool},
@@ -12,7 +13,6 @@ use crate::{
     storage::store::Storage,
     utils::clock::Clock,
 };
-use anyhow::{Context, Result, bail, ensure};
 use jiff::{SignedDuration, Timestamp};
 
 pub struct Window {

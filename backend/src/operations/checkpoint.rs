@@ -11,17 +11,16 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    active::ActiveState,
     identity::RunId,
-    native_state::{SourceState, State},
+    native_state::{ActiveState, State},
     native_types::{MtaBus, MtaSubway, NjtBus, Observation, Run, SourceSpec},
     samples::{SamplePageCodec, SampleRoot, SampleSeries, SampleStore},
 };
 use crate::{
     source::Source,
     storage::{
-        blocks::{BlockStore, RecordRef},
-        codec::{read, write_atomic},
+        blocks::RecordRef,
+        codec::{read, record_digest, write_atomic},
         content::ContentId,
         journal::{JournalRecordId, JournalWatermark},
         sync::{create_dir_durable, fsync_parent},
@@ -72,22 +71,6 @@ fn generation_dir(root: &Path, generation: u64) -> PathBuf {
     root.join(GENERATIONS).join(generation.to_string())
 }
 
-fn record_digest(value: &impl Serialize) -> anyhow::Result<ContentId> {
-    struct Sink(blake3::Hasher);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut sink = Sink(blake3::Hasher::new());
-    ciborium::ser::into_writer(value, &mut sink)?;
-    Ok(ContentId::from_bytes(*sink.0.finalize().as_bytes()))
-}
-
 pub struct LoadedCheckpoint {
     pub active: ActiveState,
     pub head: Option<CheckpointHead>,
@@ -105,7 +88,6 @@ pub fn load_active(
     source: Source,
     sample_store: SampleStore,
 ) -> anyhow::Result<LoadedCheckpoint> {
-    let blocks = sample_store.blocks().clone();
     let mut active = ActiveState::new(source, sample_store);
     let manifest_path = checkpoint_dir.join(MANIFEST_NAME);
     if !manifest_path.exists() {
@@ -115,19 +97,14 @@ pub fn load_active(
     anyhow::ensure!(meta.source == source, "checkpoint source mismatch");
     let global = generation_dir(checkpoint_dir, meta.generation).join(GLOBAL);
     for root in meta.samples.values() {
-        active.sample_store.validate_root(root)?;
+        active.sample_store().validate_root(root)?;
     }
-    match &mut active.state {
-        SourceState::MtaBus(state) => {
-            load_source(state, &blocks, meta.runs, meta.samples, &global)?
-        }
-        SourceState::MtaSubway(state) => {
-            load_source(state, &blocks, meta.runs, meta.samples, &global)?
-        }
-        SourceState::NjtBus(state) => {
-            load_source(state, &blocks, meta.runs, meta.samples, &global)?
-        }
-    };
+    with_source!(ActiveState, &mut active, |state| load_source(
+        state,
+        meta.runs,
+        meta.samples,
+        &global
+    ))?;
     Ok(LoadedCheckpoint {
         active,
         head: Some(CheckpointHead {
@@ -138,36 +115,11 @@ pub fn load_active(
     })
 }
 
-enum SealedSamples {
+pub enum CheckpointSwap {
     MtaBus(HashMap<RunId, Arc<SampleSeries<MtaBus>>>),
     MtaSubway(HashMap<RunId, Arc<SampleSeries<MtaSubway>>>),
     NjtBus(HashMap<RunId, Arc<SampleSeries<NjtBus>>>),
 }
-
-struct FlushedCheckpointSamples<S: SamplePageCodec> {
-    series: HashMap<RunId, Arc<SampleSeries<S>>>,
-    roots: HashMap<RunId, Arc<SampleRoot>>,
-}
-
-fn flush_checkpoint_samples<S: SamplePageCodec>(
-    state: &State<S>,
-    store: &SampleStore,
-) -> anyhow::Result<FlushedCheckpointSamples<S>> {
-    let mut series = state.samples.clone();
-    for seal in store.flush_tails(&series)? {
-        store.apply_seal(
-            Arc::make_mut(series.get_mut(&seal.run).expect("prepared tail exists")),
-            seal,
-        );
-    }
-    let roots = series
-        .iter()
-        .filter_map(|(&id, entry)| entry.root.as_ref().map(|root| (id, Arc::clone(root))))
-        .collect();
-    Ok(FlushedCheckpointSamples { series, roots })
-}
-
-pub struct CheckpointSwap(SealedSamples);
 
 pub fn write_active(
     checkpoint_dir: &Path,
@@ -210,62 +162,52 @@ pub fn write_active_readonly(
         std::fs::remove_dir_all(&directory)?;
     }
     create_dir_durable(&directory)?;
-    let blocks = active.sample_store.blocks();
+
     let previous_runs: HashMap<_, _> = previous
         .as_ref()
         .map(|meta| meta.runs.iter().map(|run| (run.id, run)).collect())
         .unwrap_or_default();
-    let (runs, sealed_samples, sample_roots) = match &active.state {
-        SourceState::MtaBus(state) => {
-            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
-            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
-            (runs, SealedSamples::MtaBus(flushed.series), flushed.roots)
-        }
-        SourceState::MtaSubway(state) => {
-            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
-            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
-            (
-                runs,
-                SealedSamples::MtaSubway(flushed.series),
-                flushed.roots,
-            )
-        }
-        SourceState::NjtBus(state) => {
-            let flushed = flush_checkpoint_samples(state, &active.sample_store)?;
-            let runs = write_source(state, blocks, &previous_runs, &directory.join(GLOBAL))?;
-            (runs, SealedSamples::NjtBus(flushed.series), flushed.roots)
-        }
-    };
-    let meta = SourceCheckpointMeta {
+    let mut meta = SourceCheckpointMeta {
         source: active.source(),
         generation,
         journal_watermark: watermark.into(),
         archive_manifest_seq,
         checkpointed_at,
-        runs,
-        samples: sample_roots,
+        runs: Vec::new(),
+        samples: HashMap::new(),
+    };
+    let global = directory.join(GLOBAL);
+    let swap = match active {
+        ActiveState::MtaBus(state) => {
+            CheckpointSwap::MtaBus(write_source(state, &previous_runs, &global, &mut meta)?)
+        }
+        ActiveState::MtaSubway(state) => {
+            CheckpointSwap::MtaSubway(write_source(state, &previous_runs, &global, &mut meta)?)
+        }
+        ActiveState::NjtBus(state) => {
+            CheckpointSwap::NjtBus(write_source(state, &previous_runs, &global, &mut meta)?)
+        }
     };
     write_atomic(&manifest_path, &meta)?;
     if let Err(error) = prune_generations(checkpoint_dir, generation) {
         tracing::warn!(%error, "checkpoint generation cleanup failed");
     }
-    Ok(CheckpointSwap(sealed_samples))
+    Ok(swap)
 }
 
 pub fn apply_checkpoint_swap(active: &mut ActiveState, swap: CheckpointSwap) {
-    match (&mut active.state, swap.0) {
-        (SourceState::MtaBus(state), SealedSamples::MtaBus(samples)) => state.samples = samples,
-        (SourceState::MtaSubway(state), SealedSamples::MtaSubway(samples)) => {
+    match (active, swap) {
+        (ActiveState::MtaBus(state), CheckpointSwap::MtaBus(samples)) => state.samples = samples,
+        (ActiveState::MtaSubway(state), CheckpointSwap::MtaSubway(samples)) => {
             state.samples = samples
         }
-        (SourceState::NjtBus(state), SealedSamples::NjtBus(samples)) => state.samples = samples,
+        (ActiveState::NjtBus(state), CheckpointSwap::NjtBus(samples)) => state.samples = samples,
         _ => unreachable!("checkpoint sample source matched active state"),
     }
 }
 
 fn load_source<S: SourceSpec>(
     state: &mut State<S>,
-    blocks: &BlockStore,
     records: Vec<RunRecords>,
     samples: HashMap<RunId, Arc<SampleRoot>>,
     global_path: &Path,
@@ -276,7 +218,10 @@ fn load_source<S: SourceSpec>(
             .insert(id, Arc::new(SampleSeries::from_root(Some(root))));
     }
     for record in records {
-        let run: Run<S> = blocks.read(&record.passenger.location)?;
+        let mut run: Run<S> = state
+            .sample_store
+            .blocks()
+            .read(&record.passenger.location)?;
         anyhow::ensure!(run.id == record.id, "checkpoint run identity mismatch");
         anyhow::ensure!(
             run.visits
@@ -284,11 +229,11 @@ fn load_source<S: SourceSpec>(
                 .all(|(sequence, visit)| *sequence == visit.stop_sequence),
             "checkpoint visit sequence mismatch"
         );
+        run.refresh_bounds();
         anyhow::ensure!(
             state.runs.insert(record.id, run).is_none(),
             "duplicate checkpoint run"
         );
-        state.update_bounds(&record.id);
     }
     let global: GlobalPage<S> = read(global_path)?;
     anyhow::ensure!(
@@ -302,12 +247,15 @@ fn load_source<S: SourceSpec>(
     Ok(())
 }
 
-fn write_source<S: SourceSpec>(
+fn write_source<S: SamplePageCodec>(
     state: &State<S>,
-    blocks: &BlockStore,
     previous: &HashMap<RunId, &RunRecords>,
     global_path: &Path,
-) -> anyhow::Result<Vec<RunRecords>> {
+    meta: &mut SourceCheckpointMeta,
+) -> anyhow::Result<HashMap<RunId, Arc<SampleSeries<S>>>> {
+    let mut series = state.samples.clone();
+    meta.samples = state.sample_store.seal_tails(&mut series)?;
+    let blocks = state.sample_store.blocks();
     let mut runs: Vec<_> = state.runs.values().collect();
     runs.sort_unstable_by_key(|run| run.id);
     let mut changed = Vec::new();
@@ -324,7 +272,7 @@ fn write_source<S: SourceSpec>(
         records.push((run.id, digest, old.map(|old| old.passenger.clone()), index));
     }
     let locations = blocks.write(&changed)?;
-    let records = records
+    meta.runs = records
         .into_iter()
         .map(|(id, digest, old, index)| RunRecords {
             id,
@@ -340,7 +288,7 @@ fn write_source<S: SourceSpec>(
             positions: &state.positions,
         },
     )?;
-    Ok(records)
+    Ok(series)
 }
 
 fn prune_generations(root: &Path, current: u64) -> anyhow::Result<()> {

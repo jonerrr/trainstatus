@@ -4,9 +4,7 @@ pub mod realtime;
 pub mod static_data;
 
 use anyhow::Context;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 use crate::config::ProviderConfig;
 use crate::integrations::gtfs_realtime::FeedFuture;
@@ -27,13 +25,9 @@ struct AuthResponse {
     user_token: String,
 }
 
-/// Cached (token, acquired_at). Refreshed after 23 hours.
-static NJT_GTFS_TOKEN: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-
 /// Only live requests need an NJT token. Refresh the cached token when it expires.
 async fn token_for(providers: &ProviderConfig) -> anyhow::Result<String> {
-    let mutex = NJT_GTFS_TOKEN.get_or_init(|| Mutex::new(None));
-    let mut guard = mutex.lock().await;
+    let mut guard = providers.njt_token.lock().await;
 
     if let Some((ref token, acquired_at)) = *guard
         && acquired_at.elapsed() < Duration::from_secs(23 * 60 * 60)
@@ -61,6 +55,14 @@ async fn authenticate(providers: &ProviderConfig) -> anyhow::Result<String> {
     )
     .await?;
 
+    parse_user_token(resp)
+}
+
+fn parse_user_token(resp: AuthResponse) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !resp.user_token.trim().is_empty(),
+        "NJT authentication returned an empty UserToken"
+    );
     Ok(resp.user_token)
 }
 
@@ -97,11 +99,7 @@ pub async fn download(
         && matches!(status.as_u16(), 401 | 403)
     {
         // Another feed may have refreshed the shared token while this request was in flight.
-        let mut cached = NJT_GTFS_TOKEN
-            .get()
-            .expect("authenticated request")
-            .lock()
-            .await;
+        let mut cached = providers.njt_token.lock().await;
         if cached.as_ref().map(|(value, _)| value) == Some(&token) {
             *cached = None;
         }

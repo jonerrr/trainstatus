@@ -215,20 +215,71 @@ async fn run_source_handler(
 ) {
     let refresh_interval = source.static_refresh_interval();
     let mut pending_waiters: Vec<ResponseSender> = Vec::new();
+    let mut followup_force_waiters: Vec<ResponseSender> = Vec::new();
     let mut imports = tokio::task::JoinSet::new();
     let mut active_capture_only = false;
+    let mut in_flight_forced = false;
+    let spawn_import = |imports: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+                        network: &Network,
+                        collect: &StaticCollectFn,
+                        clock: &Clock,
+                        capture: &CaptureRuntime| {
+        let network = network.clone();
+        let collect = collect.clone();
+        let clock = clock.clone();
+        let capture = capture.clone();
+        imports.spawn(async move {
+            operation(source, Operation::StaticImport, async move {
+                let result =
+                    import_with_capture(source, &collect, &network, &clock, &capture).await;
+                match &result {
+                    Ok(()) => info!(
+                        name: "trainstatus.static.completed",
+                        "static import completed"
+                    ),
+                    Err(error) => error!(
+                        name: "trainstatus.static.failed",
+                        {
+                            error.message = %format_args!("{error:#}"),
+                            error.type = %operation_error_type(error),
+                        },
+                        "static import failed"
+                    ),
+                }
+                result
+            })
+            .await
+        });
+    };
     loop {
         let stop_future = async {
             let _ = stop.wait_for(|v| *v).await;
         };
         tokio::select! {
-            _ = stop_future => break,
+            _ = stop_future => {
+                // Drain any in-flight import so persist_revision finishes cleanly before
+                // shutdown tears down CaptureRuntime; NetworkController::join enforces timeout.
+                while imports.join_next().await.is_some() {}
+                break;
+            }
             Some(result) = imports.join_next(), if !imports.is_empty() => {
                 active_capture_only = false;
+                in_flight_forced = false;
                 let result = result.unwrap_or_else(|error| Err(error.into()));
                 for waiter in pending_waiters.drain(..) {
                     let response = result.as_ref().map(|_| ()).map_err(|error| anyhow::anyhow!("{error:#}"));
                     let _ = waiter.send(response);
+                }
+                if !followup_force_waiters.is_empty() {
+                    if let Err(error) = network.ensure_publication_certain() {
+                        for waiter in followup_force_waiters.drain(..) {
+                            let _ = waiter.send(Err(anyhow::anyhow!("{error:#}")));
+                        }
+                    } else {
+                        pending_waiters.append(&mut followup_force_waiters);
+                        in_flight_forced = true;
+                        spawn_import(&mut imports, &network, &collect, &clock, &capture);
+                    }
                 }
             }
             request = rx.recv() => {
@@ -238,7 +289,15 @@ async fn run_source_handler(
                     UpdateRequest::ForceUpdate { respond_to } => (respond_to, true, false),
                     UpdateRequest::RefreshForCapture { respond_to } => (respond_to, true, true),
                 };
+                if let Err(error) = network.ensure_publication_certain() {
+                    let _ = waiter.send(Err(error));
+                    continue;
+                }
                 if !imports.is_empty() {
+                    if force && !capture_only && !in_flight_forced {
+                        followup_force_waiters.push(waiter);
+                        continue;
+                    }
                     if !force && active_capture_only {
                         match network.needs_import(source, refresh_interval).await {
                             Ok(false) => { let _ = waiter.send(Ok(())); continue; }
@@ -260,14 +319,20 @@ async fn run_source_handler(
                     }
                 }
                 active_capture_only = capture_only;
+                in_flight_forced = force && !capture_only;
                 pending_waiters.push(waiter);
                 while let Ok(request) = rx.try_recv() {
                     match request {
                         UpdateRequest::EnsureUpdated { respond_to } => {
-                            if active_capture_only
-                                && matches!(network.needs_import(source, refresh_interval).await, Ok(false))
-                            {
-                                let _ = respond_to.send(Ok(()));
+                            if active_capture_only {
+                                match network.needs_import(source, refresh_interval).await {
+                                    Ok(false) => { let _ = respond_to.send(Ok(())); }
+                                    Err(error) => { let _ = respond_to.send(Err(error)); }
+                                    Ok(true) => {
+                                        active_capture_only = false;
+                                        pending_waiters.push(respond_to);
+                                    }
+                                }
                             } else {
                                 active_capture_only = false;
                                 pending_waiters.push(respond_to);
@@ -275,6 +340,7 @@ async fn run_source_handler(
                         }
                         UpdateRequest::ForceUpdate { respond_to } => {
                             active_capture_only = false;
+                            in_flight_forced = true;
                             pending_waiters.push(respond_to);
                         }
                         UpdateRequest::RefreshForCapture { respond_to } => {
@@ -282,31 +348,7 @@ async fn run_source_handler(
                         }
                     }
                 }
-                let network = network.clone();
-                let collect = collect.clone();
-                let clock = clock.clone();
-                let capture = capture.clone();
-                imports.spawn(async move {
-                    operation(source, Operation::StaticImport, async move {
-                        let result = import_with_capture(source, &collect, &network, &clock, &capture).await;
-                        match &result {
-                            Ok(()) => info!(
-                                name: "trainstatus.static.completed",
-                                "static import completed"
-                            ),
-                            Err(error) => error!(
-                                name: "trainstatus.static.failed",
-                                {
-                                    error.message = %format_args!("{error:#}"),
-                                    error.type = %operation_error_type(error),
-                                },
-                                "static import failed"
-                            ),
-                        }
-                        result
-                    })
-                    .await
-                });
+                spawn_import(&mut imports, &network, &collect, &clock, &capture);
             }
         }
     }

@@ -207,12 +207,7 @@ where
     }
 
     pub fn append(&mut self, record: &T) -> anyhow::Result<()> {
-        if self.poisoned {
-            return Err(anyhow::Error::new(JournalPoisoned {
-                generation: self.generation,
-                last_confirmed_seq: self.next_seq.saturating_sub(1),
-            }));
-        }
+        self.ensure_healthy()?;
 
         let frame = vec![0u8; FRAME_HEADER_LEN];
         let mut encoder = BoundedWriter {
@@ -248,12 +243,7 @@ where
 
     /// Start a new generation after a durable checkpoint (atomic file replace).
     pub fn reset(&mut self) -> anyhow::Result<()> {
-        if self.poisoned {
-            return Err(anyhow::Error::new(JournalPoisoned {
-                generation: self.generation,
-                last_confirmed_seq: self.next_seq.saturating_sub(1),
-            }));
-        }
+        self.ensure_healthy()?;
 
         let next_generation = self.generation.saturating_add(1);
         let header = journal_header_bytes(next_generation);
@@ -297,6 +287,16 @@ where
 
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    pub fn ensure_healthy(&self) -> anyhow::Result<()> {
+        if self.poisoned {
+            return Err(anyhow::Error::new(JournalPoisoned {
+                generation: self.generation,
+                last_confirmed_seq: self.next_seq.saturating_sub(1),
+            }));
+        }
+        Ok(())
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
@@ -492,11 +492,21 @@ where
                 limit: MAX_FRAME_PAYLOAD,
             };
             replay(id, &mut reader)?;
+            frames_replayed += 1;
         }
 
         offset += FRAME_HEADER_LEN as u64 + header.payload_len as u64;
         next_seq = next_seq.saturating_add(1);
-        frames_replayed += 1;
+    }
+
+    if let Some(mark) = watermark
+        && generation == mark.generation
+        && next_seq <= mark.sequence
+    {
+        bail!(
+            "journal generation {generation} ends at sequence {next_seq}, behind checkpoint watermark {}",
+            mark.sequence
+        );
     }
 
     Ok(JournalReplaySummary {

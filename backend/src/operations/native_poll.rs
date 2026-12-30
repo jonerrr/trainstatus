@@ -3,18 +3,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::utils::clock::trunc_micros;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::active::{ArchivedRun, ShapeBinding, choose_shapes};
+use super::archive::{ArchiveRunRef, ArchivedRun};
 use super::identity::RunId;
 use super::ingestor::{IngestionChanges, ProviderPollRejected};
-use super::native_state::State;
+use super::native_state::{ActiveState, State};
 use super::native_types::{
-    FrozenVisit, Observation, Run, RunGeometry, RunMetadata, RunSample, SourceSpec, Visit,
+    FrozenVisit, MtaBus, MtaSubway, NjtBus, Observation, Run, RunGeometry, RunMetadata, RunSample,
+    ShapeBinding, SourceSpec, Visit,
 };
-use super::samples::{PointE7, SamplePageCodec, SampleRead, SampleSeal, SampleSeries, SampleStore};
+use super::samples::{PointE7, SamplePageCodec, SampleSeal, SampleSeries};
 use super::source::{CollectedObservation, CollectedVisit};
 use super::types::{
     position::VehicleObservation,
@@ -22,15 +22,50 @@ use super::types::{
 };
 use crate::network::assets::ShapeAssets;
 use crate::network::index::NetworkRevision;
-use crate::storage::content::ContentId;
+use crate::source::Source;
+use crate::utils::clock::{Clock, trunc_micros};
+use geo::{Distance, Euclidean};
+use jiff::Timestamp;
 
-pub struct Prepared<S: SourceSpec> {
+#[derive(Clone, Serialize, Deserialize)]
+pub enum DeltaPayload {
+    MtaBus(Delta<MtaBus>),
+    MtaSubway(Delta<MtaSubway>),
+    NjtBus(Delta<NjtBus>),
+}
+
+/// Only accepted mutations, baseline references and the commit clock are durable.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AcceptedPoll {
+    pub source: Source,
+    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
+    pub committed_at: Timestamp,
+    pub baselines: Vec<ArchiveRunRef>,
+    pub payload: DeltaPayload,
+}
+
+pub struct PreparedPoll {
     pub trips: Vec<TripRun>,
-    pub visits: Vec<StopVisit>,
+    pub stop_times: Vec<StopVisit>,
     pub positions: Vec<VehicleObservation>,
-    pub delta: Delta<S>,
+    pub frame: AcceptedPoll,
     pub changes: IngestionChanges,
-    pub bindings: HashMap<String, ContentId>,
+    pub network_revision: Arc<NetworkRevision>,
+}
+
+#[derive(Clone, Debug)]
+struct Baseline<S: SourceSpec> {
+    run: Run<S>,
+    samples: Arc<SampleSeries<S>>,
+}
+
+impl<S: SourceSpec> Baseline<S> {
+    fn from_archive(archived: &ArchivedRun) -> Result<Self> {
+        Ok(Self {
+            run: Run::from_archived(archived)?,
+            samples: S::series_from_edge(archived.samples.clone())?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,9 +90,7 @@ pub struct RunDelta<S: SourceSpec> {
 ))]
 pub struct Delta<S: SourceSpec> {
     #[serde(skip)]
-    pub shadows: Vec<Run<S>>,
-    #[serde(skip)]
-    pub sample_baselines: Vec<(RunId, SampleSeries<S>)>,
+    shadows: HashMap<RunId, Baseline<S>>,
     pub runs: Vec<RunDelta<S>>,
     pub positions: Vec<Observation<S>>,
     pub samples: Vec<(RunId, RunSample<S>)>,
@@ -65,33 +98,31 @@ pub struct Delta<S: SourceSpec> {
 }
 
 impl<S: SourceSpec> Delta<S> {
-    pub fn restore_shadows(&mut self, archived: &[ArchivedRun]) -> Result<()> {
-        let mut runs = Vec::with_capacity(archived.len());
-        let mut series_list = Vec::with_capacity(archived.len());
-        let mut ids = HashSet::new();
+    fn replay(mut self, state: &mut State<S>, archived: &[ArchivedRun]) -> Result<()> {
         for shadow in archived {
-            let id = shadow.trip.id;
-            ensure!(ids.insert(id), "duplicate shadow run");
-            runs.push(Run::<S>::from_archived(shadow)?);
-            series_list.push((id, S::series_from_edge(shadow.samples.clone())?));
+            let baseline = Baseline::from_archive(shadow)?;
+            ensure!(
+                self.shadows.insert(shadow.trip.id, baseline).is_none(),
+                "duplicate shadow run"
+            );
         }
-        self.shadows = runs;
-        self.sample_baselines = series_list;
+        self.validate(state)?;
+        self.apply(state);
         Ok(())
     }
 
-    pub fn verify(&self) -> Result<()> {
-        let mut ids = HashSet::new();
-        for run in &self.shadows {
-            ensure!(ids.insert(run.id), "duplicate shadow run");
+    fn validate(&self, state: &State<S>) -> Result<()> {
+        for baseline in self.shadows.values() {
             ensure!(
-                run.visits
+                baseline
+                    .run
+                    .visits
                     .iter()
                     .all(|(sequence, visit)| *sequence == visit.stop_sequence),
                 "shadow visit sequence mismatch"
             );
         }
-        ids.clear();
+        let mut ids = HashSet::new();
         for change in &self.runs {
             ensure!(ids.insert(change.id), "duplicate run delta");
             let mut sequences = HashSet::new();
@@ -122,16 +153,11 @@ impl<S: SourceSpec> Delta<S> {
                 point.validate()?;
             }
         }
-        Ok(())
-    }
-
-    pub fn validate(&self, state: &State<S>) -> Result<()> {
-        self.verify()?;
-        let shadows: HashSet<_> = self.shadows.iter().map(|run| run.id).collect();
         // Eviction is not journaled. Replay can already hold the predecessor of
         // an archived baseline, in which case that hot predecessor wins.
         for change in &self.runs {
-            let exists = state.runs.contains_key(&change.id) || shadows.contains(&change.id);
+            let exists =
+                state.runs.contains_key(&change.id) || self.shadows.contains_key(&change.id);
             ensure!(
                 exists || (change.metadata.is_some() && change.geometry.is_some()),
                 "new run delta lacks metadata or geometry"
@@ -145,9 +171,12 @@ impl<S: SourceSpec> Delta<S> {
     }
 
     /// A validated commit applies without allocation-heavy aggregate replacement or IO.
-    pub fn apply(self, state: &mut State<S>, store: &SampleStore) {
-        for run in self.shadows {
-            state.runs.entry(run.id).or_insert(run);
+    fn apply(self, state: &mut State<S>) {
+        let store = &state.sample_store;
+        for (id, baseline) in self.shadows {
+            state.runs.entry(id).or_insert(baseline.run);
+            store.track_series(&baseline.samples);
+            state.samples.entry(id).or_insert(baseline.samples);
         }
         for mut change in self.runs {
             let run = match state.runs.entry(change.id) {
@@ -183,10 +212,6 @@ impl<S: SourceSpec> Delta<S> {
                 .positions
                 .insert(position.vehicle_id.clone(), position);
         }
-        for (id, series) in self.sample_baselines {
-            store.track_series(&series);
-            state.samples.entry(id).or_insert_with(|| Arc::new(series));
-        }
         for (id, sample) in self.samples {
             Arc::make_mut(state.samples.entry(id).or_default()).insert(sample);
         }
@@ -199,42 +224,82 @@ impl<S: SourceSpec> Delta<S> {
     }
 }
 
-pub fn prepare<S: SamplePageCodec>(
-    state: &State<S>,
-    history: SampleRead<'_, S>,
+pub fn apply_accepted(
+    state: &mut ActiveState,
+    frame: AcceptedPoll,
+    baselines: &[ArchivedRun],
+) -> Result<()> {
+    ensure!(
+        state.source() == frame.source,
+        "accepted poll source mismatch"
+    );
+    ensure!(
+        baselines.len() == frame.baselines.len(),
+        "archive baseline count mismatch"
+    );
+    match (state, frame.payload) {
+        (ActiveState::MtaBus(s), DeltaPayload::MtaBus(d)) => d.replay(s, baselines),
+        (ActiveState::MtaSubway(s), DeltaPayload::MtaSubway(d)) => d.replay(s, baselines),
+        (ActiveState::NjtBus(s), DeltaPayload::NjtBus(d)) => d.replay(s, baselines),
+        _ => anyhow::bail!("accepted poll source does not match payload"),
+    }
+}
+
+pub fn apply_prepared(state: &mut ActiveState, frame: AcceptedPoll) {
+    match (state, frame.payload) {
+        (ActiveState::MtaBus(s), DeltaPayload::MtaBus(d)) => d.apply(s),
+        (ActiveState::MtaSubway(s), DeltaPayload::MtaSubway(d)) => d.apply(s),
+        (ActiveState::NjtBus(s), DeltaPayload::NjtBus(d)) => d.apply(s),
+        _ => unreachable!("prepared poll source matched the active state"),
+    }
+}
+
+pub fn prepare_poll(
+    state: &ActiveState,
     inputs: &[(TripRun, Vec<CollectedVisit>)],
     positions: Vec<CollectedObservation>,
     revision: &NetworkRevision,
-    shadows: &HashMap<RunId, ArchivedRun>,
+    reopened: &HashMap<RunId, (ArchiveRunRef, ArchivedRun)>,
     assets: &ShapeAssets,
-) -> Result<Prepared<S>> {
-    let SampleRead {
-        series: samples,
-        store: sample_store,
-    } = history;
+    clock: &Clock,
+) -> Result<PreparedPoll> {
+    with_source!(ActiveState, state, |s| prepare(
+        s, inputs, positions, revision, reopened, assets, clock
+    ))
+}
+
+fn prepare<S: SamplePageCodec>(
+    state: &State<S>,
+    inputs: &[(TripRun, Vec<CollectedVisit>)],
+    positions: Vec<CollectedObservation>,
+    revision: &NetworkRevision,
+    reopened: &HashMap<RunId, (ArchiveRunRef, ArchivedRun)>,
+    assets: &ShapeAssets,
+    clock: &Clock,
+) -> Result<PreparedPoll> {
+    let sample_store = &state.sample_store;
+    let samples = &state.samples;
     ensure!(revision.source == S::SOURCE, "network source mismatch");
     let mut delta = Delta {
-        shadows: Vec::new(),
-        sample_baselines: Vec::new(),
+        shadows: HashMap::new(),
         runs: Vec::new(),
         positions: Vec::new(),
         samples: Vec::new(),
         seals: Vec::new(),
     };
     let mut changes = IngestionChanges::default();
-    let mut baselines = HashMap::new();
     let mut samples_seen = HashSet::new();
-    for (id, shadow) in shadows {
-        if state.runs.contains_key(id) {
+    let mut ids: Vec<_> = reopened.keys().copied().collect();
+    ids.sort_unstable();
+    let mut baselines = Vec::with_capacity(ids.len());
+    for id in ids {
+        if state.runs.contains_key(&id) {
             continue;
         }
-        ensure!(shadow.trip.id == *id, "shadow run id mismatch");
-        let run = Run::<S>::from_archived(shadow)?;
-        delta
-            .sample_baselines
-            .push((*id, S::series_from_edge(shadow.samples.clone())?));
-        baselines.insert(*id, delta.shadows.len());
-        delta.shadows.push(run);
+        let (reference, shadow) = &reopened[&id];
+        ensure!(shadow.trip.id == id, "shadow run id mismatch");
+        delta.shadows.insert(id, Baseline::from_archive(shadow)?);
+        baselines.push(reference.clone());
     }
     let mut candidates: HashMap<RunId, Run<S>> = HashMap::new();
     let mut trip_order = Vec::with_capacity(inputs.len());
@@ -243,7 +308,7 @@ pub fn prepare<S: SamplePageCodec>(
         let prior = candidates
             .get(&trip.id)
             .or_else(|| state.runs.get(&trip.id))
-            .or_else(|| baselines.get(&trip.id).map(|index| &delta.shadows[*index]));
+            .or_else(|| delta.shadows.get(&trip.id).map(|base| &base.run));
         if let Some(prior) = prior {
             if candidate.geometry.is_empty()
                 || candidate
@@ -269,15 +334,14 @@ pub fn prepare<S: SamplePageCodec>(
             visit.arrival = trunc_micros(visit.arrival);
             visit.departure = trunc_micros(visit.departure);
             visit.updated_at = trunc_micros(visit.updated_at);
-            let _ = Visit::<S>::from_edge(visit.clone(), trip.id, trip.updated_at)?;
             match seen.entry((trip.id, visit.stop_sequence)) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
-                    if entry.get() != &visit {
+                    if stops[*entry.get()] != visit {
                         return Err(ProviderPollRejected("Conflicting visit sequence").into());
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(visit.clone());
+                    entry.insert(stops.len());
                     stops.push(visit);
                 }
             }
@@ -291,7 +355,7 @@ pub fn prepare<S: SamplePageCodec>(
         .iter()
         .map(|id| candidates[id].to_trip())
         .collect();
-    for (id, shape) in choose_shapes(&trips, &stops, revision)? {
+    for (id, shape) in choose_shapes(&trips, &stops_by_run, revision)? {
         if let Some(candidate) = candidates.get_mut(&id)
             && candidate.geometry.is_empty()
         {
@@ -339,15 +403,89 @@ pub fn prepare<S: SamplePageCodec>(
                 .collect(),
         };
     }
-    let trip_payloads: HashMap<RunId, S::Trip> = candidates
-        .iter()
-        .map(|(&id, run)| (id, run.metadata.data.clone()))
-        .collect();
+    let lookup = |id: &RunId| {
+        samples
+            .get(id)
+            .or_else(|| delta.shadows.get(id).map(|base| &base.samples))
+            .map(Arc::as_ref)
+    };
+    let mut unique = HashMap::new();
+    for mut position in positions {
+        position.updated_at = trunc_micros(position.updated_at);
+        position.stop_id = position.stop_id.map(|stop| stop.to_uppercase());
+        if let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|geom| &geom.0)
+            && PointE7::from_point(*point).is_none()
+        {
+            tracing::warn!(source = %S::SOURCE, "discarding invalid vehicle coordinates");
+            position.geom = None;
+        }
+        let position = Observation::<S>::from_collected(position)?;
+        match unique.entry(position.vehicle_id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let old: &Observation<S> = entry.get();
+                if position.updated_at > old.updated_at {
+                    entry.insert(position);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(position);
+            }
+        }
+    }
+    let mut unique: Vec<_> = unique.into_values().collect();
+    unique.sort_by(|a, b| a.vehicle_id.cmp(&b.vehicle_id));
+    let mut live_positions = Vec::with_capacity(unique.len());
+    for mut position in unique {
+        let prior = state.positions.get(&position.vehicle_id);
+        if let Some(existing) = prior {
+            if position.updated_at < existing.updated_at {
+                live_positions.push(existing.clone().into_edge());
+                continue;
+            }
+            if position.updated_at == existing.updated_at {
+                position.geom.clone_from(&existing.geom);
+            }
+        }
+        if prior != Some(&position) {
+            changes.positions += 1;
+            delta.positions.push(position.clone());
+        }
+        if let Some(run) = position.run {
+            let id = run.id;
+            let exists = lookup(&id)
+                .map(|series| sample_store.contains(series, position.updated_at))
+                .transpose()?
+                .unwrap_or(false);
+            if !exists && samples_seen.insert((id, position.updated_at)) {
+                let point = match position.geom.as_ref().map(|geom| &geom.0) {
+                    Some(geo::Geometry::Point(point)) => PointE7::from_point(*point),
+                    _ => None,
+                };
+                let trip_data = candidates
+                    .get(&id)
+                    .map(|run| &run.metadata.data)
+                    .or_else(|| state.runs.get(&id).map(|run| &run.metadata.data))
+                    .or_else(|| delta.shadows.get(&id).map(|base| &base.run.metadata.data));
+                let data = S::sample_from_observation(&position, trip_data);
+                delta.samples.push((
+                    id,
+                    RunSample {
+                        observed_at: position.updated_at,
+                        point,
+                        vehicle_id: position.vehicle_id.clone(),
+                        stop_id: position.stop_id.clone(),
+                        data,
+                    },
+                ));
+            }
+        }
+        live_positions.push(position.into_edge());
+    }
     for (id, candidate) in candidates {
         let prior = state
             .runs
             .get(&id)
-            .or_else(|| baselines.get(&id).map(|index| &delta.shadows[*index]));
+            .or_else(|| delta.shadows.get(&id).map(|base| &base.run));
         let metadata_changed = prior.is_none_or(|run| run.metadata != candidate.metadata);
         if metadata_changed
             || prior.is_none_or(|run| {
@@ -395,99 +533,106 @@ pub fn prepare<S: SamplePageCodec>(
             });
         }
     }
-    let mut unique = HashMap::new();
-    for mut position in positions {
-        position.updated_at = trunc_micros(position.updated_at);
-        position.stop_id = position.stop_id.map(|stop| stop.to_uppercase());
-        if let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|geom| &geom.0)
-            && PointE7::from_point(*point).is_none()
-        {
-            tracing::warn!(source = %S::SOURCE, "discarding invalid vehicle coordinates");
-            position.geom = None;
-        }
-        let position = Observation::<S>::from_collected(position)?;
-        match unique.entry(position.vehicle_id.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let old: &Observation<S> = entry.get();
-                if position.updated_at > old.updated_at {
-                    entry.insert(position);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(position);
-            }
-        }
-    }
-    let mut unique: Vec<_> = unique.into_values().collect();
-    unique.sort_by(|a, b| a.vehicle_id.cmp(&b.vehicle_id));
-    let mut live_positions = Vec::with_capacity(unique.len());
-    for mut position in unique {
-        let prior = state.positions.get(&position.vehicle_id);
-        if let Some(existing) = prior {
-            if position.updated_at < existing.updated_at {
-                live_positions.push(existing.clone().into_edge());
-                continue;
-            }
-            if position.updated_at == existing.updated_at {
-                position.geom.clone_from(&existing.geom);
-            }
-        }
-        if prior != Some(&position) {
-            changes.positions += 1;
-            delta.positions.push(position.clone());
-        }
-        if let Some(run) = position.run {
-            let id = run.id;
-            let series = samples.get(&id).map(Arc::as_ref).or_else(|| {
-                baselines
-                    .get(&id)
-                    .map(|&index| &delta.sample_baselines[index].1)
-            });
-            let exists = series
-                .map(|series| sample_store.contains(series, position.updated_at))
-                .transpose()?
-                .unwrap_or(false);
-            if !exists && samples_seen.insert((id, position.updated_at)) {
-                let point = match position.geom.as_ref().map(|geom| &geom.0) {
-                    Some(geo::Geometry::Point(point)) => PointE7::from_point(*point),
-                    _ => None,
-                };
-                let trip_data = trip_payloads
-                    .get(&id)
-                    .or_else(|| state.runs.get(&id).map(|run| &run.metadata.data))
-                    .or_else(|| {
-                        baselines
-                            .get(&id)
-                            .map(|&index| &delta.shadows[index].metadata.data)
-                    });
-                let data = S::sample_from_observation(&position, trip_data);
-                delta.samples.push((
-                    id,
-                    RunSample {
-                        observed_at: position.updated_at,
-                        point,
-                        vehicle_id: position.vehicle_id.clone(),
-                        stop_id: position.stop_id.clone(),
-                        data,
-                    },
-                ));
-            }
-        }
-        live_positions.push(position.into_edge());
-    }
-    let sample_baselines = delta
-        .sample_baselines
-        .iter()
-        .map(|(id, series)| (*id, series))
-        .collect();
-    delta.seals = sample_store.prepare_seals(samples, &sample_baselines, &delta.samples)?;
+    delta.seals = sample_store.prepare_seals(lookup, &delta.samples)?;
     delta.validate(state)?;
-    Ok(Prepared {
+    let mut live_revision = revision.clone();
+    live_revision.shapes = revision.shapes.with_bindings(live_bindings, assets.clone());
+    Ok(PreparedPoll {
         trips,
-        visits: stops,
+        stop_times: stops,
         positions: live_positions,
-        delta,
+        frame: AcceptedPoll {
+            source: S::SOURCE,
+            committed_at: trunc_micros(clock.now()),
+            baselines,
+            payload: S::delta_payload(delta),
+        },
         changes,
-        bindings: live_bindings,
+        network_revision: Arc::new(live_revision),
     })
+}
+
+fn choose_shapes(
+    trips: &[TripRun],
+    stops_by_trip: &HashMap<RunId, Vec<&StopVisit>>,
+    revision: &NetworkRevision,
+) -> anyhow::Result<Vec<(RunId, String)>> {
+    let mut resolved = Vec::new();
+    for trip in trips.iter().filter(|trip| trip.shape_ids.is_empty()) {
+        let Some(route) = revision.routes.get(&trip.route_id) else {
+            continue;
+        };
+        let trip_stops = stops_by_trip
+            .get(&trip.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut candidates: Vec<_> = route
+            .shape_ids
+            .iter()
+            .filter(|shape| revision.shapes.contains_key(shape))
+            .collect();
+        candidates.sort();
+        let mut best = None;
+        let mut most_hits = 0;
+        let route_id = trip.route_id.clone();
+        let stop_shapes: Vec<Option<&Vec<String>>> = trip_stops
+            .iter()
+            .map(|stop| {
+                revision
+                    .route_stop_shapes
+                    .get(&(route_id.clone(), stop.stop_id.clone()))
+            })
+            .collect();
+        for shape in &candidates {
+            let hits = stop_shapes
+                .iter()
+                .filter(|members| members.is_some_and(|members| members.contains(shape)))
+                .count();
+            if hits > most_hits {
+                most_hits = hits;
+                best = Some(*shape);
+            }
+        }
+        if best.is_none() {
+            let points: Vec<_> = trip_stops
+                .iter()
+                .filter_map(|stop| revision.stops.get(&stop.stop_id))
+                .filter_map(|stop| match &stop.geom.0 {
+                    geo::Geometry::Point(point) => Some(point),
+                    _ => None,
+                })
+                .collect();
+            if !points.is_empty() {
+                let mut nearest: Option<(&String, f64)> = None;
+                for shape in candidates {
+                    let Some(geometry) = revision.shape(shape)? else {
+                        continue;
+                    };
+                    let geo::Geometry::LineString(line) = &geometry.0 else {
+                        continue;
+                    };
+                    if line.0.len() < 2 {
+                        continue;
+                    }
+                    let distance = points
+                        .iter()
+                        .map(|point| Euclidean.distance(*point, line))
+                        .sum::<f64>();
+                    if nearest.as_ref().is_none_or(|(id, prior)| {
+                        distance
+                            .total_cmp(prior)
+                            .then_with(|| shape.cmp(id))
+                            .is_lt()
+                    }) {
+                        nearest = Some((shape, distance));
+                    }
+                }
+                best = nearest.map(|(shape, _)| shape);
+            }
+        }
+        if let Some(shape) = best {
+            resolved.push((trip.id, (*shape).clone()));
+        }
+    }
+    Ok(resolved)
 }

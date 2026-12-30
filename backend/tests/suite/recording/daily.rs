@@ -1,15 +1,14 @@
 use std::fs;
 
 use backend::{
-    fixtures::{daily, window::Window, workload::Workload},
     recording::{
         format::{AttemptOutcome, GapReason, PayloadRef, Record, StreamKind},
         policy::CaptureMode,
-        spool::{SegmentIndex, Spool, inspect, scan_segments},
+        spool::{Spool, inspect, read_segment_index, scan_segments},
     },
     source::Source,
-    storage::codec,
 };
+use fixtures::{daily, window::Window, workload::Workload};
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
@@ -162,10 +161,7 @@ fn coverage_excludes_failed_polls_and_rebuilds_index_and_export_verifies_day() {
     );
     let summary = inspect(&root.0, source, true).unwrap();
     assert_eq!(
-        codec::read::<SegmentIndex>(&index_path)
-            .unwrap()
-            .coverage
-            .spans,
+        read_segment_index(&index_path).unwrap().coverage.spans,
         summary.coverage.spans
     );
     fs::remove_file(&index_path).unwrap();

@@ -17,7 +17,11 @@ pub fn expand_gtfs(
     let mut scheduled_trips = Vec::new();
 
     for trip in gtfs.trips.values() {
-        let Some(start_seconds) = trip.stop_times.first().and_then(|stop| stop.arrival_time) else {
+        let Some(start_seconds) = trip
+            .stop_times
+            .first()
+            .and_then(|stop| stop.arrival_time.or(stop.departure_time))
+        else {
             continue;
         };
         let eligible = dates.map(|date| {
@@ -37,7 +41,7 @@ pub fn expand_gtfs(
                     stop_id: st.stop.id.clone(),
                     arrival: st.arrival_time?,
                     departure: st.departure_time?,
-                    stop_sequence: st.stop_sequence as u16,
+                    stop_sequence: u16::try_from(st.stop_sequence).ok()?,
                 })
             })
             .collect();

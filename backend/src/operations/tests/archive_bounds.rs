@@ -2,8 +2,9 @@ use super::*;
 use crate::geometry::Geom;
 use crate::network::types::stop::{NjtBusStopData, StopData};
 use crate::operations::{
-    active::ShapeBinding,
+    history::GpsSample,
     native_types::NjtBus,
+    native_types::ShapeBinding,
     samples::{SampleSeries, SampleStore, SourceSampleSeries},
     tests::support::{njt_sample, njt_series},
     types::trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
@@ -43,17 +44,17 @@ fn run(number: usize, at: Timestamp) -> ArchivedRun {
             stop_id: "stop".into(),
             stop_sequence: 1,
             arrival: at,
-            departure: at + jiff::SignedDuration::from_mins(1),
+            departure: at + jiff::SignedDuration::from_mins(5),
             updated_at: at,
             data: StopTimeData::NjtBus(BusStopTimeData::default()),
         }],
-        samples: SourceSampleSeries::NjtBus(samples),
+        samples: SourceSampleSeries::NjtBus(samples.into()),
         shapes: vec![ShapeBinding {
             provider_shape_id: "shape".into(),
             asset_id: ContentId::hash(b"asset"),
         }],
         min_call: at,
-        max_call: at + jiff::SignedDuration::from_mins(1),
+        max_call: at + jiff::SignedDuration::from_mins(5),
     }
 }
 
@@ -87,8 +88,8 @@ fn open(dir: &std::path::Path) -> ArchiveStore {
     .unwrap()
 }
 
-fn load_head_page(store: &ArchiveStore, date: &str) -> anyhow::Result<Option<ServiceDateHeadPage>> {
-    store.load_selected_heads(&store.manifest, date, |_| true)
+fn load_head_page(store: &ArchiveStore, date: &str) -> anyhow::Result<Option<ServiceHeads>> {
+    store.load_selected_heads(date, |_| true)
 }
 
 #[test]
@@ -112,7 +113,6 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let first = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
-        .runs
         .remove(&id)
         .unwrap();
     let locator = HashMap::from([(date.clone(), vec![id])]);
@@ -125,7 +125,6 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let second = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
-        .runs
         .remove(&id)
         .unwrap();
     assert_eq!(first.passenger.record, second.passenger.record);
@@ -142,7 +141,7 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let SourceSampleSeries::NjtBus(original_series) = &mut original.samples else {
         panic!("expected NJT samples");
     };
-    original_series.insert(njt_sample(GpsSample {
+    std::sync::Arc::make_mut(original_series).insert(njt_sample(GpsSample {
         observed_at: at + jiff::SignedDuration::from_secs(300),
         point: geo::Point::new(-73.0, 41.0),
     }));
@@ -150,7 +149,6 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     let third = load_head_page(&store, &date)
         .unwrap()
         .unwrap()
-        .runs
         .remove(&id)
         .unwrap();
     assert_eq!(second.passenger.record, third.passenger.record);
@@ -159,11 +157,14 @@ fn unchanged_records_reuse_sealed_pages_and_keep_pinned_baselines() {
     assert!(!before.is_disjoint(&after));
     assert_ne!(before, after);
     let selected = store
-        .gps_anchors(
+        .query_service(
             at + jiff::SignedDuration::from_secs(300),
-            &[original.trip.clone()],
+            None,
+            &HashSet::new(),
+            HistoryProjection::Trajectory,
         )
-        .unwrap();
+        .unwrap()
+        .gps;
     assert_eq!(selected[&id].point, geo::Point::new(-73.0, 41.0));
     let pinned = store
         .read_sample_window(
@@ -206,7 +207,7 @@ fn records_preserve_pinned_history_and_failed_publication() {
     let SourceSampleSeries::NjtBus(first_samples) = &mut replacement[0].samples else {
         panic!("expected NJT samples");
     };
-    first_samples.insert(njt_sample(GpsSample {
+    std::sync::Arc::make_mut(first_samples).insert(njt_sample(GpsSample {
         observed_at: at + jiff::SignedDuration::from_secs(90),
         point: geo::Point::new(-72.0, 42.0),
     }));
@@ -216,8 +217,14 @@ fn records_preserve_pinned_history_and_failed_publication() {
         .append_batch_bounded(batch(replacement), 32_768)
         .unwrap();
     let old = pinned
-        .gps_anchors(at + jiff::SignedDuration::from_secs(90), &[run(0, at).trip])
-        .unwrap();
+        .query_service(
+            at + jiff::SignedDuration::from_secs(90),
+            None,
+            &HashSet::new(),
+            HistoryProjection::Trajectory,
+        )
+        .unwrap()
+        .gps;
     assert_eq!(
         old[&first_id].observed_at,
         at + jiff::SignedDuration::from_secs(79)
@@ -262,11 +269,14 @@ fn records_preserve_pinned_history_and_failed_publication() {
     let reopened = open(&dir);
     assert_eq!(
         reopened
-            .gps_anchors(
+            .query_service(
                 at + jiff::SignedDuration::from_secs(90),
-                &[expected[0].trip.clone()]
+                None,
+                &HashSet::new(),
+                HistoryProjection::Trajectory
             )
-            .unwrap()[&first_id]
+            .unwrap()
+            .gps[&first_id]
             .point,
         geo::Point::new(-72.0, 42.0)
     );
@@ -341,30 +351,99 @@ fn live_blocks_include_pinned_roots_until_reader_drops() {
     let id = original.trip.id;
     let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     store.append_batch(batch(vec![original.clone()])).unwrap();
-    let old_block = load_head_page(&store, &date).unwrap().unwrap().runs[&id]
+    let old_block = load_head_page(&store, &date).unwrap().unwrap()[&id]
         .passenger
         .record
         .block;
     let pinned = store.clone();
+    let checkpoint = dir.join("checkpoint");
+    let before = pinned.live_blocks(&checkpoint).unwrap();
     original.trip.original_id = "changed".into();
     store.append_batch(batch(vec![original])).unwrap();
-    let live = store.live_blocks(&dir.join("checkpoint")).unwrap();
-    assert!(live.contains(&old_block));
+    let current = open(&dir).live_blocks(&checkpoint).unwrap();
+    assert!(before.contains(&old_block));
+    assert!(!current.contains(&old_block));
+    assert_eq!(store.live_blocks(&checkpoint).unwrap(), &before | &current);
     drop(pinned);
-    let live = store.live_blocks(&dir.join("checkpoint")).unwrap();
-    assert!(!live.contains(&old_block));
+    assert_eq!(store.live_blocks(&checkpoint).unwrap(), current);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn locator_reads_only_its_bounded_head_page() {
+fn replacing_one_date_keeps_blocks_shared_with_an_unchanged_date() {
+    use crate::operations::tests::support::TempStore;
+
+    let dir = TempStore::new();
+    let checkpoint = dir.root.join("checkpoint");
+    let mut store = open(&dir.root);
+    let mut first = run(0, "2026-06-01T09:00:00Z".parse().unwrap());
+    let second = run(1, "2026-06-02T09:00:00Z".parse().unwrap());
+    store
+        .append_batch(batch(vec![first.clone(), second.clone()]))
+        .unwrap();
+    let before = store.live_blocks(&checkpoint).unwrap();
+    first.trip.original_id = "replacement".into();
+    store.append_batch(batch(vec![first])).unwrap();
+    let after = store.live_blocks(&checkpoint).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(after, open(&dir.root).live_blocks(&checkpoint).unwrap());
+    store.blocks.collect_garbage(&after).unwrap();
+    let reopened = open(&dir.root);
+    reopened
+        .verify_export(second.trip.partition_date, 1)
+        .unwrap();
+}
+
+#[test]
+fn route_queries_follow_the_pinned_root_and_respect_hot_overrides() {
+    let dir = std::env::temp_dir().join(format!("archive-route-{}", uuid::Uuid::new_v4()));
+    let at: Timestamp = "2026-06-01T09:00:00Z".parse().unwrap();
+    let mut store = open(&dir);
+    let mut original = run(0, at);
+    let id = original.trip.id;
+    store.append_batch(batch(vec![original.clone()])).unwrap();
+    let pinned = store.clone();
+    let query = |archive: &ArchiveStore, route: &str, hot: &HashSet<RunId>| {
+        archive
+            .query_service(
+                at,
+                Some(&[route.to_owned()]),
+                hot,
+                HistoryProjection::Passenger,
+            )
+            .unwrap()
+            .service
+            .trips
+    };
+    let empty = HashSet::new();
+    assert_eq!(query(&pinned, "1", &empty)[0].id, id);
+    original.trip.route_id = "2".into();
+    store.append_batch(batch(vec![original])).unwrap();
+    assert!(query(&store, "1", &empty).is_empty());
+    assert_eq!(query(&store, "2", &empty)[0].id, id);
+    assert!(query(&store, "2", &HashSet::from([id])).is_empty());
+    assert_eq!(query(&pinned, "1", &empty)[0].id, id);
+    drop((store, pinned));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn locators_and_time_windows_skip_unrelated_slots_but_gc_traces_them() {
     let dir = std::env::temp_dir().join(format!("archive-pages-{}", uuid::Uuid::new_v4()));
     let at = jiff::tz::TimeZone::UTC
         .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
         .unwrap();
     let mut store = open(&dir);
-    let runs: Vec<_> = (0..130).map(|n| run(n, at)).collect();
+    let mut runs: Vec<_> = (0..130).map(|n| run(n, at)).collect();
+    runs.sort_unstable_by_key(|run| run.trip.id);
+    let later = at + jiff::SignedDuration::from_hours(5);
+    for run in &mut runs[65..] {
+        run.min_call = later;
+        run.max_call = later;
+        run.visits[0].arrival = later;
+        run.visits[0].departure = later;
+    }
     store.append_batch(batch(runs)).unwrap();
     let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
     let root = &store.manifest.partitions[&date].root;
@@ -373,25 +452,41 @@ fn locator_reads_only_its_bounded_head_page() {
     };
     assert!(children.len() >= 2);
     let selected = children[0].first;
-    std::fs::remove_file(
-        store
-            .blocks
-            .root()
-            .join(format!("{}.trsb", children[1].record.block)),
-    )
-    .unwrap();
+    // Corrupt only the last slot: removing the block would also remove the requested leaf.
+    let sibling = children.last().unwrap();
+    assert_eq!(children[0].record.block, sibling.record.block);
+    let path = store.blocks.block_path(sibling.record.block);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let damaged = sibling.last;
     drop(store);
     let store = open(&dir);
     let found = store
-        .shadow_runs(&HashMap::from([(date, vec![selected])]))
+        .shadow_runs(&HashMap::from([(date.clone(), vec![selected])]))
         .unwrap();
     assert!(found.contains_key(&selected));
+    let query =
+        |time| store.query_service(time, None, &HashSet::new(), HistoryProjection::Passenger);
+    assert_eq!(query(at).unwrap().service.trips.len(), 65);
+    assert!(query(later).is_err());
+    assert!(
+        store
+            .shadow_runs(&HashMap::from([(date, vec![damaged])]))
+            .is_err()
+    );
+    assert!(store.live_blocks(&dir.join("checkpoint")).is_err());
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let checkpoint = dir.join("checkpoint");
+    let recovered = store.live_blocks(&checkpoint).unwrap();
+    assert_eq!(recovered, open(&dir).live_blocks(&checkpoint).unwrap());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn updating_one_head_reuses_unrelated_tree_branch() {
+fn sparse_updates_reuse_siblings_and_dense_updates_release_the_old_block() {
     let dir = std::env::temp_dir().join(format!("archive-cow-{}", uuid::Uuid::new_v4()));
     let at = jiff::tz::TimeZone::UTC
         .to_timestamp(jiff::civil::date(2026, 6, 1).at(9, 0, 0, 0))
@@ -408,9 +503,10 @@ fn updating_one_head_reuses_unrelated_tree_branch() {
         panic!("expected branch")
     };
     let mut changed = runs
-        .into_iter()
+        .iter()
         .find(|run| run.trip.id == before[0].first)
-        .unwrap();
+        .unwrap()
+        .clone();
     changed.trip.original_id = "updated".into();
     store.append_batch(batch(vec![changed])).unwrap();
     let HeadNode::Branch(after) = store
@@ -421,6 +517,19 @@ fn updating_one_head_reuses_unrelated_tree_branch() {
         panic!("expected branch")
     };
     assert_eq!(before.last().unwrap().record, after.last().unwrap().record);
+    let untouched = after.last().unwrap();
+    let dense = runs
+        .into_iter()
+        .filter(|run| run.trip.id < untouched.first)
+        .collect();
+    store.append_batch(batch(dense)).unwrap();
+    let live = store.live_blocks(&dir.join("checkpoint")).unwrap();
+    assert!(!live.contains(&untouched.record.block));
+    store.blocks.collect_garbage(&live).unwrap();
+    let found = store
+        .shadow_runs(&HashMap::from([(date, vec![untouched.last])]))
+        .unwrap();
+    assert!(found.contains_key(&untouched.last));
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -441,7 +550,6 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
     )
     .unwrap()
     .unwrap()
-    .runs
     .remove(&id)
     .unwrap();
     std::fs::remove_file(
@@ -451,9 +559,11 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
             .join(format!("{}.trsb", entry.dictionary.block)),
     )
     .unwrap();
-    let (trips, _, _) = store
-        .query_service(at, None, &HashSet::new(), ArchiveProjection::Passenger)
-        .unwrap();
+    let trips = store
+        .query_service(at, None, &HashSet::new(), HistoryProjection::Passenger)
+        .unwrap()
+        .service
+        .trips;
     assert_eq!(trips.len(), 1);
     std::fs::remove_file(
         store
@@ -464,14 +574,16 @@ fn passenger_projection_skips_dictionary_and_route_filter_skips_passenger() {
     .unwrap();
     drop(store);
     let store = open(&dir);
-    let (trips, _, _) = store
+    let trips = store
         .query_service(
             at,
             Some(&["other".into()]),
             &HashSet::new(),
-            ArchiveProjection::Passenger,
+            HistoryProjection::Passenger,
         )
-        .unwrap();
+        .unwrap()
+        .service
+        .trips;
     assert!(trips.is_empty());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -501,16 +613,17 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
     );
     store.append_batch(input.clone()).unwrap();
     let date = partition_key(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
-    let first = load_head_page(&store, &date).unwrap().unwrap().runs[&original.trip.id]
+    let first = load_head_page(&store, &date).unwrap().unwrap()[&original.trip.id]
         .dictionary
         .clone();
     let native: DictionaryRecord<String, String, Geom, NjtBusStopData> =
         store.blocks.read(&first).unwrap();
     assert_eq!(native.stops["stop"].1.stop_code, "10001");
     assert_eq!(native.stops["another"].1.stop_code, "20002");
-    let (_, _, retained) = store
-        .query_service(at, None, &HashSet::new(), ArchiveProjection::Trajectory)
-        .unwrap();
+    let retained = store
+        .query_service(at, None, &HashSet::new(), HistoryProjection::Trajectory)
+        .unwrap()
+        .dictionary;
     assert_eq!(retained.routes["1"], "123456");
     assert!(
         matches!(&retained.stops["another"].1, StopData::NjtBus(data) if data.stop_code == "20002")
@@ -518,8 +631,7 @@ fn dictionaries_are_canonical_source_typed_and_reconstruct_for_trajectory() {
     let mut reordered = input.clone();
     reordered.dictionary.stops = input.dictionary.stops.into_iter().collect();
     store.append_batch(reordered).unwrap();
-    let second =
-        &load_head_page(&store, &date).unwrap().unwrap().runs[&original.trip.id].dictionary;
+    let second = &load_head_page(&store, &date).unwrap().unwrap()[&original.trip.id].dictionary;
     assert_eq!(&first, second);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -541,9 +653,10 @@ fn actual_calls_not_interval_overlap_control_inclusive_selection() {
     store.append_batch(batch(vec![original.clone()])).unwrap();
     assert!(
         store
-            .query_service(at, None, &HashSet::new(), ArchiveProjection::Passenger)
+            .query_service(at, None, &HashSet::new(), HistoryProjection::Passenger)
             .unwrap()
-            .0
+            .service
+            .trips
             .is_empty()
     );
     original.visits[0].arrival = at;
@@ -551,9 +664,12 @@ fn actual_calls_not_interval_overlap_control_inclusive_selection() {
     original.min_call = original.visits[0].arrival;
     original.max_call = original.visits[0].departure;
     store.append_batch(batch(vec![original])).unwrap();
-    let (trips, visits, _) = store
-        .query_service(at, None, &HashSet::new(), ArchiveProjection::Passenger)
-        .unwrap();
+    let service = store
+        .query_service(at, None, &HashSet::new(), HistoryProjection::Passenger)
+        .unwrap()
+        .service;
+    let trips = service.trips;
+    let visits = service.stop_times;
     assert_eq!(trips.len(), 1);
     assert_eq!(visits[0].arrival, at);
     assert_eq!(
@@ -562,4 +678,92 @@ fn actual_calls_not_interval_overlap_control_inclusive_selection() {
     );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_dictionaries_keep_distinct_historical_values_after_export() {
+    use crate::operations::tests::support::TempStore;
+
+    let hot = TempStore::new();
+    let cold = TempStore::new();
+    let mut store = open(&hot.root);
+    let at: Timestamp = "2026-06-01T09:00:00Z".parse().unwrap();
+    let make_run = |number| {
+        let mut archived = run(number, at);
+        archived.shapes.clear();
+        archived.trip.shape_ids.clear();
+        archived
+    };
+    let a = make_run(1);
+    let mut repeated = make_run(2);
+    let mut extra = repeated.visits[0].clone();
+    extra.stop_sequence = 2;
+    repeated.visits.push(extra);
+    let mut other_route = make_run(3);
+    other_route.trip.route_id = "2".into();
+    let mut initial = batch(vec![a.clone(), repeated.clone(), other_route.clone()]);
+    initial
+        .dictionary
+        .routes
+        .insert("2".into(), "abcdef".into());
+    store.append_batch(initial).unwrap();
+
+    let same = make_run(4);
+    store.append_batch(batch(vec![same.clone()])).unwrap();
+    let changed = make_run(5);
+    let mut revision = batch(vec![changed.clone()]);
+    revision
+        .dictionary
+        .routes
+        .insert("1".into(), "654321".into());
+    revision.dictionary.stops.get_mut("stop").unwrap().0 = Geom::from(geo::Point::new(-73., 41.));
+    store.append_batch(revision).unwrap();
+
+    let date = a.trip.partition_date;
+    let key = partition_key(date);
+    let heads = load_head_page(&store, &key).unwrap().unwrap();
+    let first = &heads[&a.trip.id].dictionary;
+    assert_eq!(first, &heads[&repeated.trip.id].dictionary);
+    assert_ne!(first, &heads[&other_route.trip.id].dictionary);
+    assert_ne!(
+        first, &heads[&same.trip.id].dictionary,
+        "exercise different input blocks"
+    );
+    let shapes = ShapeAssets::open_dir(&hot.root.join("shapes")).unwrap();
+    let dest = ShapeAssets::open_dir(&cold.root.join("shapes")).unwrap();
+    assert_eq!(
+        store
+            .export_partition(date, &cold.root, &shapes, &dest)
+            .unwrap(),
+        5
+    );
+    let sealed = open(&cold.root);
+    sealed.verify_export(date, 5).unwrap();
+    sealed.collect_export_garbage().unwrap();
+    drop(sealed);
+    let reopened = open(&cold.root);
+    let heads = load_head_page(&reopened, &key).unwrap().unwrap();
+    let first = &heads[&a.trip.id].dictionary;
+    assert_eq!(first, &heads[&same.trip.id].dictionary);
+    let old = reopened.read_dictionary(first).unwrap();
+    let new = reopened
+        .read_dictionary(&heads[&changed.trip.id].dictionary)
+        .unwrap();
+    assert_eq!(old.routes["1"], "123456");
+    assert_eq!(new.routes["1"], "654321");
+    assert_eq!(old.stops["stop"].0, Geom::from(geo::Point::new(-74., 40.)));
+    assert_eq!(new.stops["stop"].0, Geom::from(geo::Point::new(-73., 41.)));
+    let filtered = reopened
+        .query_service(
+            at,
+            Some(&["2".to_owned()]),
+            &HashSet::new(),
+            HistoryProjection::Trajectory,
+        )
+        .unwrap()
+        .dictionary;
+    assert_eq!(
+        filtered.routes,
+        HashMap::from([("2".to_owned(), "abcdef".to_owned())])
+    );
 }

@@ -1,11 +1,10 @@
 use super::super::super::{
     calculator::compute_trajectory,
     geometry::build_shape_geometry,
-    interpolation::PchipMethod,
     types::{TrajectoryConfig, TrajectoryStop},
 };
 use super::*;
-use crate::network::types::stop::NjtBusStopData;
+use crate::network::types::stop::{NjtBusStopData, StopData};
 use crate::operations::types::{
     position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
     trip::{BusStopTimeData, StopTimeData},
@@ -72,11 +71,10 @@ fn schedule_fallback_preserves_reported_dwell_and_motion() {
     assert_eq!(k.knots[1].t_event - k.knots[0].t_event, 20.0);
     assert_eq!(k.knots[0].s_m, k.knots[1].s_m);
     let result = compute_trajectory(
-        &NjtBusBuilder,
+        Source::NjtBus,
         &t,
         None,
         &g,
-        &PchipMethod,
         &TrajectoryConfig::for_source(Source::NjtBus),
     )
     .unwrap();

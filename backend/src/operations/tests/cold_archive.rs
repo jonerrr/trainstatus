@@ -390,6 +390,17 @@ fn midnight_window_reads_both_sides_of_handoff() {
     let trajectories = rt
         .block_on(owner.load_trajectories(source, before))
         .unwrap();
+    assert_eq!(service.trips, trajectories.service.trips);
+    assert_eq!(service.stop_times, trajectories.service.stop_times);
+    assert_eq!(service.anchors.len(), 1);
+    assert_eq!(service.anchors[&a].observed_at, before);
+    assert!(trajectories.service.anchors.is_empty());
+    assert_eq!(trajectories.anchors.len(), 1);
+    assert_eq!(trajectories.anchors[&a].observed_at, before);
+    assert_eq!(
+        Some(trajectories.anchors[&a].point),
+        service.anchors[&a].point
+    );
     for result in [service, trajectories.service] {
         let mut ids = [a, b];
         ids.sort();
@@ -423,7 +434,7 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
     *clock.lock().unwrap() = at + SignedDuration::from_hours(120);
     owner.commit(empty_snapshot(source)).unwrap();
     let handle = &owner.sources[source.index()];
-    let archive = handle.hot.read().unwrap().archive.clone();
+    let archive = owner.with_writer(source, |writer, _| writer.archive.clone());
     let copied = owner
         .cold
         .as_ref()

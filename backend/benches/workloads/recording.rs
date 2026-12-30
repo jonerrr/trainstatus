@@ -2,13 +2,10 @@
 
 use super::{BenchRoot, history_probe, memory_kib, process_write_bytes, storage_breakdown};
 use anyhow::{Result, bail, ensure};
-use backend::{
-    fixtures::{
-        replay::{self, Options},
-        window::Window,
-    },
-    recording::coverage::MAX_GAP,
-    source::Source,
+use backend::{recording::coverage::MAX_GAP, source::Source};
+use fixtures::{
+    replay::{self, Options},
+    window::Window,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};

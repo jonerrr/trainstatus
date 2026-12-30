@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use geo::{LineString, Point};
-use proj4rs::Proj;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::geometry::{
+    cumulative_distances, dedup_consecutive_coords, project_linestring_wgs84_to_epsg,
+    project_point_onto_line, project_point_wgs84_to_epsg, with_wgs84_projectors,
+};
 use crate::integrations::{
-    http,
+    http, oba,
     provider::{Input, Inputs},
 };
 use crate::network::types::route::MtaBusDirection;
@@ -25,11 +28,6 @@ use crate::network::types::stop::Stop;
 use crate::network::types::stop::StopData;
 use crate::source::Source;
 use crate::sources::mta_bus::AGENCIES;
-use crate::trajectory::geometry::cumulative_distances;
-use crate::trajectory::geometry::project_linestring_wgs84_to_epsg;
-use crate::trajectory::geometry::project_point_onto_line;
-use crate::trajectory::geometry::project_point_wgs84_to_epsg;
-use crate::trajectory::types::source_projected_epsg_code;
 
 const BUS_INFRASTRUCTURE_URL: &str = concat!(
     env!("MTA_API_URL"),
@@ -118,12 +116,6 @@ struct ObaStopGroup {
 struct ObaStaticData {
     routes: Vec<ObaRoute>,
     stops_by_route: BTreeMap<String, ObaRouteStops>,
-}
-
-#[derive(Deserialize)]
-struct ObaResponse<T> {
-    code: u16,
-    data: T,
 }
 
 #[derive(Deserialize)]
@@ -414,6 +406,7 @@ fn build_shape_lines(shapes: &HeliumBusShapes) -> HashMap<String, LineString> {
             }
         }
 
+        let coords = dedup_consecutive_coords(coords);
         if coords.len() >= 2 {
             lines.insert(shape_id.clone(), LineString::new(coords));
         }
@@ -432,67 +425,61 @@ fn shape_stop_orders<'a>(
     shape_to_stops: &HashMap<&'a str, Vec<String>>,
     stops: &[HeliumBusStop],
 ) -> HashMap<&'a str, HashMap<String, i16>> {
-    let epsg = source_projected_epsg_code(Source::MtaBus);
-    let (Ok(proj_wgs84), Ok(proj_target)) =
-        (Proj::from_epsg_code(4326), Proj::from_epsg_code(epsg))
-    else {
+    let Some(orders) = with_wgs84_projectors(6538, |proj_wgs84, proj_target| {
+        // Project every stop once up front — stops are shared across many shapes.
+        let stop_points: HashMap<String, Point<f64>> = stops
+            .iter()
+            .filter_map(|s| {
+                let point = Point::new(s.longitude, s.latitude);
+                let projected = project_point_wgs84_to_epsg(&point, proj_wgs84, proj_target)?;
+                Some((s.stop_id.to_string(), projected))
+            })
+            .collect();
+
+        let mut orders = HashMap::with_capacity(shape_to_stops.len());
+
+        for (&shape_id, stop_ids) in shape_to_stops {
+            let Some(line) = shape_lines.get(shape_id) else {
+                continue;
+            };
+            let Some(projected_line) =
+                project_linestring_wgs84_to_epsg(line, proj_wgs84, proj_target)
+            else {
+                continue;
+            };
+            let cum_dist = cumulative_distances(&projected_line);
+
+            let mut positions: Vec<(&str, f64)> = stop_ids
+                .iter()
+                .filter_map(|stop_id| {
+                    let point = stop_points.get(stop_id)?;
+                    let along = project_point_onto_line(point, &projected_line, &cum_dist)?;
+                    Some((stop_id.as_str(), along))
+                })
+                .collect();
+
+            // Ties (a shape passing the same point twice) break on stop id so the
+            // import stays deterministic across runs.
+            positions.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+            positions.dedup_by(|a, b| a.0 == b.0);
+
+            let sequences = positions
+                .into_iter()
+                .enumerate()
+                .map(|(i, (stop_id, _))| (stop_id.to_string(), i as i16))
+                .collect();
+            orders.insert(shape_id, sequences);
+        }
+
+        orders
+    }) else {
         tracing::error!(
             trainstatus.source = Source::MtaBus.as_str(),
-            epsg,
+            epsg = 6538u16,
             "Failed to build projections; stop sequences will be 0"
         );
         return HashMap::new();
     };
-
-    // Project every stop once up front — stops are shared across many shapes.
-    let stop_points: HashMap<String, Point<f64>> = stops
-        .iter()
-        .filter_map(|s| {
-            let point = Point::new(s.longitude, s.latitude);
-            let projected = project_point_wgs84_to_epsg(&point, &proj_wgs84, &proj_target)?;
-            Some((s.stop_id.to_string(), projected))
-        })
-        .collect();
-
-    let mut orders = HashMap::with_capacity(shape_to_stops.len());
-
-    for (&shape_id, stop_ids) in shape_to_stops {
-        let Some(line) = shape_lines.get(shape_id) else {
-            continue;
-        };
-        let Some(projected_line) =
-            project_linestring_wgs84_to_epsg(line, &proj_wgs84, &proj_target)
-        else {
-            continue;
-        };
-        let cum_dist = cumulative_distances(&projected_line);
-
-        let mut positions: Vec<(&str, f64)> = stop_ids
-            .iter()
-            .filter_map(|stop_id| {
-                let point = stop_points.get(stop_id)?;
-                let along = project_point_onto_line(point, &projected_line, &cum_dist)?;
-                Some((stop_id.as_str(), along))
-            })
-            .collect();
-
-        // Ties (a shape passing the same point twice) break on stop id so the
-        // import stays deterministic across runs.
-        positions.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(b.0))
-        });
-        positions.dedup_by(|a, b| a.0 == b.0);
-
-        let sequences = positions
-            .into_iter()
-            .enumerate()
-            .map(|(i, (stop_id, _))| (stop_id.to_string(), i as i16))
-            .collect();
-        orders.insert(shape_id, sequences);
-    }
-
     orders
 }
 
@@ -517,26 +504,26 @@ async fn fetch_oba<T: DeserializeOwned>(
         .pop_if_empty()
         .push(method)
         .push(&format!("{id}.json"));
-    let response: ObaResponse<T> = inputs
-        .json(Input::keyed(method, id), |providers| {
-            http::static_data().get(url).query(&[
-                ("key", providers.mta_oba_api_key.as_str()),
-                ("version", "2"),
-                ("includePolylines", "false"),
-            ])
-        })
-        .await?;
-    if response.code != 200 {
-        inputs.mark_malformed(Input::keyed(method, id));
-        anyhow::bail!("OBA {method} {id} returned code {}", response.code);
-    }
-    Ok(response.data)
+    oba::fetch_json(inputs, Input::keyed(method, id), |providers| {
+        http::static_data().get(url).query(&[
+            ("key", providers.mta_oba_api_key.as_str()),
+            ("version", "2"),
+            ("includePolylines", "false"),
+        ])
+    })
+    .await
 }
 
 async fn fetch_oba_static(inputs: Inputs<'_>) -> anyhow::Result<ObaStaticData> {
+    let agency_lists = futures::future::try_join_all(
+        AGENCIES
+            .iter()
+            .copied()
+            .map(|agency| fetch_oba::<ObaRouteList>(inputs, "routes-for-agency", agency)),
+    )
+    .await?;
     let mut routes = Vec::new();
-    for agency in AGENCIES {
-        let response: ObaRouteList = fetch_oba(inputs, "routes-for-agency", agency).await?;
+    for response in agency_lists {
         routes.extend(response.list);
     }
     let route_ids: Vec<_> = routes.iter().map(|route| route.id.clone()).collect();

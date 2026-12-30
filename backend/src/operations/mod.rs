@@ -1,4 +1,14 @@
-pub mod active;
+// Operations shared by all sources stay statically typed inside each arm.
+macro_rules! with_source {
+    ($kind:ident, $value:expr, |$inner:ident| $body:expr) => {
+        match $value {
+            $kind::MtaBus($inner) => $body,
+            $kind::MtaSubway($inner) => $body,
+            $kind::NjtBus($inner) => $body,
+        }
+    };
+}
+
 pub mod archive;
 pub mod checkpoint;
 pub mod cold;

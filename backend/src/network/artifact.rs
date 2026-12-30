@@ -38,8 +38,7 @@ pub struct NetworkBundle {
     pub schedules: Vec<ScheduledTripRecord>,
     pub trip_patterns: HashMap<String, TripPattern>,
     pub stop_remap: HashMap<String, String>,
-    pub catalog_body: Vec<u8>,
-    pub catalog_etag: String,
+    pub catalog: super::catalog::CatalogResponse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,40 +48,13 @@ pub struct NetworkManifest {
     pub updated_at: Timestamp,
     pub trip_patterns: Vec<String>,
     pub stop_remap: Vec<String>,
-    pub catalog_etag: String,
     pub routes: Vec<String>,
     pub route_stops: Vec<String>,
     pub stops: Vec<String>,
     pub shape_bindings: Vec<String>,
     pub schedule_templates: Vec<String>,
     pub schedules: Vec<String>,
-    pub catalog: Vec<String>,
 }
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CatalogPart(#[serde(with = "serde_bytes")] Vec<u8>);
-
-#[derive(Serialize)]
-struct CatalogPartRef<'a>(#[serde(with = "serde_bytes")] &'a [u8]);
-
-fn read_catalog(root: &Path, manifest: &NetworkManifest) -> anyhow::Result<Vec<u8>> {
-    let parts = read_blob_union::<CatalogPart>(root, &manifest.catalog)?;
-    Ok(parts.into_iter().flat_map(|part| part.0).collect())
-}
-
-pub fn write_catalog(root: &Path, body: &[u8]) -> anyhow::Result<Vec<String>> {
-    write_catalog_parts(root, body, super::chunks::CHUNK_PAYLOAD_MAX - 1024)
-}
-
-fn write_catalog_parts(root: &Path, body: &[u8], part_size: usize) -> anyhow::Result<Vec<String>> {
-    body.chunks(part_size)
-        .map(|part| super::chunks::write_immutable_blob(root, &[CatalogPartRef(part)]))
-        .collect()
-}
-
-#[cfg(test)]
-#[path = "tests/artifact.rs"]
-mod tests;
 
 #[derive(Serialize, Deserialize)]
 pub struct ShapeRecord {
@@ -376,10 +348,7 @@ pub fn revision_from_bundle(
     }));
     revision.revision_id = bundle.revision_id;
     revision.imported_at = bundle.updated_at;
-    revision.catalog = Some(std::sync::Arc::new(super::catalog::CatalogResponse {
-        body: bytes::Bytes::from(bundle.catalog_body),
-        etag: bundle.catalog_etag,
-    }));
+    revision.catalog = Some(std::sync::Arc::new(bundle.catalog));
     Ok(revision)
 }
 
@@ -388,11 +357,13 @@ pub fn revision_from_manifest(
     manifest: &NetworkManifest,
     shape_assets: super::assets::ShapeAssets,
     shape_cache: super::shape_index::GeometryCache,
+    catalog_encoder: super::catalog::CatalogEncoder,
 ) -> anyhow::Result<super::index::NetworkRevision> {
     let routes = read_routes(root, manifest)?;
     let mut stops = read_stops(root, manifest)?;
     let memberships = read_route_stops(root, manifest)?;
     super::dataset::attach_stop_routes(&mut stops, &memberships);
+    let catalog = catalog_encoder(manifest.source, &routes, &stops)?;
     let ids = read_blob_union::<ShapeRecord>(root, &manifest.shape_bindings)?
         .into_iter()
         .map(|record| (record.id, record.geometry))
@@ -422,10 +393,7 @@ pub fn revision_from_manifest(
     }));
     revision.revision_id = manifest.revision_id;
     revision.imported_at = manifest.updated_at;
-    revision.catalog = Some(std::sync::Arc::new(super::catalog::CatalogResponse {
-        body: bytes::Bytes::from(read_catalog(root, manifest)?),
-        etag: manifest.catalog_etag.clone(),
-    }));
+    revision.catalog = Some(std::sync::Arc::new(catalog));
     Ok(revision)
 }
 
@@ -505,57 +473,19 @@ pub fn write_source_tree(
     let mut remap: Vec<_> = bundle.stop_remap.iter().collect();
     remap.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let stop_remap = write_chunk_blobs(storage_root, &remap, "stop_remap")?;
-    let catalog = write_catalog(storage_root, &bundle.catalog_body)?;
     let manifest = NetworkManifest {
         source: bundle.source,
         revision_id: bundle.revision_id,
         updated_at: bundle.updated_at,
         trip_patterns,
         stop_remap,
-        catalog_etag: bundle.catalog_etag.clone(),
         routes,
         route_stops,
         stops,
         shape_bindings,
         schedule_templates,
         schedules,
-        catalog,
     };
     crate::storage::codec::write_atomic(&dir.join(MANIFEST_NAME), &manifest)?;
-    prune_orphans(dir, &manifest)?;
     Ok(shape_ids)
-}
-
-fn prune_orphans(dir: &Path, manifest: &NetworkManifest) -> anyhow::Result<()> {
-    let mut keep: HashMap<&str, ()> = HashMap::new();
-    keep.insert(MANIFEST_NAME, ());
-    for name in manifest
-        .trip_patterns
-        .iter()
-        .chain(&manifest.stop_remap)
-        .chain(&manifest.routes)
-        .chain(&manifest.route_stops)
-        .chain(&manifest.stops)
-        .chain(&manifest.shape_bindings)
-        .chain(&manifest.schedule_templates)
-        .chain(&manifest.schedules)
-        .chain(&manifest.catalog)
-    {
-        keep.insert(name.as_str(), ());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.ends_with(".trst") {
-            continue;
-        }
-        if keep.contains_key(name) {
-            continue;
-        }
-        std::fs::remove_file(entry.path())?;
-    }
-    Ok(())
 }

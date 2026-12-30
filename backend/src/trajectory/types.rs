@@ -169,9 +169,9 @@ pub struct HotSnapshot {
 }
 
 impl HotSnapshot {
-    pub fn empty() -> Self {
+    pub fn empty(generated_at: Timestamp) -> Self {
         Self {
-            generated_at: Timestamp::now(),
+            generated_at,
             committed_at: None,
             trips: Vec::new(),
             plans: std::collections::HashMap::new(),
@@ -180,10 +180,10 @@ impl HotSnapshot {
         }
     }
 
-    pub fn historical_from(mut trips: Vec<TripRender>) -> Self {
+    pub fn historical_from(mut trips: Vec<TripRender>, generated_at: Timestamp) -> Self {
         trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
         Self {
-            generated_at: Timestamp::now(),
+            generated_at,
             committed_at: None,
             trips,
             plans: std::collections::HashMap::new(),

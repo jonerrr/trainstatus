@@ -46,7 +46,13 @@ async fn capture_only_refresh_does_not_block_or_fail_fresh_ensure_updated() {
     let dir = TempDir::new("capture-refresh");
     let storage = Storage::open(&dir.0).unwrap();
     let index = NetworkIndex::new();
-    let network = Network::new(storage, index, Clock::System).unwrap();
+    let network = Network::new(
+        storage,
+        index,
+        Clock::System,
+        backend::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut dataset = NetworkDataset::new(Source::MtaBus);
     dataset.routes.push(Route {
         id: "B1".into(),

@@ -111,11 +111,12 @@ async fn catalog_preserves_static_detail_and_validates_with_etag() {
         "platform edges remain in the catalog"
     );
 
-    for validator in [
-        etag.clone(),
-        format!("W/{etag}"),
-        format!("\"other\", {etag}"),
-    ] {
+    assert!(
+        etag.starts_with("W/\""),
+        "compressed JSON responses must emit weak ETags, got {etag}"
+    );
+    let strong_etag = etag.strip_prefix("W/").unwrap().to_owned();
+    for validator in [etag.clone(), strong_etag, format!("\"other\", {etag}")] {
         server
             .get("/catalog/mta_subway")
             .add_header(IF_NONE_MATCH, validator)

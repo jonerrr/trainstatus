@@ -1,6 +1,6 @@
-use crate::feed::FeedMessage;
-use crate::source::Source;
 use anyhow::Context;
+use backend::feed::FeedMessage;
+use backend::source::Source;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -205,7 +205,7 @@ impl Staging {
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let path = parent.join(format!(".trainstatus-export-{}", uuid::Uuid::new_v4()));
+        let path = parent.join(format!(".trainstatus-export-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&path).with_context(|| format!("create {}", path.display()))?;
         Ok(Self {
             path,

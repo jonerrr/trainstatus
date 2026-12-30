@@ -25,24 +25,31 @@ const TRIP_UPDATES: &str = "mta_bus-trips";
 const VEHICLE_POSITIONS: &str = "mta_bus-positions";
 
 impl MtaBusRealtime {
-    /// Fetch OBA data from all MTA agencies
+    /// Fetch OBA data from all MTA agencies concurrently.
     async fn fetch_oba_data(&self, inputs: Inputs<'_>) -> anyhow::Result<Vec<oba::VehicleStatus>> {
-        let mut all_vehicles = vec![];
-
-        for agency in AGENCIES {
+        let results = futures::future::join_all(AGENCIES.iter().copied().map(|agency| {
             let url = format!(
                 "https://bustime.mta.info/api/where/vehicles-for-agency/{}.json",
                 agency
             );
+            async move {
+                (
+                    agency,
+                    oba::fetch_vehicles(inputs, agency, |providers| {
+                        http::realtime()
+                            .get(url)
+                            .query(&[("key", providers.mta_oba_api_key.as_str())])
+                            .timeout(std::time::Duration::from_secs(5))
+                    })
+                    .await,
+                )
+            }
+        }))
+        .await;
 
-            match oba::fetch_vehicles(inputs, agency, |providers| {
-                http::realtime()
-                    .get(url)
-                    .query(&[("key", providers.mta_oba_api_key.as_str())])
-                    .timeout(std::time::Duration::from_secs(5))
-            })
-            .await
-            {
+        let mut all_vehicles = vec![];
+        for (agency, result) in results {
+            match result {
                 Ok(vehicles) => {
                     debug!(
                         trainstatus.source = Source::MtaBus.as_str(),
@@ -120,11 +127,7 @@ impl MtaBusRealtime {
 
         // TODO: handle cancelled trips using vehicle.schedule_relationship
         // Extract vehicle/bus ID from the TripUpdate
-        let vehicle = match update.vehicle {
-            Some(v) => v,
-            None => return (None, vec![]),
-        };
-        let vehicle_id = match vehicle.id {
+        let vehicle_id = match gtfs_realtime::vehicle_id(update.vehicle.as_ref()) {
             Some(id) => parse_prefixed_id(id),
             None => return (None, vec![]),
         };
@@ -233,8 +236,7 @@ impl MtaBusRealtime {
         vehicle: VehiclePosition,
         observed_at: Option<Timestamp>,
     ) -> Option<CollectedObservation> {
-        let vehicle_desc = vehicle.vehicle?;
-        let vehicle_id = parse_prefixed_id(vehicle_desc.id?);
+        let vehicle_id = parse_prefixed_id(gtfs_realtime::vehicle_id(vehicle.vehicle.as_ref())?);
 
         let position = vehicle.position?;
         let stop_id = vehicle.stop_id;
@@ -287,6 +289,7 @@ impl MtaBusRealtime {
             .collect();
         let mut trips = Vec::new();
         let mut positions = Vec::new();
+        let mut position_trip_hints = Vec::new();
         for feed in feeds {
             let observed_at = feed
                 .header
@@ -300,27 +303,64 @@ impl MtaBusRealtime {
                         trips.push((trip, times));
                     }
                 }
-                if let Some(vehicle) = entity.vehicle
-                    && let Some(mut position) = self.process_vehicle(vehicle, observed_at)
-                {
-                    if let Some(oba) = oba_map.get(&position.vehicle_id)
-                        && let PositionData::MtaBus(data) = &mut position.data
-                    {
-                        data.passengers = oba.occupancy_count;
-                        data.capacity = oba.occupancy_capacity;
-                        data.status = Some(oba.status.clone());
-                        data.phase = Some(oba.phase.clone());
+                if let Some(vehicle) = entity.vehicle {
+                    let hint = vehicle.trip.as_ref().and_then(|t| {
+                        let trip_id = t.trip_id.as_deref()?;
+                        let date = t
+                            .start_date
+                            .as_deref()
+                            .and_then(|d| jiff::civil::Date::strptime("%Y%m%d", d).ok());
+                        Some((trip_id.to_owned(), date))
+                    });
+                    if let Some(mut position) = self.process_vehicle(vehicle, observed_at) {
+                        if let Some(oba) = oba_map.get(&position.vehicle_id)
+                            && let PositionData::MtaBus(data) = &mut position.data
+                        {
+                            data.passengers = oba.occupancy_count;
+                            data.capacity = oba.occupancy_capacity;
+                            data.status = Some(oba.status.clone());
+                            data.phase = Some(oba.phase.clone());
+                        }
+                        position_trip_hints.push(hint);
+                        positions.push(position);
                     }
-                    positions.push(position);
                 }
             }
         }
+        let run_by_id: HashMap<_, _> = trips
+            .iter()
+            .map(|(trip, _)| (trip.id, (RunRef::from(trip), trip.vehicle_id.as_str())))
+            .collect();
+        let mut by_original_id: HashMap<&str, Vec<(RunRef, &str)>> = HashMap::new();
         let vehicle_to_trip: HashMap<_, _> = trips
             .iter()
-            .map(|(trip, _)| (trip.vehicle_id.as_str(), RunRef::from(trip)))
+            .map(|(trip, _)| {
+                let run_ref = RunRef::from(trip);
+                by_original_id
+                    .entry(trip.original_id.as_str())
+                    .or_default()
+                    .push((run_ref, trip.vehicle_id.as_str()));
+                (trip.vehicle_id.as_str(), run_ref)
+            })
             .collect();
-        for position in &mut positions {
-            position.trip_id = vehicle_to_trip.get(position.vehicle_id.as_str()).copied();
+        for (position, hint) in positions.iter_mut().zip(position_trip_hints) {
+            let from_trip = hint.and_then(|(trip_id, start_date)| {
+                if let Some(date) = start_date {
+                    run_by_id
+                        .get(&RunId::scheduled_bus(Source::MtaBus, &trip_id, date))
+                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str())
+                        .map(|(run_ref, _)| *run_ref)
+                } else {
+                    let mut matching = by_original_id
+                        .get(trip_id.as_str())?
+                        .iter()
+                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str());
+                    let (only, _) = matching.next()?;
+                    matching.next().is_none().then_some(*only)
+                }
+            });
+            position.trip_id =
+                from_trip.or_else(|| vehicle_to_trip.get(position.vehicle_id.as_str()).copied());
         }
         CollectedSnapshot {
             source: Source::MtaBus,

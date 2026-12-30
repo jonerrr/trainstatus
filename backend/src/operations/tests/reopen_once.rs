@@ -9,13 +9,13 @@ use crate::{
         },
     },
     operations::{
-        active::{ArchivedRun, DeltaPayload, RetainedDictionary},
-        archive::ArchiveBatch,
+        archive::{ArchiveBatch, ArchivedRun, RetainedDictionary},
         history::GpsSample,
         identity::RunRef,
+        native_poll::DeltaPayload,
         types::{
             position::{NjtBusPositionData, PositionData, VehicleObservation},
-            trip::{BusStopTimeData, NjtBusData, StopTimeData, TripData},
+            trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData},
         },
     },
     utils::clock::Clock,
@@ -112,7 +112,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
         let visits = input.trips[0].1.clone();
         owner.with_writer(source, move |writer, hot| {
             let samples = crate::operations::tests::support::njt_series(
-                &hot.read().unwrap().active.sample_store,
+                hot.read().unwrap().active.sample_store(),
                 [GpsSample {
                     observed_at: at,
                     point: geo::Point::new(-74.0, 40.7),
@@ -251,7 +251,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
         let visits = input.trips[0].1.clone();
         owner.with_writer(source, move |writer, hot| {
             let samples = crate::operations::tests::support::njt_series(
-                &hot.read().unwrap().active.sample_store,
+                hot.read().unwrap().active.sample_store(),
                 [GpsSample {
                     observed_at: at,
                     point: geo::Point::new(-74.0, 40.7),

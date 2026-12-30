@@ -1,5 +1,5 @@
 use super::publication::NetworkPublication;
-use super::retired::{RetiredNetworkIndex, RetiredRoute, RetiredShape, RetiredStop};
+use super::retired::RetiredNetworkIndex;
 use super::{
     catalog::CatalogResponse,
     dataset::NetworkDataset,
@@ -53,7 +53,71 @@ pub struct NetworkRevision {
     pub route_stop_shapes: Arc<HashMap<(String, String), Vec<String>>>,
     pub trip_patterns: Arc<HashMap<String, TripPattern>>,
     pub stop_remap: Arc<HashMap<String, String>>,
+    pub gtfs_stop_to_station: Arc<HashMap<String, String>>,
     pub scheduled_trips: Arc<HashMap<String, HashMap<String, ScheduledTripEntry>>>,
+}
+
+fn index_routes(routes: impl IntoIterator<Item = Route>) -> HashMap<String, IndexedRoute> {
+    routes
+        .into_iter()
+        .map(|route| {
+            let shape_ids = match route.data {
+                RouteData::MtaBus(data) => data.shape_ids,
+                RouteData::MtaSubway | RouteData::NjtBus => Vec::new(),
+            };
+            (
+                route.id.to_uppercase(),
+                IndexedRoute {
+                    color: crate::utils::color::normalize_hex_color(&route.color),
+                    shape_ids,
+                },
+            )
+        })
+        .collect()
+}
+
+type RouteStopShapes = HashMap<(String, String), Vec<String>>;
+
+fn index_stops_with_routes(stops: Vec<Stop>) -> (HashMap<String, IndexedStop>, RouteStopShapes) {
+    let mut route_stop_shapes = HashMap::new();
+    let indexed = stops
+        .into_iter()
+        .map(|stop| {
+            for route_stop in stop.routes {
+                let shape_ids = match route_stop.data {
+                    RouteStopData::MtaBus { shape_ids, .. } => shape_ids,
+                    RouteStopData::MtaSubway { .. } | RouteStopData::NjtBus { .. } => Vec::new(),
+                };
+                route_stop_shapes.insert(
+                    (
+                        route_stop.route_id.to_uppercase(),
+                        route_stop.stop_id.to_uppercase(),
+                    ),
+                    shape_ids,
+                );
+            }
+            (
+                stop.id.to_uppercase(),
+                IndexedStop {
+                    data: stop.data,
+                    geom: stop.geom,
+                },
+            )
+        })
+        .collect();
+    (indexed, route_stop_shapes)
+}
+
+fn index_gtfs_stop_to_station(stops: &HashMap<String, IndexedStop>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (station_id, stop) in stops {
+        if let StopData::MtaSubway(data) = &stop.data
+            && !data.gtfs_stop_id.is_empty()
+        {
+            map.insert(data.gtfs_stop_id.to_uppercase(), station_id.clone());
+        }
+    }
+    map
 }
 
 impl NetworkRevision {
@@ -75,24 +139,8 @@ impl NetworkRevision {
         dataset: &NetworkDataset,
         schedules: impl IntoIterator<Item = ScheduledTripEntry>,
     ) -> Self {
-        let routes = dataset
-            .routes
-            .iter()
-            .map(|route| {
-                let shape_ids = match &route.data {
-                    RouteData::MtaBus(data) => data.shape_ids.clone(),
-                    RouteData::MtaSubway | RouteData::NjtBus => Vec::new(),
-                };
-                (
-                    route.id.to_uppercase(),
-                    IndexedRoute {
-                        color: crate::utils::color::normalize_hex_color(&route.color),
-                        shape_ids,
-                    },
-                )
-            })
-            .collect();
-        let stops = dataset
+        let routes = index_routes(dataset.routes.iter().cloned());
+        let stops: HashMap<String, IndexedStop> = dataset
             .stops
             .iter()
             .map(|stop| {
@@ -105,6 +153,7 @@ impl NetworkRevision {
                 )
             })
             .collect();
+        let gtfs_stop_to_station = index_gtfs_stop_to_station(&stops);
         let shapes = dataset
             .shapes
             .iter()
@@ -139,45 +188,22 @@ impl NetworkRevision {
             route_stop_shapes: Arc::new(route_stop_shapes),
             trip_patterns: Arc::new(dataset.trip_patterns.clone()),
             stop_remap: Arc::new(dataset.stop_remap.clone()),
+            gtfs_stop_to_station: Arc::new(gtfs_stop_to_station),
             scheduled_trips: Arc::new(schedule_index(schedules)),
         }
     }
+
     pub fn shape(&self, id: &str) -> anyhow::Result<Option<Arc<Geom>>> {
         self.shapes.get(id)
     }
 
     pub fn with_stops(&self, stops: Vec<Stop>, catalog: CatalogResponse) -> Self {
         let mut revision = self.clone();
-        let mut route_stop_shapes = HashMap::new();
-        let stops = stops
-            .into_iter()
-            .map(|stop| {
-                for route_stop in stop.routes {
-                    let shape_ids = match route_stop.data {
-                        RouteStopData::MtaBus { shape_ids, .. } => shape_ids,
-                        RouteStopData::MtaSubway { .. } | RouteStopData::NjtBus { .. } => {
-                            Vec::new()
-                        }
-                    };
-                    route_stop_shapes.insert(
-                        (
-                            route_stop.route_id.to_uppercase(),
-                            route_stop.stop_id.to_uppercase(),
-                        ),
-                        shape_ids,
-                    );
-                }
-                (
-                    stop.id.to_uppercase(),
-                    IndexedStop {
-                        data: stop.data,
-                        geom: stop.geom,
-                    },
-                )
-            })
-            .collect();
+        let (stops, route_stop_shapes) = index_stops_with_routes(stops);
+        let gtfs_stop_to_station = index_gtfs_stop_to_station(&stops);
         revision.stops = Arc::new(stops);
         revision.route_stop_shapes = Arc::new(route_stop_shapes);
+        revision.gtfs_stop_to_station = Arc::new(gtfs_stop_to_station);
         revision.catalog = Some(Arc::new(catalog));
         revision
     }
@@ -210,50 +236,9 @@ impl NetworkRevision {
         if source == Source::NjtBus && trip_patterns.is_empty() {
             return None;
         }
-        let mut route_stop_shapes = HashMap::new();
-        let stops = stops
-            .into_iter()
-            .map(|stop| {
-                for route_stop in stop.routes {
-                    let shape_ids = match route_stop.data {
-                        RouteStopData::MtaBus { shape_ids, .. } => shape_ids,
-                        RouteStopData::MtaSubway { .. } | RouteStopData::NjtBus { .. } => {
-                            Vec::new()
-                        }
-                    };
-                    route_stop_shapes.insert(
-                        (
-                            route_stop.route_id.to_uppercase(),
-                            route_stop.stop_id.to_uppercase(),
-                        ),
-                        shape_ids,
-                    );
-                }
-                (
-                    stop.id.to_uppercase(),
-                    IndexedStop {
-                        data: stop.data,
-                        geom: stop.geom,
-                    },
-                )
-            })
-            .collect();
-        let routes = routes
-            .into_iter()
-            .map(|route| {
-                let shape_ids = match route.data {
-                    RouteData::MtaBus(data) => data.shape_ids,
-                    RouteData::MtaSubway | RouteData::NjtBus => Vec::new(),
-                };
-                (
-                    route.id.to_uppercase(),
-                    IndexedRoute {
-                        color: crate::utils::color::normalize_hex_color(&route.color),
-                        shape_ids,
-                    },
-                )
-            })
-            .collect();
+        let routes = index_routes(routes);
+        let (stops, route_stop_shapes) = index_stops_with_routes(stops);
+        let gtfs_stop_to_station = index_gtfs_stop_to_station(&stops);
         Some(Self {
             source,
             revision_id: uuid::Uuid::now_v7(),
@@ -265,6 +250,7 @@ impl NetworkRevision {
             route_stop_shapes: Arc::new(route_stop_shapes),
             trip_patterns: Arc::new(trip_patterns),
             stop_remap: Arc::new(stop_remap),
+            gtfs_stop_to_station: Arc::new(gtfs_stop_to_station),
             scheduled_trips: Arc::new(HashMap::new()),
         })
     }
@@ -397,6 +383,55 @@ impl NetworkIndex {
             .cloned()
     }
 
+    pub fn has_route(&self, source: Source, route_id: &str) -> bool {
+        self.with_registry(|registry| {
+            let key = route_id.to_uppercase();
+            registry
+                .revisions
+                .get(&source)
+                .is_some_and(|revision| revision.routes.contains_key(&key))
+                || registry
+                    .retired
+                    .routes
+                    .get(&source)
+                    .is_some_and(|routes| routes.contains_key(&key))
+        })
+    }
+
+    pub fn resolve_alert_stop_id(&self, source: Source, stop_id: &str) -> String {
+        self.with_registry(|registry| {
+            if let Some(revision) = registry.revisions.get(&source) {
+                if let Some(canonical) = revision.stop_remap.get(stop_id) {
+                    return canonical.to_uppercase();
+                }
+                let upper = stop_id.to_uppercase();
+                if revision.stops.contains_key(&upper) {
+                    return upper;
+                }
+                if let Some(station) = revision.gtfs_stop_to_station.get(&upper) {
+                    return station.clone();
+                }
+                return upper;
+            }
+            stop_id.to_uppercase()
+        })
+    }
+
+    pub fn has_stop(&self, source: Source, stop_id: &str) -> bool {
+        self.with_registry(|registry| {
+            let key = stop_id.to_uppercase();
+            registry
+                .revisions
+                .get(&source)
+                .is_some_and(|revision| revision.stops.contains_key(&key))
+                || registry
+                    .retired
+                    .stops
+                    .get(&source)
+                    .is_some_and(|stops| stops.contains_key(&key))
+        })
+    }
+
     pub fn route_color(&self, source: Source, route_id: &str) -> Option<String> {
         self.with_registry(|registry| {
             let key = route_id.to_uppercase();
@@ -433,31 +468,6 @@ impl NetworkIndex {
         })
     }
 
-    pub fn shape_geom(&self, source: Source, shape_id: &str) -> anyhow::Result<Option<Arc<Geom>>> {
-        let (revision, retired) = self.with_registry(|registry| {
-            (
-                registry.revisions.get(&source).cloned(),
-                registry
-                    .retired
-                    .shapes
-                    .get(&source)
-                    .and_then(|shapes| shapes.get(shape_id))
-                    .cloned(),
-            )
-        });
-        if let Some(revision) = revision {
-            if let Some(shape) = revision.shape(shape_id)? {
-                return Ok(Some(shape));
-            }
-            if let Some(shape) = retired {
-                return revision.shapes.get_asset(shape.asset_id).map(Some);
-            }
-        } else if retired.is_some() {
-            anyhow::bail!("retired shape has no source revision");
-        }
-        Ok(None)
-    }
-
     pub fn route(&self, source: Source, route_id: &str) -> Option<IndexedRoute> {
         self.with_registry(|registry| {
             let key = route_id.to_uppercase();
@@ -469,112 +479,10 @@ impl NetworkIndex {
                     let retired = registry.retired.routes.get(&source)?.get(&key)?;
                     Some(IndexedRoute {
                         color: retired.color.clone(),
-                        shape_ids: retired.shape_ids.clone(),
+                        shape_ids: Vec::new(),
                     })
                 })
         })
-    }
-
-    pub fn current_route_color(&self, source: Source, route_id: &str) -> Option<String> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .revisions
-            .get(&source)?
-            .routes
-            .get(&route_id.to_uppercase())
-            .map(|route| route.color.clone())
-    }
-
-    pub fn current_stop(&self, source: Source, stop_id: &str) -> Option<IndexedStop> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .revisions
-            .get(&source)?
-            .stops
-            .get(&stop_id.to_uppercase())
-            .cloned()
-    }
-
-    pub fn current_shape_geom(
-        &self,
-        source: Source,
-        shape_id: &str,
-    ) -> anyhow::Result<Option<Arc<Geom>>> {
-        match self.get(source) {
-            Some(revision) => revision.shape(shape_id),
-            None => Ok(None),
-        }
-    }
-
-    pub fn current_route(&self, source: Source, route_id: &str) -> Option<IndexedRoute> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .revisions
-            .get(&source)?
-            .routes
-            .get(&route_id.to_uppercase())
-            .cloned()
-    }
-
-    pub fn retired_route_color(&self, source: Source, route_id: &str) -> Option<String> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .retired
-            .routes
-            .get(&source)?
-            .get(&route_id.to_uppercase())
-            .map(|route| route.color.clone())
-    }
-
-    pub fn retired_stop(&self, source: Source, stop_id: &str) -> Option<IndexedStop> {
-        let registry = self.registry.read().unwrap();
-        let retired = registry
-            .retired
-            .stops
-            .get(&source)?
-            .get(&stop_id.to_uppercase())?;
-        Some(IndexedStop {
-            data: retired.data.clone(),
-            geom: retired.geom.clone(),
-        })
-    }
-
-    pub fn retired_route(&self, source: Source, route_id: &str) -> Option<IndexedRoute> {
-        let registry = self.registry.read().unwrap();
-        let retired = registry
-            .retired
-            .routes
-            .get(&source)?
-            .get(&route_id.to_uppercase())?;
-        Some(IndexedRoute {
-            color: retired.color.clone(),
-            shape_ids: retired.shape_ids.clone(),
-        })
-    }
-
-    pub fn retired_stop_record(&self, source: Source, stop_id: &str) -> Option<RetiredStop> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .retired
-            .stops
-            .get(&source)?
-            .get(&stop_id.to_uppercase())
-            .cloned()
-    }
-
-    pub fn retired_route_record(&self, source: Source, route_id: &str) -> Option<RetiredRoute> {
-        let registry = self.registry.read().unwrap();
-        registry
-            .retired
-            .routes
-            .get(&source)?
-            .get(&route_id.to_uppercase())
-            .cloned()
-    }
-
-    pub fn retired_shape_record(&self, source: Source, shape_id: &str) -> Option<RetiredShape> {
-        let registry = self.registry.read().unwrap();
-        registry.retired.shapes.get(&source)?.get(shape_id).cloned()
     }
 
     fn with_registry<T>(&self, f: impl FnOnce(&NetworkRegistry) -> T) -> T {

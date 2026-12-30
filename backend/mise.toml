@@ -31,17 +31,17 @@ run = "podman build -f Dockerfile --build-arg MTA_API_URL=${MTA_API_URL} -t ghcr
 description = "Inspect, extract, retry, or replay v3 capture spools; pass --help for command details"
 env = { MTA_API_URL = "https://mta.invalid" }
 raw_args = true
-run = "cargo run --bin fixtures -- $@"
+run = "cargo run -p fixtures -- $@"
 
 [tasks."fixtures:inspect-recording"]
 description = "Verify sealed raw fixture segments and report coverage without provider credentials"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo run --locked --bin fixtures -- inspect-recording"
+run = "cargo run --locked -p fixtures -- inspect-recording"
 
 [tasks."fixtures:replay"]
 description = "Replay a sealed recording through the backend without provider credentials"
 env = { MTA_API_URL = "https://mta.invalid" }
-run = "cargo run --locked --bin fixtures -- replay"
+run = "cargo run --locked -p fixtures -- replay"
 
 [tasks."fixtures:publish"]
 description = "Publish the sealed fixture files for one UTC day with ORAS"
@@ -58,9 +58,9 @@ run = '''
 set -euo pipefail
 [[ $usage_date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo 'Expected --date YYYY-MM-DD' >&2; exit 1; }
 [[ $usage_revision =~ ^[1-9][0-9]*$ ]] || { echo 'Expected a positive --revision' >&2; exit 1; }
-stage=$(mktemp -d -- "$(realpath -- "$usage_root")/.fixture-publish.XXXXXXXX")
+stage=$(mktemp -d -- "${TMPDIR:-/tmp}/trainstatus-fixture-publish.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-cargo run --locked --bin fixtures -- export-day \
+cargo run --locked -p fixtures -- export-day \
   --root "$usage_root" --date "$usage_date" --output "$stage/spool"
 cd "$stage/spool"
 shopt -s nullglob
@@ -95,7 +95,7 @@ for reference in "${references[@]}"; do
   oras pull "${http[@]}" --output "$input" -- "$reference"
   inputs+=(--input "$input")
 done
-cargo run --locked --bin fixtures -- restore-days \
+cargo run --locked -p fixtures -- restore-days \
   --root "$usage_root" "${inputs[@]}"
 '''
 
@@ -114,11 +114,13 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ -n "$usage_filter" ]]; then
-  cargo test --locked --lib --test suite "$usage_filter"
-  cargo test --locked --doc "$usage_filter"
+  cargo test --locked --workspace --lib "$usage_filter"
+  cargo test --locked -p backend --test suite "$usage_filter"
+  cargo test --locked --workspace --doc "$usage_filter"
 else
-  cargo test --locked --lib --test suite
-  cargo test --locked --doc
+  cargo test --locked --workspace --lib
+  cargo test --locked -p backend --test suite
+  cargo test --locked --workspace --doc
 fi
 '''
 

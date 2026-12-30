@@ -5,7 +5,6 @@ use std::{
 };
 
 use backend::{
-    fixtures::window::Window,
     integrations::provider::{CapturedResponse, ResponseOutcome},
     recording::{
         format::{AttemptOutcome, AttemptRecord, PayloadRef, Record, StreamKind},
@@ -13,6 +12,7 @@ use backend::{
     },
     source::Source,
 };
+use fixtures::window::Window;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
@@ -180,14 +180,23 @@ fn fixture_registry_round_trip() {
     let last_at = timestamp(45);
     let replay = |root: &Path, label, args: &[&str]| -> Value {
         let data = context.path().join(label);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fixtures"));
-        command.args([
-            "replay",
-            "--root",
-            root.to_str().unwrap(),
-            "--data-dir",
-            data.to_str().unwrap(),
-        ]);
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("MTA_API_URL", "https://mta.invalid")
+            .args([
+                "run",
+                "--quiet",
+                "--locked",
+                "-p",
+                "fixtures",
+                "--",
+                "replay",
+                "--root",
+                root.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+            ]);
         serde_json::from_slice(&checked(command.args(args)).stdout).unwrap()
     };
     let day = replay(&single, "storage-day", &["--from", &start]);

@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 #[test]
 fn encodes_empty_snapshot_with_expected_schema_shape() {
-    let hot = HotSnapshot::empty();
+    let hot = HotSnapshot::empty(jiff::Timestamp::from_second(1_780_000_000).unwrap());
     let (bytes, etag) = encode_live_trajectories(Source::MtaBus, &hot).unwrap();
     assert!(!etag.is_empty());
     let decoded: Trajectories = serde_json::from_slice(&bytes).unwrap();

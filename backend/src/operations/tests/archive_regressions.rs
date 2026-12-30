@@ -1,5 +1,6 @@
-use crate::operations::active::ArchivedRun;
 use crate::operations::archive::ArchiveStore;
+use crate::operations::archive::ArchivedRun;
+use crate::operations::history::HistoryProjection;
 use crate::operations::identity::RunId;
 use crate::operations::samples::SourceSampleSeries;
 use crate::operations::types::trip::{
@@ -79,19 +80,21 @@ fn archived_gps_uses_its_own_window_even_when_all_calls_are_in_the_future() {
             },
         ],
     );
-    let trip = run.trip.clone();
     let mut store = ArchiveStore::open(dir.clone(), Source::NjtBus, sample_store).unwrap();
     store
         .append_batch(crate::operations::archive::ArchiveBatch {
             source: Source::NjtBus,
             runs: vec![run],
-            dictionary: crate::operations::active::RetainedDictionary {
+            dictionary: crate::operations::archive::RetainedDictionary {
                 routes: HashMap::new(),
                 stops: HashMap::new(),
             },
         })
         .unwrap();
-    let anchors = store.gps_anchors(at, &[trip]).unwrap();
+    let anchors = store
+        .query_service(at, None, &Default::default(), HistoryProjection::Trajectory)
+        .unwrap()
+        .gps;
     let anchor = &anchors[&id];
     assert_eq!(anchor.observed_at, expected_at);
     assert_eq!(anchor.point, geo::Point::new(-74.0, 40.7));

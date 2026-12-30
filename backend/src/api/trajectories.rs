@@ -38,23 +38,25 @@ pub async fn trajectories_handler(
     Query(time): Query<TimeQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    state
-        .history_work(time.at.is_some(), move |state| async move {
-            let Some(at) = time.at else {
-                let Some(snapshot) = state.trajectories.snapshot(source, None).await? else {
-                    return Ok(source_unavailable("source has no realtime data yet"));
-                };
-                let (bytes, etag) = encode_live_trajectories(source, &snapshot)?;
-                return Ok(etag_json_response(&headers, bytes, &etag, "no-cache"));
-            };
+    let Some(at) = time.at else {
+        let Some(snapshot) = state.trajectories.live_snapshot(source).await else {
+            return Ok(source_unavailable("source has no realtime data yet"));
+        };
+        let (bytes, etag) = encode_live_trajectories(source, &snapshot)?;
+        return Ok(etag_json_response(&headers, bytes, &etag, "no-cache"));
+    };
 
-            let snapshot = state
-                .trajectories
-                .snapshot(source, Some(at))
-                .await?
-                .expect("historical trajectory snapshot");
+    // Serve settled cache hits without consuming historical read admission permits.
+    if let Some(snapshot) = state.trajectories.historical_cached(source, at).await {
+        let bytes = encode_historical_trajectories(source, at.as_second(), &snapshot)?;
+        return Ok(historical_json_response(at, state.clock.now(), bytes));
+    }
+
+    state
+        .history_work(true, move |state| async move {
+            let snapshot = state.trajectories.historical_snapshot(source, at).await?;
             let bytes = encode_historical_trajectories(source, at.as_second(), &snapshot)?;
-            Ok(historical_json_response(at, bytes))
+            Ok(historical_json_response(at, state.clock.now(), bytes))
         })
         .await?
 }

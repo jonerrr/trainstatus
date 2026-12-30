@@ -89,8 +89,13 @@ async fn collection_preserves_the_adapter_revision_and_refreshes_missing_referen
     let storage = Storage::open(&dir.root).unwrap();
     let live = LiveSnapshots::default();
     let index = NetworkIndex::new();
-    let network =
-        crate::network::store::Network::new(storage.clone(), index.clone(), Clock::System).unwrap();
+    let network = crate::network::store::Network::new(
+        storage.clone(),
+        index.clone(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let (_stop, stop_rx) = tokio::sync::watch::channel(false);
     let capture = crate::recording::runtime::CaptureRuntime::disabled();
     let static_collect: controller::StaticCollectFn =
@@ -111,7 +116,8 @@ async fn collection_preserves_the_adapter_revision_and_refreshes_missing_referen
         None,
     )
     .unwrap();
-    let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
+    let trajectories =
+        TrajectoryService::open(ingestor.history(), &storage, Clock::System).unwrap();
     let engine = RealtimeEngine::new(
         ingestor,
         controller,

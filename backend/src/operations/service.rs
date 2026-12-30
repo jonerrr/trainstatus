@@ -35,6 +35,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+const MAX_ROUTE_IDS: usize = 500;
+
 /// Which routes a service request covers.
 pub enum RouteSelection {
     All,
@@ -43,11 +45,17 @@ pub enum RouteSelection {
 }
 
 impl RouteSelection {
-    /// Parse a comma-separated route list. `None` for an empty list or empty item.
+    /// Parse a comma-separated route list. `None` for an empty list, empty item, or >500 items.
     pub fn parse(raw: &str) -> Option<Self> {
-        let mut routes: Vec<String> = raw.split(',').map(str::to_owned).collect();
-        if routes.iter().any(String::is_empty) {
+        if raw.is_empty() {
             return None;
+        }
+        let mut routes = Vec::new();
+        for item in raw.split(',') {
+            if item.is_empty() || routes.len() >= MAX_ROUTE_IDS {
+                return None;
+            }
+            routes.push(item.to_owned());
         }
         routes.sort();
         routes.dedup();
@@ -384,11 +392,16 @@ impl Operations {
             .collect();
         let route_ids: Vec<String> = match selection {
             RouteSelection::All => known.into_iter().collect(),
-            RouteSelection::Routes(ids) => ids
-                .iter()
-                .filter(|id| known.contains(*id))
-                .cloned()
-                .collect(),
+            RouteSelection::Routes(ids) => {
+                let mut matched: Vec<String> = ids
+                    .iter()
+                    .filter(|id| self.network.route(source, id).is_some())
+                    .map(|id| id.to_uppercase())
+                    .collect();
+                matched.sort();
+                matched.dedup();
+                matched
+            }
         };
         if matches!(selection, RouteSelection::Routes(_)) && route_ids.is_empty() {
             let empty = ServiceSnapshot::new(

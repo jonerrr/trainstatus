@@ -221,3 +221,122 @@ fn poll_reader_streams_rotations_and_spool_rejects_backdated_capture() {
     }
     assert!(reader.next_attempt().unwrap().is_none());
 }
+
+#[test]
+fn verified_binding_evicts_corrupt_or_missing_static_blob() {
+    let dir = TempDir::new("binding-evict");
+    let source = Source::MtaBus;
+    let session = Uuid::now_v7();
+    let rev = Uuid::now_v7();
+    let t0: Timestamp = "2026-10-07T02:00:00Z".parse().unwrap();
+
+    let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    let binding = spool
+        .register_static_at(
+            source,
+            rev,
+            t0,
+            t0,
+            t0,
+            &[body_resp("infrastructure", None, b"valid")],
+        )
+        .unwrap();
+    assert!(spool.verified_binding(source, rev).unwrap().is_some());
+
+    let static_file = dir
+        .0
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("static")
+        .join(format!("{}.cbor.zst", binding.blob_digest));
+    std::fs::remove_file(&static_file).unwrap();
+
+    assert!(spool.verified_binding(source, rev).unwrap().is_none());
+    spool
+        .append(
+            source,
+            Record::Attempt(attempt(
+                session,
+                StreamKind::Realtime,
+                t0 + SignedDuration::from_secs(5),
+                AttemptOutcome::Success,
+                Some(rev),
+                PayloadRef::Inline(vec![]),
+            )),
+        )
+        .unwrap();
+    spool.finish().unwrap();
+    drop(spool);
+
+    let mut reopened = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    assert!(reopened.verified_binding(source, rev).unwrap().is_none());
+
+    let mut reader = PollReader::open(&dir.0, source, None, None).unwrap();
+    let rec = reader.next_attempt().unwrap().unwrap();
+    assert!(rec.static_binding.is_none());
+    assert!(rec.baseline_missing);
+}
+
+#[test]
+fn clean_session_end_uses_index_and_truncated_first_active_frame_marks_unclean() {
+    let dir = TempDir::new("clean-session-index");
+    let source = Source::MtaSubway;
+    let session = Uuid::now_v7();
+    let t0: Timestamp = "2026-10-07T03:00:00Z".parse().unwrap();
+
+    let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    spool
+        .append(
+            source,
+            Record::SessionStarted {
+                id: session,
+                at: t0,
+                mode: CaptureMode::All,
+                unclean_previous: false,
+            },
+        )
+        .unwrap();
+    spool
+        .append(
+            source,
+            Record::SessionEnded {
+                id: session,
+                at: t0 + SignedDuration::from_secs(10),
+            },
+        )
+        .unwrap();
+    spool.finish().unwrap();
+    drop(spool);
+
+    let segments = scan_segments(&dir.0, source).unwrap();
+    assert_eq!(segments.len(), 1);
+    assert!(segments[0].index.session_closed);
+
+    // Replace the sealed segment body with invalid bytes while leaving its index intact
+    // to prove Spool::open trusts index.session_closed without rescanning the segment.
+    let seg_path = segments[0].path.clone();
+    std::fs::write(&seg_path, b"not-zstd").unwrap();
+    let reopened_clean = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    assert!(!reopened_clean.had_unclean_previous(source));
+    drop(reopened_clean);
+
+    // Leaving a truncated first frame in active.cbor must mark unclean_previous even
+    // when the previous closed segment ended cleanly.
+    let active_path = dir
+        .0
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("active.cbor");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&active_path)
+        .unwrap();
+    file.write_all(MAGIC).unwrap();
+    drop(file);
+
+    let reopened_unclean = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    assert!(reopened_unclean.had_unclean_previous(source));
+    assert!(!active_path.exists());
+}

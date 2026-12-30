@@ -1,14 +1,14 @@
 use super::support::{TestDir, install_bus_route, manifest_generation};
 use crate::alerts::store::Alerts;
 use crate::alerts::types::{
-    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
-    AlertTranslation, MtaAlert, MtaAlertData, resolve_alert_id,
+    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertId,
+    AlertSection, AlertTranslation, MtaAlert, MtaAlertData,
 };
 use crate::network::index::NetworkIndex;
-use crate::operations::identity::AlertId;
 use crate::source::Source;
 use crate::utils::clock::Clock;
 use jiff::{SignedDuration, Timestamp};
+use std::sync::{Arc, Mutex};
 
 fn open_alerts(dir: &TestDir) -> Alerts {
     Alerts::new(dir.storage(), NetworkIndex::new(), Clock::System).expect("open alerts")
@@ -18,7 +18,7 @@ async fn seed(store: &Alerts) -> AlertDetails {
     let now = Timestamp::now();
     let created_at = now - SignedDuration::from_hours(1);
     let mut alert = AlertDetails {
-        id: resolve_alert_id(Source::NjtBus, "cache-test", created_at),
+        id: AlertId::new(Source::NjtBus, "cache-test", created_at),
         original_id: "cache-test".into(),
         created_at,
         updated_at: now,
@@ -125,7 +125,7 @@ fn empty_period_alert(
     text: &str,
 ) -> AlertDetails {
     AlertDetails {
-        id: resolve_alert_id(Source::NjtBus, original_id, created_at),
+        id: AlertId::new(Source::NjtBus, original_id, created_at),
         original_id: original_id.into(),
         created_at,
         updated_at: recorded_at,
@@ -144,19 +144,23 @@ fn empty_period_alert(
 #[tokio::test]
 async fn inferred_presence_reappearance_opens_new_window() {
     let dir = TestDir::new();
-    let store = open_alerts(&dir);
     let first_seen: Timestamp = "2025-02-03T12:00:00Z".parse().unwrap();
+    let gap: Timestamp = "2025-02-03T13:00:00Z".parse().unwrap();
+    let second_seen: Timestamp = "2025-02-03T14:00:00Z".parse().unwrap();
+    let clock_state = Arc::new(Mutex::new(first_seen));
+    let clock = Clock::Recorded(Arc::clone(&clock_state));
+    let store = Alerts::new(dir.storage(), NetworkIndex::new(), clock.clone()).unwrap();
     let created_at = first_seen - SignedDuration::from_hours(1);
     let alert = empty_period_alert("presence", created_at, first_seen, "Round one");
     store
         .save_all(AlertCollection::NjtBus(vec![alert.clone()]))
         .await
         .unwrap();
+    *clock_state.lock().unwrap() = gap;
     store
         .save_all(AlertCollection::NjtBus(vec![]))
         .await
         .unwrap();
-    let gap = Timestamp::now();
     assert!(
         store
             .get_all(Source::NjtBus, Some(gap))
@@ -164,7 +168,7 @@ async fn inferred_presence_reappearance_opens_new_window() {
             .unwrap()
             .is_empty()
     );
-    let second_seen = Timestamp::now();
+    *clock_state.lock().unwrap() = second_seen;
     let mut again = alert;
     again.recorded_at = second_seen;
     again.updated_at = second_seen;
@@ -174,7 +178,7 @@ async fn inferred_presence_reappearance_opens_new_window() {
         .await
         .unwrap();
     drop(store);
-    let store = open_alerts(&dir);
+    let store = Alerts::new(dir.storage(), NetworkIndex::new(), clock).unwrap();
     assert_eq!(
         store
             .get_all(Source::NjtBus, Some(second_seen))
@@ -270,7 +274,7 @@ async fn typed_writes_inherit_source_and_keep_other_sources_current() {
         .save_all(AlertCollection::MtaBus(vec![bus.clone()]))
         .await
         .unwrap();
-    let stable_id = resolve_alert_id(
+    let stable_id = AlertId::new(
         Source::MtaBus,
         &bus.details.original_id,
         bus.details.created_at,
@@ -319,12 +323,12 @@ async fn identical_poll_skips_publication_generation() {
     let dir = TestDir::new();
     let store = open_alerts(&dir);
     let alert = seed(&store).await;
-    let before = manifest_generation(&dir);
+    let before = manifest_generation(&dir, Source::NjtBus);
     store
         .save_all(AlertCollection::NjtBus(vec![alert]))
         .await
         .unwrap();
-    let after = manifest_generation(&dir);
+    let after = manifest_generation(&dir, Source::NjtBus);
     assert_eq!(before, after);
 }
 
@@ -354,4 +358,45 @@ async fn restart_retains_live_and_historical_alerts() {
         .await
         .unwrap();
     assert_eq!(historical[0].id, alert.id);
+}
+
+#[test]
+fn resolve_alert_stop_id_maps_njt_remap_and_subway_gtfs_stop_ids() {
+    use crate::geometry::Geom;
+    use crate::network::dataset::NetworkDataset;
+    use crate::network::index::NetworkRevision;
+    use crate::network::types::stop::{MtaSubwayStopData, Stop, StopData};
+
+    let index = NetworkIndex::new();
+    let mut njt = NetworkDataset::new(Source::NjtBus);
+    njt.stop_remap.insert("gate-1".into(), "31717".into());
+    let mut subway = NetworkDataset::new(Source::MtaSubway);
+    subway.stops.push(Stop {
+        id: "618".into(),
+        name: "Grand Central".into(),
+        geom: Geom(geo::Point::new(-73.977, 40.752).into()),
+        nearby_stops: vec![],
+        routes: vec![],
+        data: StopData::MtaSubway(MtaSubwayStopData {
+            gtfs_stop_id: "631".into(),
+            station_group_id: "618".into(),
+            bubble_id: "b".into(),
+            platform_edges: vec![],
+            line: "456".into(),
+            is_major: true,
+            north_headsign: "Uptown".into(),
+            south_headsign: "Downtown".into(),
+        }),
+    });
+    index.publish_bundle(vec![
+        NetworkRevision::from_dataset(&njt),
+        NetworkRevision::from_dataset(&subway),
+    ]);
+
+    assert_eq!(
+        index.resolve_alert_stop_id(Source::NjtBus, "gate-1"),
+        "31717"
+    );
+    assert_eq!(index.resolve_alert_stop_id(Source::MtaSubway, "631"), "618");
+    assert_eq!(index.resolve_alert_stop_id(Source::MtaSubway, "618"), "618");
 }

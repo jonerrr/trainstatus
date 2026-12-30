@@ -2,18 +2,24 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use serde::Serialize;
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+};
 use uuid::Uuid;
 
 use super::workload::{self, Decoded, Workload};
-use crate::{
+use backend::{
     app::{self, LocalApplication},
     config::{DEFAULT_API_PREFIX, MapAssetsConfig},
     network::{
@@ -171,6 +177,20 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
     } else {
         None
     };
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(Notify::new());
+    let ctrl_c_task = if http_task.is_some() {
+        let flag = stop_requested.clone();
+        let notify = stop_notify.clone();
+        Some(tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                flag.store(true, Ordering::Release);
+                notify.notify_waiters();
+            }
+        }))
+    } else {
+        None
+    };
     let derive_inline = options.derive_trajectories && options.serve_addr.is_none();
 
     let started = Instant::now();
@@ -180,10 +200,12 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
     let index = local.network.network_index();
     let mut recent_revisions: [VecDeque<(Uuid, Arc<NetworkRevision>)>; Source::ALL.len()] =
         Default::default();
-    let mut retry_scratches: HashMap<(Source, Uuid), (ScratchDir, LocalApplication)> =
-        HashMap::new();
+    let mut retry_scratches: HashMap<(Source, Uuid), RetryScratch> = HashMap::new();
     let mut warmup = Report::default();
     while let Some(recorded) = next {
+        if stop_requested.load(Ordering::Acquire) {
+            break;
+        }
         let source = recorded.source;
         let at = recorded.attempt.event_at();
         let measured = options.from.is_none_or(|from| at >= from);
@@ -193,9 +215,13 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
         {
             let scaled = Duration::from_secs_f64(delay.as_secs_f64() / options.speed);
             if http_task.is_some() {
+                let notified = stop_notify.notified();
+                if stop_requested.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
                     biased;
-                    _ = tokio::signal::ctrl_c() => break,
+                    _ = notified => break,
                     _ = tokio::time::sleep(scaled) => {}
                 }
             } else {
@@ -252,7 +278,8 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 if let std::collections::hash_map::Entry::Vacant(entry) = retry_scratches.entry(key)
                 {
                     let scratch = ScratchDir::new("retry-rt")?;
-                    let scratch_clock = Clock::Recorded(Arc::new(Mutex::new(at)));
+                    let scratch_time = Arc::new(Mutex::new(at));
+                    let scratch_clock = Clock::Recorded(scratch_time.clone());
                     let scratch_app = LocalApplication::open(
                         Storage::open(&scratch.0)?,
                         scratch_clock,
@@ -260,13 +287,17 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                         None,
                     )?;
                     hydrate_static(&scratch_app, &options.root, source, binding).await?;
-                    entry.insert((scratch, scratch_app));
+                    entry.insert(RetryScratch {
+                        _dir: scratch,
+                        clock: scratch_time,
+                        app: scratch_app,
+                    });
                 }
-                // TODO: Advance the scratch clock when reusing a revision for a later retry. or just remove the --retry-failures arg
                 isolated_key = Some(key);
-                retry_scratches
-                    .get(&key)
-                    .and_then(|(_, app)| app.network.network_index().get(source))
+                retry_scratches.get(&key).and_then(|scratch| {
+                    *scratch.clock.lock().unwrap() = at;
+                    scratch.app.network.network_index().get(source)
+                })
             } else {
                 Some(
                     match recent_revisions[source.index()]
@@ -275,7 +306,15 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                         .map(|(_, revision)| revision.clone())
                     {
                         Some(cached) => cached,
-                        None => load_pinned_revision(&options.root, source, binding).await?,
+                        None => {
+                            let loaded =
+                                load_pinned_revision(&options.root, source, binding).await?;
+                            remember_revision(
+                                &mut recent_revisions[source.index()],
+                                loaded.clone(),
+                            );
+                            loaded
+                        }
                     },
                 )
             }
@@ -314,6 +353,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                     Storage::open(&scratch.0)?,
                     NetworkIndex::default(),
                     scratch_clock,
+                    backend::api::dto::catalog::encode,
                 ) {
                     Ok(network) => network.persist(dataset).await,
                     Err(error) => Err(error),
@@ -344,7 +384,7 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                 let target = isolated_key
                     .as_ref()
                     .and_then(|key| retry_scratches.get(key))
-                    .map_or(&local, |(_, app)| app);
+                    .map_or(&local, |scratch| &scratch.app);
                 let started = (!isolated && measured && options.record_timings).then(Instant::now);
                 if recorded.attempt.outcome == AttemptOutcome::Degraded {
                     counts.degraded_polls += 1;
@@ -391,6 +431,9 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
             }
         }
         next = workload.next_poll()?;
+    }
+    if let Some(task) = ctrl_c_task {
+        task.abort();
     }
     drop(retry_scratches);
     let finished = Instant::now();
@@ -456,6 +499,12 @@ async fn load_pinned_revision(
     revision.revision_id = binding.revision_id;
     revision.imported_at = binding.imported_at;
     Ok(Arc::new(revision))
+}
+
+struct RetryScratch {
+    _dir: ScratchDir,
+    clock: Arc<Mutex<Timestamp>>,
+    app: LocalApplication,
 }
 
 struct ScratchDir(PathBuf);

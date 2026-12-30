@@ -1,13 +1,13 @@
 use crate::network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision};
-use crate::operations::active::{
-    ArchivedRun, PreparedPoll, apply_archived_shadow, apply_prepared, drop_run, prepare_poll,
-    prune_stale_positions, runs_for_window,
-};
 use crate::operations::identity::{RunId, RunRef};
 use crate::operations::samples::SourceSampleSeries;
 use crate::operations::types::position::{NjtBusPositionData, PositionData, VehicleObservation};
 use crate::operations::types::trip::{
     BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
+};
+use crate::operations::{
+    archive::ArchivedRun,
+    native_poll::{PreparedPoll, apply_prepared, prepare_poll},
 };
 use crate::source::Source;
 use jiff::Timestamp;
@@ -60,18 +60,19 @@ fn retired_run_can_be_reopened_from_archive_without_stale_selection() {
     let run_id = archived.trip.id;
     let context = super::support::TempStore::new();
     let mut state = context.active(Source::NjtBus);
-    let shadows = HashMap::from([(run_id, archived)]);
-    apply_archived_shadow(&mut state, &shadows).unwrap();
-    assert_eq!(runs_for_window(&state, t, None).len(), 1);
+    state.seed_run(&archived);
+    assert_eq!(state.window(t, None).trips.len(), 1);
 
-    drop_run(&mut state, run_id);
+    state.retire(&[run_id], t);
     assert!(state.get_trip(&run_id).is_none());
-    assert!(runs_for_window(&state, t, None).is_empty());
+    assert!(state.window(t, None).trips.is_empty());
 
-    apply_archived_shadow(&mut state, &shadows).unwrap();
+    state.seed_run(&archived);
     assert!(state.get_trip(&run_id).is_some());
     assert_eq!(
-        runs_for_window(&state, t, None)
+        state
+            .window(t, None)
+            .trips
             .iter()
             .map(|trip| trip.id)
             .collect::<Vec<_>>(),
@@ -91,11 +92,8 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
     let stale_id = stale.trip.id;
     let context = super::support::TempStore::new();
     let mut state = context.active(Source::NjtBus);
-    apply_archived_shadow(
-        &mut state,
-        &HashMap::from([(live_id, live.clone()), (stale_id, stale.clone())]),
-    )
-    .unwrap();
+    state.seed_run(&live);
+    state.seed_run(&stale);
 
     let obs = |vehicle: &str, trip_id: Option<RunId>, at: Timestamp| VehicleObservation {
         vehicle_id: vehicle.into(),
@@ -135,12 +133,11 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
         &revision,
         &HashMap::new(),
         &assets,
-        &HashMap::new(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     apply_prepared(&mut state, frame);
-    drop_run(&mut state, stale_id);
-    prune_stale_positions(&mut state, now);
+    state.retire(&[stale_id], now);
     let positions = state.positions();
     assert!(
         positions

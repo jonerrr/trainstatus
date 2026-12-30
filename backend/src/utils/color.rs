@@ -1,6 +1,7 @@
 /// Neutral grey used when a color can't be parsed. Mirrors the frontend
 /// `FALLBACK_ROUTE_COLOR` so a normalized-away value looks the same everywhere.
 pub const FALLBACK_ROUTE_COLOR: &str = "#8B95A1";
+pub const FALLBACK_ROUTE_COLOR_RGB: [u8; 3] = [0x8B, 0x95, 0xA1];
 
 /// normalize a route color to canonical `#RRGGBB` (uppercase).
 ///

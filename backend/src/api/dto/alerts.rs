@@ -1,5 +1,4 @@
-use crate::alerts::types::{AlertData, AlertTranslation};
-use crate::operations::identity::AlertId;
+use crate::alerts::types::{AlertData, AlertId, AlertTranslation};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -66,8 +65,8 @@ impl From<&crate::alerts::types::Alert> for ApiAlert {
                     .filter(|t| t.section == section)
                     .min_by_key(|t| {
                         (
-                            t.format != crate::alerts::types::AlertFormat::Html,
                             t.language != "en",
+                            t.format != crate::alerts::types::AlertFormat::Html,
                         )
                     })
                     .cloned()

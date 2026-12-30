@@ -507,7 +507,10 @@ fn journal_generation_zero_sequence_zero_is_replayed_unless_checkpointed() {
         generation: 0,
         sequence: 0,
     });
-    let (mut journal, records) = Journal::<Event>::open_with_watermark(&path, options).unwrap();
+    let (mut journal, summary) =
+        Journal::<Event>::open_with_watermark_replay(&path, options, |_, _| Ok(())).unwrap();
+    assert_eq!(summary.frames_replayed, 1);
+    let (_, records) = Journal::<Event>::open_with_watermark(&path, options).unwrap();
     assert_eq!(records, vec![second.clone()]);
     let third = Event {
         n: 3,
@@ -581,6 +584,33 @@ fn open_with_watermark_rejects_journal_generation_below_checkpoint() {
             JournalOpenOptions::after_checkpoint(JournalWatermark {
                 generation: 5,
                 sequence: 0,
+            }),
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn open_with_watermark_rejects_journal_behind_checkpoint_sequence() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+    let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
+    journal
+        .append(&Event {
+            n: 1,
+            text: "seq0".into(),
+        })
+        .unwrap();
+    drop(journal);
+
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        Journal::<Event>::open_with_watermark(
+            &path,
+            JournalOpenOptions::after_checkpoint(JournalWatermark {
+                generation: 0,
+                sequence: 1,
             }),
         )
         .is_err()

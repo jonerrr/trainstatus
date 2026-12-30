@@ -1,6 +1,5 @@
 use crate::support::fixture_root;
 use backend::{
-    fixtures::{self, FixtureKind},
     integrations::provider::{CapturedResponse, Inputs, ResponseOutcome},
     network::{index::NetworkRevision, schedule::ScheduledTrip},
     operations::{
@@ -10,6 +9,7 @@ use backend::{
     source::Source,
     sources::njt_bus::realtime::NjtBusRealtime,
 };
+use fixtures::FixtureKind;
 
 #[tokio::test]
 async fn realtime_infers_missing_service_date_from_schedule() {

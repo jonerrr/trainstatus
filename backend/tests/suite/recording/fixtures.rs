@@ -1,5 +1,4 @@
 use crate::support::fixture_root;
-use backend::fixtures;
 
 #[test]
 fn manifests_reference_existing_parseable_payloads() {

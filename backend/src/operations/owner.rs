@@ -1,21 +1,24 @@
 //! Shared operations owner: hot state, journal, checkpoints, and archive.
 
-use super::active::{
-    AcceptedPoll, ActiveState, PreparedPoll, apply_accepted, apply_prepared, drop_run,
-    materialize_run, prepare_poll, prune_stale_positions, runs_for_window, stop_times_for,
-};
 use super::archive::{
-    ArchiveBatch, ArchiveProjection, ArchiveStore, PartitionBounds, archived_path, build_dictionary,
+    ArchiveBatch, ArchiveStore, PartitionBounds, archived_path, build_dictionary,
 };
 use super::checkpoint;
 use super::cold::{ArchiveConfig, ColdArchiveStore};
-use super::history::{ObservationSample, RetainedGeometry, RetainedService, RetainedTrajectories};
+use super::history::{
+    HistoryProjection, HistoryWindow, ObservationSample, RetainedGeometry, RetainedService,
+    RetainedTrajectories,
+};
 use super::identity::{RunId, partition_key, service_date};
 use super::ingestor::SourceSnapshot;
 use super::live::LiveSnapshots;
+use super::native_poll::{
+    AcceptedPoll, PreparedPoll, apply_accepted, apply_prepared, prepare_poll,
+};
+use super::native_state::ActiveState;
 use super::samples::SampleStore;
 use super::source::CollectedSnapshot;
-use super::types::trip::{StopVisit, TripRun};
+use super::types::trip::TripRun;
 use crate::network::assets::ShapeAssets;
 use crate::network::index::{IndexedStop, NetworkIndex, NetworkRevision};
 use crate::source::Source;
@@ -95,7 +98,6 @@ struct SourceWriter {
     checkpoint_dir: PathBuf,
     assets: ShapeAssets,
     archive: ArchiveStore,
-    sample_store: SampleStore,
     frames_since_checkpoint: u64,
     last_checkpoint_at: Option<Timestamp>,
     last_appended: Option<JournalRecordId>,
@@ -118,8 +120,9 @@ impl SourceWriter {
         &mut self,
         hot: &RwLock<HotReadState>,
         snapshot: CollectedSnapshot,
-        revision: Arc<NetworkRevision>,
+        revision: &NetworkRevision,
     ) -> anyhow::Result<Arc<SourceSnapshot>> {
+        self.journal.ensure_healthy()?;
         let source = self.source;
         self.archive.reconcile_publication()?;
         let mut snapshot = snapshot;
@@ -144,13 +147,12 @@ impl SourceWriter {
         }
         let CollectedSnapshot {
             trips, positions, ..
-        } = ensure_static_references(source, snapshot, &revision)?;
+        } = ensure_static_references(source, snapshot, revision)?;
         if (self.maintenance_blocked
             || self.frames_since_checkpoint >= MAX_JOURNAL_FRAMES_WITHOUT_CHECKPOINT)
-            && let Err(error) = maintain(self, hot, &revision, true)
+            && let Err(error) = maintain(self, hot, revision, self.clock.now())
         {
             record_maintenance_failure(self, &error);
-            self.update_health();
             return Err(anyhow::Error::new(OperationsMaintenancePending {
                 source,
                 detail: format!("{error:#}"),
@@ -162,18 +164,11 @@ impl SourceWriter {
             run_locators(&inputs, &positions, &guard.active)
         };
         let reopened = self.archive.shadow_runs_with_refs(&locators)?;
-        let mut shadows = HashMap::with_capacity(reopened.len());
-        let mut handles = HashMap::with_capacity(reopened.len());
-        for (id, (handle, run)) in reopened {
-            handles.insert(id, handle);
-            shadows.insert(id, run);
-        }
-
         let PreparedPoll {
             trips,
             stop_times,
             positions,
-            mut frame,
+            frame,
             changes: public_changes,
             network_revision,
         } = {
@@ -182,23 +177,17 @@ impl SourceWriter {
                 &guard.active,
                 &inputs,
                 positions,
-                &revision,
-                &shadows,
+                revision,
+                &reopened,
                 &self.assets,
-                &handles,
+                &self.clock,
             )?
         };
 
-        let committed_at = trunc_micros(self.clock.now());
-        frame.committed_at = committed_at;
-        frame.source = source;
-        frame.verify_invariants()?;
+        let committed_at = frame.committed_at;
 
         let record_id = self.journal.next_record_id();
-        if let Err(error) = self.journal.append(&frame) {
-            self.update_health();
-            return Err(error);
-        }
+        self.journal.append(&frame)?;
         self.last_appended = Some(record_id);
         self.frames_since_checkpoint = self.frames_since_checkpoint.saturating_add(1);
 
@@ -206,11 +195,6 @@ impl SourceWriter {
             let mut guard = hot.write().expect("operations hot write lock");
             apply_prepared(&mut guard.active, frame);
         }
-
-        if let Err(error) = maintain(self, hot, &revision, false) {
-            record_maintenance_failure(self, &error);
-        }
-        self.update_health();
 
         let persisted = Arc::new(SourceSnapshot {
             source,
@@ -271,6 +255,7 @@ enum WriterRequest {
         span: tracing::Span,
         reply: CommitReply,
     },
+    ArchiveSnapshot(mpsc::SyncSender<(ArchiveStore, HashSet<Date>)>),
     Handoff {
         date: Date,
         expected: PartitionBounds,
@@ -351,8 +336,26 @@ impl OperationsOwner {
                                 reply,
                             } => {
                                 let _guard = span.enter();
-                                let result = writer.handle_commit(&thread_hot, snapshot, revision);
+                                let result = writer.handle_commit(&thread_hot, snapshot, &revision);
+                                // Replay can advance its clock as soon as the durable poll returns.
+                                let now = writer.clock.now();
+                                let due = result.is_ok() && should_checkpoint(&writer, now);
+                                writer.update_health();
                                 reply.send(result);
+                                if due {
+                                    if let Err(error) =
+                                        maintain(&mut writer, &thread_hot, &revision, now)
+                                    {
+                                        record_maintenance_failure(&mut writer, &error);
+                                    }
+                                    writer.update_health();
+                                }
+                            }
+                            WriterRequest::ArchiveSnapshot(reply) => {
+                                // Include retirements from all previously acknowledged polls.
+                                let guard = thread_hot.read().expect("operations hot read lock");
+                                let active = guard.active.active_dates();
+                                let _ = reply.send((guard.archive.clone(), active));
                             }
                             WriterRequest::Handoff {
                                 date,
@@ -364,8 +367,7 @@ impl OperationsOwner {
                                     .read()
                                     .expect("operations hot read lock")
                                     .active
-                                    .run_summaries()
-                                    .any(|run| run.partition_date == date);
+                                    .has_date(date);
                                 // Failed checkpoints may still replay the partition into active state.
                                 let result = if active || writer.maintenance_failures != 0 {
                                     Ok(false)
@@ -406,6 +408,17 @@ impl OperationsOwner {
         }))
     }
 
+    fn dispatch(&self, source: Source, request: WriterRequest) -> anyhow::Result<()> {
+        self.sources[source.index()]
+            .tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .context("operations writer closed")?
+            .send(request)
+            .map_err(|_| anyhow::anyhow!("operations writer stopped for {source}"))
+    }
+
     pub fn run_archive_maintenance(&self) -> anyhow::Result<usize> {
         let Some(cold) = &self.cold else {
             return Ok(0);
@@ -416,34 +429,26 @@ impl OperationsOwner {
             let cutoff = service_date(source, self.clock.now())
                 .checked_sub(jiff::ToSpan::days(i64::from(cold.hot_retention_days)))?;
             let handle = &self.sources[source.index()];
-            let (archive, active) = {
-                let guard = handle.hot.read().expect("operations hot read lock");
-                let active: HashSet<Date> = guard
-                    .active
-                    .run_summaries()
-                    .map(|run| run.partition_date)
-                    .collect();
-                (guard.archive.clone(), active)
-            };
+            let (reply, result) = mpsc::sync_channel(1);
+            self.dispatch(source, WriterRequest::ArchiveSnapshot(reply))?;
+            let (archive, active) = result
+                .recv()
+                .context("operations writer dropped archive snapshot")?;
             for date in archive.partition_dates() {
                 if date > cutoff || active.contains(&date) {
                     continue;
                 }
                 let bounds = cold.seal_day(&archive, source, date, &handle.assets)?;
                 let (reply, result) = mpsc::sync_channel(1);
-                handle
-                    .tx
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .context("operations writer closed")?
-                    .send(WriterRequest::Handoff {
+                self.dispatch(
+                    source,
+                    WriterRequest::Handoff {
                         date,
                         expected: archive.partition(date)?.clone(),
                         cold: bounds,
                         reply,
-                    })
-                    .map_err(|_| anyhow::anyhow!("operations writer stopped for {source}"))?;
+                    },
+                )?;
                 if result
                     .recv()
                     .context("operations writer dropped handoff reply")??
@@ -499,15 +504,7 @@ impl OperationsOwner {
             span: tracing::Span::current(),
             reply: CommitReply::Sync(reply_tx),
         };
-        let sender = self.sources[source.index()]
-            .tx
-            .lock()
-            .unwrap()
-            .clone()
-            .context("operations writer closed")?;
-        sender
-            .send(request)
-            .map_err(|_| anyhow::anyhow!("operations writer stopped for {source}"))?;
+        self.dispatch(source, request)?;
         reply_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("operations writer dropped reply for {source}"))?
@@ -526,15 +523,7 @@ impl OperationsOwner {
             reply: CommitReply::Async(reply_tx),
         };
         // Dispatch synchronously so the writer finishes commit and live publication even if caller drops.
-        let sender = self.sources[source.index()]
-            .tx
-            .lock()
-            .unwrap()
-            .clone()
-            .context("operations writer closed")?;
-        sender
-            .send(request)
-            .map_err(|_| anyhow::anyhow!("operations writer stopped for {source}"))?;
+        self.dispatch(source, request)?;
         reply_rx
             .await
             .map_err(|_| anyhow::anyhow!("operations writer dropped reply for {source}"))?
@@ -547,19 +536,15 @@ impl OperationsOwner {
         f: impl FnOnce(&mut SourceWriter, &RwLock<HotReadState>) -> R + Send + 'static,
     ) -> R {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
-        let sender = self.sources[source.index()]
-            .tx
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("operations writer open");
-        sender
-            .send(WriterRequest::Inspect(Box::new(move |writer, hot| {
+        self.dispatch(
+            source,
+            WriterRequest::Inspect(Box::new(move |writer, hot| {
                 let result = f(writer, hot);
                 hot.write().expect("operations hot write lock").archive = writer.archive.clone();
                 let _ = done_tx.send(result);
-            })))
-            .expect("send writer inspect");
+            })),
+        )
+        .expect("send writer inspect");
         done_rx.recv().expect("receive writer inspect")
     }
 
@@ -571,65 +556,64 @@ impl OperationsOwner {
     ) -> anyhow::Result<RetainedService> {
         let owner = self.clone();
         let routes = route_ids.map(|ids| ids.to_vec());
-        tokio::task::spawn_blocking(move || owner.load_service_blocking(source, at, routes)).await?
+        tokio::task::spawn_blocking(move || {
+            owner.load_service_blocking(source, at, routes.as_deref())
+        })
+        .await?
     }
 
     fn load_service_blocking(
         &self,
         source: Source,
         at: Timestamp,
-        route_ids: Option<Vec<String>>,
+        routes: Option<&[String]>,
     ) -> anyhow::Result<RetainedService> {
+        Ok(self
+            .load_window(source, at, routes, HistoryProjection::Passenger)?
+            .service)
+    }
+
+    fn load_window(
+        &self,
+        source: Source,
+        at: Timestamp,
+        routes: Option<&[String]>,
+        projection: HistoryProjection,
+    ) -> anyhow::Result<HistoryWindow> {
         let handle = &self.sources[source.index()];
-        let (mut trips, mut stop_times, hot_run_ids, hot_series, sample_store, archive) = {
+        let (hot, archive) = {
             let guard = handle.hot.read().expect("operations hot read lock");
-            let routes = route_ids.as_deref();
-            let trips = runs_for_window(&guard.active, at, routes);
-            let stop_times = stop_times_for(&trips, &guard.active);
-            let hot_run_ids: HashSet<RunId> = guard.active.run_ids().collect();
-            let hot_ids: Vec<_> = trips.iter().map(|trip| trip.id).collect();
-            let hot_series = guard.active.state.clone_series(&hot_ids);
-            let sample_store = guard.active.sample_store.clone();
-            let archive = guard.archive.clone();
-            (
-                trips,
-                stop_times,
-                hot_run_ids,
-                hot_series,
-                sample_store,
-                archive,
-            )
+            (guard.active.window(at, routes), guard.archive.clone())
         };
-        let routes = route_ids.as_deref();
-        let mut anchors = HashMap::new();
-        for (id, series) in hot_series {
-            if let Some(sample) = series.latest_observation(&sample_store, at)? {
-                anchors.insert(id, sample);
-            }
-        }
-        let (mut archived_trips, mut archived_stops, _) =
-            archive.query_service(at, routes, &hot_run_ids, ArchiveProjection::Passenger)?;
-        let archived_anchors = archive.observation_anchors(at, &archived_trips)?;
-        for (id, sample) in archived_anchors {
-            anchors.entry(id).or_insert(sample);
-        }
+        let mut window = archive.query_service(at, routes, &hot.resident, projection)?;
         if let Some(cold) = &self.cold {
             for date in archive.cold_dates(at) {
                 let day = cold.day(&archive, source, date)?;
-                let (cold_trips, cold_stops, _) =
-                    day.query_service(at, routes, &HashSet::new(), ArchiveProjection::Passenger)?;
-                let cold_anchors = day.observation_anchors(at, &cold_trips)?;
-                anchors.extend(cold_anchors);
-                archived_trips.extend(cold_trips);
-                archived_stops.extend(cold_stops);
+                window.extend_cold(day.query_service(at, routes, &HashSet::new(), projection)?);
             }
         }
-        merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
-        Ok(RetainedService {
-            trips,
-            stop_times,
-            anchors,
-        })
+        for (id, series) in hot.series {
+            match projection {
+                HistoryProjection::Passenger => {
+                    if let Some(sample) = series.latest_observation(&archive.sample_store, at)? {
+                        window.service.anchors.insert(id, sample);
+                    }
+                }
+                HistoryProjection::Trajectory => {
+                    if let Some(sample) = series.latest_anchor(&archive.sample_store, at)? {
+                        window.gps.insert(id, sample);
+                    }
+                }
+            }
+        }
+        window.service.trips.extend(hot.trips);
+        window.service.trips.sort_by_key(|trip| trip.id);
+        window.service.stop_times.extend(hot.stop_times);
+        window
+            .service
+            .stop_times
+            .sort_by_key(|visit| (visit.trip_id, visit.stop_sequence));
+        Ok(window)
     }
 
     pub async fn load_trajectories(
@@ -646,79 +630,26 @@ impl OperationsOwner {
         source: Source,
         at: Timestamp,
     ) -> anyhow::Result<RetainedTrajectories> {
-        let handle = &self.sources[source.index()];
-        let assets = handle.assets.clone();
-        let (mut trips, mut stop_times, hot_run_ids, hot_series, sample_store, archive) = {
-            let guard = handle.hot.read().expect("operations hot read lock");
-            let trips = runs_for_window(&guard.active, at, None);
-            let stop_times = stop_times_for(&trips, &guard.active);
-            let hot_run_ids: HashSet<RunId> = guard.active.run_ids().collect();
-            let hot_ids: Vec<_> = trips.iter().map(|trip| trip.id).collect();
-            let hot_series = guard.active.state.clone_series(&hot_ids);
-            let sample_store = guard.active.sample_store.clone();
-            let archive = guard.archive.clone();
-            (
-                trips,
-                stop_times,
-                hot_run_ids,
-                hot_series,
-                sample_store,
-                archive,
-            )
+        let HistoryWindow {
+            service,
+            gps,
+            dictionary,
+        } = self.load_window(source, at, None, HistoryProjection::Trajectory)?;
+        let network = if service.trips.is_empty() {
+            None
+        } else {
+            Some(build_retained_geometry(
+                source,
+                &service,
+                &self.network_index,
+                &dictionary,
+                &self.sources[source.index()].assets,
+            )?)
         };
-        let mut anchors = HashMap::new();
-        for (id, series) in hot_series {
-            if let Some(sample) = series.latest_anchor(&sample_store, at)? {
-                anchors.insert(id, sample);
-            }
-        }
-        let (mut archived_trips, mut archived_stops, mut dictionary) =
-            archive.query_service(at, None, &hot_run_ids, ArchiveProjection::Trajectory)?;
-        let mut archived_anchors = archive.gps_anchors(at, &archived_trips)?;
-        if let Some(cold) = &self.cold {
-            for date in archive.cold_dates(at) {
-                let day = cold.day(&archive, source, date)?;
-                let (cold_trips, cold_stops, cold_dict) =
-                    day.query_service(at, None, &HashSet::new(), ArchiveProjection::Trajectory)?;
-                let cold_anchors = day.gps_anchors(at, &cold_trips)?;
-                archived_anchors.extend(cold_anchors);
-                for (id, color) in cold_dict.routes {
-                    dictionary.routes.entry(id).or_insert(color);
-                }
-                for (id, stop) in cold_dict.stops {
-                    dictionary.stops.entry(id).or_insert(stop);
-                }
-                archived_trips.extend(cold_trips);
-                archived_stops.extend(cold_stops);
-            }
-        }
-        merge_service(&mut trips, &mut stop_times, archived_trips, archived_stops);
-        let service = RetainedService {
-            trips,
-            stop_times,
-            anchors: HashMap::new(),
-        };
-        if service.trips.is_empty() {
-            return Ok(RetainedTrajectories {
-                service,
-                network: None,
-                anchors: HashMap::new(),
-            });
-        }
-        for (id, sample) in archived_anchors {
-            anchors.entry(id).or_insert(sample);
-        }
-        let network = Some(build_retained_geometry(
-            source,
-            &service,
-            &self.network_index,
-            &dictionary,
-            &assets,
-        )?);
         Ok(RetainedTrajectories {
             service,
             network,
-            anchors,
+            anchors: gps,
         })
     }
 
@@ -760,23 +691,18 @@ impl OperationsOwner {
         window: Option<(Timestamp, Timestamp)>,
     ) -> anyhow::Result<Vec<ObservationSample>> {
         let handle = &self.sources[source.index()];
-        let (hot_run, hot_series, sample_store, archive) = {
+        let (hot_run, hot_series, archive) = {
             let guard = handle.hot.read().expect("operations hot read lock");
-            let hot_run = guard.active.run_summary(&run_id);
-            if hot_run.is_some_and(|run| run.partition_date != partition_date) {
+            let hot_run = guard.active.partition_date(&run_id);
+            if hot_run.is_some_and(|date| date != partition_date) {
                 return Ok(Vec::new());
             }
-            (
-                hot_run,
-                guard.active.state.clone_run_series(&run_id),
-                guard.active.sample_store.clone(),
-                guard.archive.clone(),
-            )
+            (hot_run, guard.active.series(&run_id), guard.archive.clone())
         };
         if let Some(series) = hot_series {
             return match window {
-                Some((start, end)) => series.window(&sample_store, start, end),
-                None => series.all(&sample_store),
+                Some((start, end)) => series.window(&archive.sample_store, start, end),
+                None => series.all(&archive.sample_store),
             };
         }
         if hot_run.is_some() {
@@ -868,8 +794,7 @@ fn open_source_writer(
     } else {
         JournalOpenOptions::default()
     };
-    let mut archive =
-        ArchiveStore::open(archived_path(root, source), source, sample_store.clone())?;
+    let mut archive = ArchiveStore::open(archived_path(root, source), source, sample_store)?;
     if let Some(head) = &head {
         anyhow::ensure!(
             archive.manifest_seq() >= head.archive_manifest_seq,
@@ -877,7 +802,7 @@ fn open_source_writer(
         );
     }
     let mut max_replayed = None;
-    let (mut journal, summary) =
+    let (mut journal, _) =
         Journal::open_with_watermark_replay(&journal_path, journal_options, |id, reader| {
             let frame: AcceptedPoll =
                 ciborium::de::from_reader(reader).context("decode operations journal frame")?;
@@ -886,7 +811,7 @@ fn open_source_writer(
                 .iter()
                 .map(|handle| archive.read_run_ref(handle))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            apply_accepted(&mut active, &frame, &baselines).context("replay accepted poll")?;
+            apply_accepted(&mut active, frame, &baselines).context("replay accepted poll")?;
             max_replayed = Some(id);
             Ok(())
         })?;
@@ -911,16 +836,11 @@ fn open_source_writer(
             checkpointed_at,
         )?;
         journal.reset()?;
-        let mut live = archive.live_blocks(&checkpoint_dir)?;
-        active.sample_store.live_pinned_blocks(&mut live)?;
-        active.sample_store.blocks().collect_garbage(&live)?;
+        archive.collect_garbage(&checkpoint_dir)?;
         last_checkpoint_at = Some(checkpointed_at);
     } else if let Some(watermark_id) = watermark {
         let next = journal.next_record_id();
-        if summary.frames_replayed > 0
-            && next.generation == watermark_id.generation
-            && next.sequence > watermark_id.sequence
-        {
+        if next.generation == watermark_id.generation && next.sequence > watermark_id.sequence {
             journal.reset()?;
         }
     }
@@ -930,7 +850,6 @@ fn open_source_writer(
         checkpoint_dir,
         assets,
         archive,
-        sample_store,
         frames_since_checkpoint: 0,
         last_checkpoint_at,
         last_appended: None,
@@ -955,7 +874,7 @@ fn run_locators(
         .map(|(trip, _)| super::identity::RunRef::from(trip))
         .chain(positions.iter().filter_map(|position| position.trip_id));
     for run in runs {
-        if active.contains_run(&run.id) || !seen.insert(run.id) {
+        if active.partition_date(&run.id).is_some() || !seen.insert(run.id) {
             continue;
         }
         locators
@@ -970,18 +889,15 @@ fn maintain(
     writer: &mut SourceWriter,
     hot: &RwLock<HotReadState>,
     revision: &NetworkRevision,
-    force_checkpoint: bool,
+    now: Timestamp,
 ) -> anyhow::Result<()> {
-    let now = writer.clock.now();
-    if force_checkpoint || should_checkpoint(writer, now) {
-        maybe_archive(writer, hot, revision, now)?;
-        let watermark = writer
-            .last_appended
-            .context("maintenance requires an accepted watermark")?;
-        write_checkpoint(writer, hot, watermark, now)?;
-        writer.frames_since_checkpoint = 0;
-        writer.last_checkpoint_at = Some(now);
-    }
+    maybe_archive(writer, hot, revision, now)?;
+    let watermark = writer
+        .last_appended
+        .context("maintenance requires an accepted watermark")?;
+    write_checkpoint(writer, hot, watermark, now)?;
+    writer.frames_since_checkpoint = 0;
+    writer.last_checkpoint_at = Some(now);
     writer.maintenance_failures = 0;
     writer.maintenance_blocked = false;
     Ok(())
@@ -1033,9 +949,7 @@ fn write_checkpoint(
         guard.archive = writer.archive.clone();
     }
     writer.journal.reset()?;
-    let mut live = writer.archive.live_blocks(&writer.checkpoint_dir)?;
-    writer.sample_store.live_pinned_blocks(&mut live)?;
-    writer.sample_store.blocks().collect_garbage(&live)?;
+    writer.archive.collect_garbage(&writer.checkpoint_dir)?;
     Ok(())
 }
 
@@ -1059,32 +973,24 @@ fn maybe_archive(
     revision: &NetworkRevision,
     now: Timestamp,
 ) -> anyhow::Result<()> {
-    let cutoff = now - jiff::SignedDuration::from_hours(2);
-    let (to_archive, run_ids) = {
+    let (to_archive, has_stale) = {
         let guard = hot.read().expect("operations hot read lock");
-        let mut to_archive = Vec::new();
-        let mut run_ids = Vec::new();
-        for summary in guard.active.run_summaries() {
-            if summary.updated_at > cutoff
-                || summary
-                    .max_departure
-                    .is_some_and(|departure| departure > now)
-            {
-                continue;
-            }
-            let trip = guard
-                .active
-                .get_trip(&summary.id)
-                .expect("active summary belongs to a run");
-            to_archive.push(materialize_run(&guard.active, &trip));
-            run_ids.push(summary.id);
-        }
-        (to_archive, run_ids)
+        (
+            guard.active.retiring(now),
+            guard.active.has_stale_ephemeral(now),
+        )
     };
     if to_archive.is_empty() {
+        if has_stale {
+            hot.write()
+                .expect("operations hot write lock")
+                .active
+                .retire(&[], now);
+        }
         return Ok(());
     }
-    let dictionary = build_dictionary(&to_archive, revision)?;
+    let run_ids: Vec<_> = to_archive.iter().map(|run| run.trip.id).collect();
+    let dictionary = build_dictionary(&to_archive, revision);
     let batch = ArchiveBatch {
         source: writer.source,
         runs: to_archive,
@@ -1093,10 +999,7 @@ fn maybe_archive(
     writer.archive.append_batch(batch)?;
     {
         let mut guard = hot.write().expect("operations hot write lock");
-        for run_id in &run_ids {
-            drop_run(&mut guard.active, *run_id);
-        }
-        prune_stale_positions(&mut guard.active, now);
+        guard.active.retire(&run_ids, now);
         guard.archive = writer.archive.clone();
     }
     Ok(())
@@ -1132,23 +1035,11 @@ fn normalize_inputs(
     Ok(inputs)
 }
 
-fn merge_service(
-    trips: &mut Vec<TripRun>,
-    stop_times: &mut Vec<StopVisit>,
-    archived_trips: Vec<TripRun>,
-    archived_stops: Vec<StopVisit>,
-) {
-    trips.extend(archived_trips);
-    trips.sort_by_key(|t| t.id);
-    stop_times.extend(archived_stops);
-    stop_times.sort_by_key(|v| (v.trip_id, v.stop_sequence));
-}
-
 fn build_retained_geometry(
     source: Source,
     service: &RetainedService,
     index: &NetworkIndex,
-    dictionary: &super::active::RetainedDictionary,
+    dictionary: &super::archive::RetainedDictionary,
     assets: &ShapeAssets,
 ) -> anyhow::Result<RetainedGeometry> {
     let mut routes = HashMap::new();

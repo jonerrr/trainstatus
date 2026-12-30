@@ -4,16 +4,14 @@ use super::support::{TempStore, subway_series};
 use crate::{
     network::{assets::ShapeAssets, dataset::NetworkDataset, index::NetworkRevision},
     operations::{
-        active::{
-            ActiveState, ArchivedRun, PreparedPoll, apply_archived_shadow, apply_prepared,
-            materialize_run, prepare_poll,
-        },
+        archive::ArchivedRun,
         checkpoint::{
             LoadedCheckpoint, MANIFEST_NAME, SourceCheckpointMeta, load_active, write_active,
         },
         history::GpsSample,
         identity::{RunId, RunRef},
-        native_state::SourceState,
+        native_poll::{PreparedPoll, apply_prepared, prepare_poll},
+        native_state::ActiveState,
         native_types::{MtaSubway, RunSample},
         samples::{PointE7, SampleRoot, SourceSampleSeries},
         types::{
@@ -38,13 +36,16 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
     let at = at();
     let id = RunId::arbitrary(label);
     let mut active = context.active(Source::MtaSubway);
-    let samples = SourceSampleSeries::MtaSubway(subway_series(
-        &active.sample_store,
-        [GpsSample {
-            observed_at: at,
-            point: geo::Point::new(longitude, 40.7),
-        }],
-    ));
+    let samples = SourceSampleSeries::MtaSubway(
+        subway_series(
+            active.sample_store(),
+            [GpsSample {
+                observed_at: at,
+                point: geo::Point::new(longitude, 40.7),
+            }],
+        )
+        .into(),
+    );
     let trip = TripRun {
         id,
         original_id: label.into(),
@@ -72,21 +73,14 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
             platform_edges: vec![],
         }),
     }];
-    apply_archived_shadow(
-        &mut active,
-        &HashMap::from([(
-            id,
-            ArchivedRun {
-                trip: trip.clone(),
-                visits: visits.clone(),
-                samples,
-                shapes: vec![],
-                min_call: at + jiff::SignedDuration::from_mins(5),
-                max_call: at + jiff::SignedDuration::from_mins(6),
-            },
-        )]),
-    )
-    .unwrap();
+    active.seed_run(&ArchivedRun {
+        trip: trip.clone(),
+        visits: visits.clone(),
+        samples,
+        shapes: vec![],
+        min_call: at + jiff::SignedDuration::from_mins(5),
+        max_call: at + jiff::SignedDuration::from_mins(6),
+    });
     let assets = ShapeAssets::open_root(&context.root, Source::MtaSubway).unwrap();
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::MtaSubway));
     let PreparedPoll { frame, .. } = prepare_poll(
@@ -109,7 +103,7 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
         &revision,
         &HashMap::new(),
         &assets,
-        &HashMap::new(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     apply_prepared(&mut active, frame);
@@ -119,13 +113,16 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
 fn assert_snapshot(active: &ActiveState, id: RunId, label: &str, stop: &str, longitude: f64) {
     let trip = active.get_trip(&id).unwrap();
     assert_eq!(trip.original_id, label);
-    let retained = materialize_run(active, &trip);
+    let ActiveState::MtaSubway(state) = active else {
+        panic!("expected subway state")
+    };
+    let retained = state.archive_run(&state.runs[&id]);
     assert_eq!(retained.visits[0].stop_id, stop);
     let SourceSampleSeries::MtaSubway(series) = &retained.samples else {
         panic!("expected subway samples");
     };
     assert_eq!(
-        active.sample_store.all(series).unwrap()[0].point,
+        active.sample_store().all(series).unwrap()[0].point,
         Some(geo::Point::new(longitude, 40.7))
     );
     assert!(
@@ -150,10 +147,10 @@ fn failed_checkpoint_preserves_published_data_and_watermark_until_repaired() {
     let LoadedCheckpoint {
         active: loaded,
         head,
-    } = load_active(&root, Source::MtaSubway, first.sample_store.clone()).unwrap();
+    } = load_active(&root, Source::MtaSubway, first.sample_store().clone()).unwrap();
     assert_eq!(head.unwrap().watermark, first_watermark);
     assert_snapshot(&loaded, first_id, "run-a", "101", -73.99);
-    assert!(load_active(&root, Source::MtaBus, first.sample_store.clone()).is_err());
+    assert!(load_active(&root, Source::MtaBus, first.sample_store().clone()).is_err());
 
     let (mut second, second_id) = snapshot(&context, "run-b", "102", -74.01);
     let second_watermark = JournalRecordId {
@@ -167,7 +164,7 @@ fn failed_checkpoint_preserves_published_data_and_watermark_until_repaired() {
     let LoadedCheckpoint {
         active: loaded,
         head,
-    } = load_active(&root, Source::MtaSubway, first.sample_store.clone()).unwrap();
+    } = load_active(&root, Source::MtaSubway, first.sample_store().clone()).unwrap();
     assert_eq!(head.unwrap().watermark, first_watermark);
     assert_snapshot(&loaded, first_id, "run-a", "101", -73.99);
     assert!(loaded.get_trip(&second_id).is_none());
@@ -176,7 +173,7 @@ fn failed_checkpoint_preserves_published_data_and_watermark_until_repaired() {
     let LoadedCheckpoint {
         active: loaded,
         head,
-    } = load_active(&root, Source::MtaSubway, second.sample_store.clone()).unwrap();
+    } = load_active(&root, Source::MtaSubway, second.sample_store().clone()).unwrap();
     assert_eq!(head.unwrap().watermark, second_watermark);
     assert_snapshot(&loaded, second_id, "run-b", "102", -74.01);
     assert!(loaded.get_trip(&first_id).is_none());
@@ -209,23 +206,23 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
         })
         .collect();
     let seals = {
-        let SourceState::MtaSubway(state) = &active.state else {
+        let ActiveState::MtaSubway(state) = &active else {
             panic!("expected subway state");
         };
         active
-            .sample_store
-            .prepare_seals(&state.samples, &HashMap::new(), &accepted)
+            .sample_store()
+            .prepare_seals(|id| state.samples.get(id).map(Arc::as_ref), &accepted)
             .unwrap()
     };
     {
-        let SourceState::MtaSubway(state) = &mut active.state else {
+        let ActiveState::MtaSubway(state) = &mut active else {
             panic!("expected subway state");
         };
         for (_, sample) in accepted {
             Arc::make_mut(state.samples.get_mut(&id).unwrap()).insert(sample);
         }
         for seal in seals {
-            active
+            state
                 .sample_store
                 .apply_seal(Arc::make_mut(state.samples.get_mut(&id).unwrap()), seal);
         }
@@ -250,7 +247,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
         first.runs[0].passenger.location,
         second.runs[0].passenger.location
     );
-    let sample_store = active.sample_store.clone();
+    let sample_store = active.sample_store().clone();
     let sample_blocks = |root: &SampleRoot| {
         let mut blocks = std::collections::HashSet::new();
         sample_store
@@ -264,7 +261,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
     );
     let observed_at = at() + jiff::SignedDuration::from_secs(256);
     {
-        let SourceState::MtaSubway(state) = &mut active.state else {
+        let ActiveState::MtaSubway(state) = &mut active else {
             panic!("expected subway state");
         };
         Arc::make_mut(state.samples.get_mut(&id).unwrap())
@@ -279,7 +276,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
     let LoadedCheckpoint {
         active: loaded,
         head,
-    } = load_active(&root, Source::MtaSubway, active.sample_store.clone()).unwrap();
+    } = load_active(&root, Source::MtaSubway, active.sample_store().clone()).unwrap();
     assert_eq!(
         head.unwrap().watermark,
         JournalRecordId {
@@ -287,10 +284,13 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
             sequence: 3
         }
     );
-    let SourceState::MtaSubway(loaded_state) = &loaded.state else {
+    let ActiveState::MtaSubway(loaded_state) = &loaded else {
         panic!("expected subway state");
     };
-    let all = loaded.sample_store.all(&loaded_state.samples[&id]).unwrap();
+    let all = loaded
+        .sample_store()
+        .all(&loaded_state.samples[&id])
+        .unwrap();
     assert_eq!(
         all.iter()
             .map(|sample| sample.observed_at)
@@ -301,7 +301,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
     );
     assert_eq!(
         loaded
-            .sample_store
+            .sample_store()
             .latest_anchor(&loaded_state.samples[&id], observed_at)
             .unwrap()
             .unwrap()
@@ -310,7 +310,7 @@ fn checkpoint_reuses_sealed_history_and_recovers_a_new_partial_page() {
     );
     assert_eq!(
         loaded
-            .sample_store
+            .sample_store()
             .latest_anchor(&loaded_state.samples[&id], at())
             .unwrap()
             .unwrap()
@@ -330,8 +330,8 @@ fn checkpoint_preserves_gps_without_passenger_record() {
         point: geo::Point::new(-73.99, 40.7),
     };
     {
-        let series = subway_series(&active.sample_store, [sample.clone()]);
-        let SourceState::MtaSubway(state) = &mut active.state else {
+        let series = subway_series(active.sample_store(), [sample.clone()]);
+        let ActiveState::MtaSubway(state) = &mut active else {
             panic!("expected subway state");
         };
         state.samples.insert(id, Arc::new(series));
@@ -348,11 +348,14 @@ fn checkpoint_preserves_gps_without_passenger_record() {
     )
     .unwrap();
     let LoadedCheckpoint { active: loaded, .. } =
-        load_active(&root, Source::MtaSubway, active.sample_store.clone()).unwrap();
-    let SourceState::MtaSubway(loaded_state) = &loaded.state else {
+        load_active(&root, Source::MtaSubway, active.sample_store().clone()).unwrap();
+    let ActiveState::MtaSubway(loaded_state) = &loaded else {
         panic!("expected subway state");
     };
-    let samples = loaded.sample_store.all(&loaded_state.samples[&id]).unwrap();
+    let samples = loaded
+        .sample_store()
+        .all(&loaded_state.samples[&id])
+        .unwrap();
     assert_eq!(samples.len(), 1);
     assert_eq!(samples[0].observed_at, sample.observed_at);
     assert_eq!(samples[0].point, Some(sample.point));

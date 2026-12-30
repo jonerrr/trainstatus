@@ -153,3 +153,167 @@ async fn http_service_bypasses_compression_for_map_assets() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(&body[..], b"PMTi");
 }
+
+#[tokio::test]
+async fn http_service_health_openapi_weak_etag_and_shapes_validation() {
+    let dir = TempDir::new();
+    let storage_dir = dir.path().join("storage");
+    let assets_dir = dir.path().join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let config = write_test_assets(&assets_dir);
+    let storage = Storage::open(&storage_dir).unwrap();
+    let local = LocalApplication::open(storage, Clock::System, config, None).unwrap();
+    let readiness = local.state.readiness.clone();
+    let service = http_service(local.state, DEFAULT_API_PREFIX);
+
+    let live = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()[header::CACHE_CONTROL], "no-store");
+
+    let ready = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+    assert_eq!(ready.headers()[header::CACHE_CONTROL], "no-store");
+
+    readiness.mark_shutting_down();
+    let draining = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(draining.headers()[header::CACHE_CONTROL], "no-store");
+
+    let openapi = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openapi.status(), StatusCode::OK);
+    assert_eq!(openapi.headers()[header::CONTENT_TYPE], "application/json");
+    let openapi_bytes = to_bytes(openapi.into_body(), usize::MAX).await.unwrap();
+    let spec: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
+    assert!(spec.get("openapi").is_some());
+
+    let bad_hex = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/shapes/mta_bus?keys=not-hex")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_hex.status(), StatusCode::BAD_REQUEST);
+
+    let too_many_keys = (0..501)
+        .map(|i| format!("{i:064x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let oversized = service
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/shapes/mta_bus?keys={too_many_keys}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+
+    let mut headers = http::HeaderMap::new();
+    let hash = "abc123";
+    let resp = crate::api::extract::etag_json_response(
+        &headers,
+        bytes::Bytes::from_static(b"{}"),
+        hash,
+        "no-cache",
+    );
+    assert_eq!(resp.headers()[header::ETAG], "W/\"abc123\"");
+    headers.insert(header::IF_NONE_MATCH, "W/\"abc123\"".parse().unwrap());
+    let not_modified = crate::api::extract::etag_json_response(
+        &headers,
+        bytes::Bytes::from_static(b"{}"),
+        hash,
+        "no-cache",
+    );
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()[header::ETAG], "W/\"abc123\"");
+    assert_eq!(not_modified.headers()[header::VARY], "Accept-Encoding");
+    assert!(!crate::api::extract::etag_matches(
+        &{
+            let mut h = http::HeaderMap::new();
+            h.insert(header::IF_NONE_MATCH, "W/W/\"abc123\"".parse().unwrap());
+            h
+        },
+        hash,
+    ));
+}
+
+#[test]
+fn api_alert_prefers_english_plain_over_non_english_html() {
+    use crate::alerts::types::{
+        Alert, AlertData, AlertDetails, AlertFormat, AlertId, AlertSection, AlertTranslation,
+    };
+    use crate::source::Source;
+
+    let now = jiff::Timestamp::from_second(1_780_000_000).unwrap();
+    let alert = Alert {
+        details: AlertDetails {
+            id: AlertId::new(Source::NjtBus, "lang", now),
+            original_id: "lang".into(),
+            created_at: now,
+            updated_at: now,
+            recorded_at: now,
+            translations: vec![
+                AlertTranslation {
+                    section: AlertSection::Header,
+                    format: AlertFormat::Html,
+                    language: "es".into(),
+                    text: "<p>Hola</p>".into(),
+                },
+                AlertTranslation {
+                    section: AlertSection::Header,
+                    format: AlertFormat::Plain,
+                    language: "en".into(),
+                    text: "Hello".into(),
+                },
+            ],
+            active_periods: vec![],
+            entities: vec![],
+        },
+        data: AlertData::NjtBus,
+    };
+    let api = crate::api::dto::alerts::ApiAlert::from(&alert);
+    assert_eq!(api.translations.len(), 1);
+    assert_eq!(api.translations[0].language, "en");
+    assert_eq!(api.translations[0].text, "Hello");
+}

@@ -7,7 +7,6 @@ pub mod dataset;
 pub mod expansion;
 pub mod index;
 pub mod nearby;
-pub mod projection;
 pub mod publication;
 pub mod retired;
 pub mod schedule;

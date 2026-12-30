@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,10 +29,7 @@ use super::{
 use crate::{
     integrations::provider::CapturedResponse,
     source::Source,
-    storage::{
-        codec,
-        sync::{create_dir_durable, fsync_parent, replace_file, truncate_durable},
-    },
+    storage::sync::{create_dir_durable, fsync_parent, replace_file, truncate_durable},
 };
 
 const HEADER_BYTES: usize = 48;
@@ -124,17 +121,20 @@ impl Spool {
             }
             let segments = dir.join("segments");
             create_dir_durable(&segments)?;
+            cleanup_hidden_parts(&dir)?;
             let bindings_path = dir.join(BINDINGS_FILE);
             if bindings_path.is_file() {
-                sources[source.index()].bindings = codec::read(&bindings_path)
+                sources[source.index()].bindings = read_meta(&bindings_path)
                     .with_context(|| format!("read {}", bindings_path.display()))?;
             }
             let mut latest_segment: Option<PathBuf> = None;
+            let mut removed_segment_temp = false;
             for entry in fs::read_dir(&segments)? {
                 let entry = entry?;
                 let path = entry.path();
-                if is_seal_temp(&path) {
+                if is_seal_temp(&path) || is_hidden_part(&path) {
                     fs::remove_file(&path)?;
+                    removed_segment_temp = true;
                     continue;
                 }
                 let name = entry.file_name();
@@ -154,6 +154,9 @@ impl Spool {
                     }
                 }
             }
+            if removed_segment_temp {
+                fsync_parent(&segments.join("placeholder"))?;
+            }
             let state = &mut sources[source.index()];
             state.last_at = latest_segment
                 .as_deref()
@@ -161,23 +164,36 @@ impl Spool {
                 .transpose()?
                 .map(|bounds| bounds.last);
             let active = dir.join("active.cbor");
-            if let Some(bounds) = recover_active(&active)? {
-                ensure!(
-                    state.last_at.is_none_or(|last| bounds.first > last),
-                    "active capture overlaps a closed segment for {source}"
-                );
-                state.last_at = Some(bounds.last);
-                state.unclean_previous = true;
-                closed.push(close_active(&active, &segments, &bounds)?);
-            } else if let Some(last_path) = latest_segment {
-                let sealed = last_path.with_extension("cbor.zst");
-                let path =
-                    if last_path.extension().is_some_and(|ext| ext == "cbor") && sealed.is_file() {
-                        sealed
-                    } else {
-                        last_path
-                    };
-                state.unclean_previous = segment_has_unclosed_session(&path).unwrap_or(true);
+            match recover_active(&active)? {
+                ActiveRecovery::Recovered(bounds) => {
+                    ensure!(
+                        state.last_at.is_none_or(|last| bounds.first > last),
+                        "active capture overlaps a closed segment for {source}"
+                    );
+                    state.last_at = Some(bounds.last);
+                    state.unclean_previous = true;
+                    closed.push(close_active(&active, &segments, &bounds)?);
+                }
+                ActiveRecovery::CorruptedEmpty => {
+                    state.unclean_previous = true;
+                }
+                ActiveRecovery::Absent => {
+                    if let Some(last_path) = latest_segment {
+                        let sealed = last_path.with_extension("cbor.zst");
+                        let path = if last_path.extension().is_some_and(|ext| ext == "cbor")
+                            && sealed.is_file()
+                        {
+                            sealed
+                        } else {
+                            last_path
+                        };
+                        state.unclean_previous =
+                            match read_meta::<SegmentIndex>(&segment_index_path(&path)) {
+                                Ok(index) => !index.session_closed,
+                                Err(_) => segment_has_unclosed_session(&path).unwrap_or(true),
+                            };
+                    }
+                }
             }
             for subdir in ["static", "payloads"] {
                 cleanup_blob_staging_temps(&dir.join(subdir))?;
@@ -229,7 +245,10 @@ impl Spool {
         state.bindings.insert(binding.revision_id, binding);
         let dir = self.root.join(source.as_str());
         create_dir_durable(&dir)?;
-        codec::write_atomic(&dir.join(BINDINGS_FILE), &state.bindings)?;
+        let path = dir.join(BINDINGS_FILE);
+        let old_bytes = file_len(&path);
+        let new_bytes = write_meta_atomic(&path, &state.bindings)?;
+        adjust_budget(&self.budget, old_bytes, new_bytes);
         Ok(())
     }
 
@@ -255,17 +274,27 @@ impl Spool {
     }
 
     pub fn verified_binding(
-        &self,
+        &mut self,
         source: Source,
         revision_id: Uuid,
     ) -> Result<Option<StaticBinding>> {
-        let Some(binding) = self.sources[source.index()].bindings.get(&revision_id) else {
+        let Some(binding) = self.sources[source.index()]
+            .bindings
+            .get(&revision_id)
+            .cloned()
+        else {
             return Ok(None);
         };
         let dir = self.root.join(source.as_str());
         if verify_blob(&dir, "static", &binding.blob_digest).is_ok() {
-            Ok(Some(binding.clone()))
+            Ok(Some(binding))
         } else {
+            let state = &mut self.sources[source.index()];
+            state.bindings.remove(&revision_id);
+            let path = dir.join(BINDINGS_FILE);
+            let old_bytes = file_len(&path);
+            let new_bytes = write_meta_atomic(&path, &state.bindings)?;
+            adjust_budget(&self.budget, old_bytes, new_bytes);
             Ok(None)
         }
     }
@@ -346,37 +375,44 @@ impl Spool {
             self.rotate(source)?;
         }
         self.budget.reserve(bytes)?;
-        let state = &mut self.sources[source.index()];
-        if state.active.is_none() {
-            create_dir_durable(&dir)?;
-            let path = dir.join("active.cbor");
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)?;
-            fsync_parent(&path)?;
-            state.active = Some(Active {
-                index: SegmentIndex::default(),
-                file,
-                bytes: 0,
-                dirty_since: None,
-            });
+        let write_result = (|| -> Result<()> {
+            let state = &mut self.sources[source.index()];
+            if state.active.is_none() {
+                create_dir_durable(&dir)?;
+                let path = dir.join("active.cbor");
+                let file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)?;
+                fsync_parent(&path)?;
+                state.active = Some(Active {
+                    index: SegmentIndex::default(),
+                    file,
+                    bytes: 0,
+                    dirty_since: None,
+                });
+            }
+            let active = state.active.as_mut().unwrap();
+            write_frame(&mut active.file, &payload)?;
+            if barrier_sync
+                || active
+                    .dirty_since
+                    .is_some_and(|since| since.elapsed() >= SYNC_INTERVAL)
+            {
+                active.file.sync_data()?;
+                active.dirty_since = None;
+            } else if active.dirty_since.is_none() {
+                active.dirty_since = Some(Instant::now());
+            }
+            active.bytes += bytes;
+            active.index.observe(&record);
+            state.last_at = Some(at);
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(error);
         }
-        let active = state.active.as_mut().unwrap();
-        write_frame(&mut active.file, &payload)?;
-        if barrier_sync
-            || active
-                .dirty_since
-                .is_some_and(|since| since.elapsed() >= SYNC_INTERVAL)
-        {
-            active.file.sync_data()?;
-            active.dirty_since = None;
-        } else if active.dirty_since.is_none() {
-            active.dirty_since = Some(Instant::now());
-        }
-        active.bytes += bytes;
-        active.index.observe(&record);
-        state.last_at = Some(at);
         Ok(())
     }
 
@@ -393,12 +429,19 @@ impl Spool {
                 last: active.index.last_at.context("empty capture segment")?,
             };
             let path = close_active(&dir.join("active.cbor"), &dir.join("segments"), &bounds)?;
-            if let Err(error) = active.index.save(&path.with_extension("cbor.zst")) {
-                tracing::warn!(
-                    error = %format_args!("{error:#}"),
-                    path = %path.display(),
-                    "capture segment index unavailable; reads will scan segment"
-                );
+            let index_path = segment_index_path(&path);
+            let old_index_bytes = file_len(&index_path);
+            match active.index.save(&path) {
+                Ok(new_index_bytes) => {
+                    adjust_budget(&self.budget, old_index_bytes, new_index_bytes);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        path = %path.display(),
+                        "capture segment index unavailable; reads will scan segment"
+                    );
+                }
             }
             self.sealer.queue(path)?;
         }
@@ -474,6 +517,107 @@ impl<W: Write> Write for HashingBoundedWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+struct HashingBoundedReader<R> {
+    inner: R,
+    hash: blake3::Hasher,
+    len: usize,
+}
+
+impl<R: Read> Read for HashingBoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = MAX_RECORD_BYTES.saturating_sub(self.len);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::other("capture record exceeds size limit"));
+        }
+        let max_len = buf.len().min(remaining);
+        let read = self.inner.read(&mut buf[..max_len])?;
+        self.hash.update(&buf[..read]);
+        self.len += read;
+        Ok(read)
+    }
+}
+
+fn cleanup_hidden_parts(dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if is_hidden_part(&path) {
+            fs::remove_file(path)?;
+            removed = true;
+        }
+    }
+    if removed {
+        fsync_parent(&dir.join("placeholder"))?;
+    }
+    Ok(())
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |meta| meta.len())
+}
+
+fn adjust_budget(budget: &Budget, old_bytes: u64, new_bytes: u64) {
+    if new_bytes >= old_bytes {
+        budget
+            .used
+            .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+    } else {
+        budget
+            .used
+            .fetch_sub(old_bytes - new_bytes, Ordering::Relaxed);
+    }
+}
+
+fn is_hidden_part(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".part"))
+}
+
+fn segment_index_path(path: &Path) -> PathBuf {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
+        path.with_extension("index")
+    } else {
+        path.with_extension("cbor.index")
+    }
+}
+
+fn write_meta_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<u64> {
+    let payload = encode(value)?;
+    replace_file(path, |file| {
+        let mut encoder = zstd::Encoder::new(file, 3)?;
+        write_frame(&mut encoder, &payload).map_err(io::Error::other)?;
+        encoder.finish()?;
+        Ok(())
+    })?;
+    Ok(fs::metadata(path)?.len())
+}
+
+fn read_meta<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut decoder = zstd::Decoder::new(BufReader::new(file))?;
+    let payload = read_frame(&mut decoder)?.context("empty capture metadata file")?;
+    ensure!(
+        read_frame(&mut decoder)?.is_none(),
+        "trailing frame in capture metadata file"
+    );
+    decode(&payload)
+}
+
+pub fn read_segment_index(path: &Path) -> Result<SegmentIndex> {
+    read_meta(path)
 }
 
 fn cleanup_blob_staging_temps(dir: &Path) -> Result<()> {
@@ -835,10 +979,16 @@ fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
     Ok(value)
 }
 
-fn recover_active(path: &Path) -> Result<Option<SegmentBounds>> {
+enum ActiveRecovery {
+    Absent,
+    CorruptedEmpty,
+    Recovered(SegmentBounds),
+}
+
+fn recover_active(path: &Path) -> Result<ActiveRecovery> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ActiveRecovery::Absent),
         Err(error) => return Err(error.into()),
     };
     let mut reader = BufReader::new(file);
@@ -882,11 +1032,14 @@ fn recover_active(path: &Path) -> Result<Option<SegmentBounds>> {
             Err(error) => return Err(error).with_context(|| format!("recover {}", path.display())),
         }
     }
-    if recovered.is_none() {
-        fs::remove_file(path)?;
-        fsync_parent(path)?;
+    match recovered {
+        Some(bounds) => Ok(ActiveRecovery::Recovered(bounds)),
+        None => {
+            fs::remove_file(path)?;
+            fsync_parent(path)?;
+            Ok(ActiveRecovery::CorruptedEmpty)
+        }
     }
-    Ok(recovered)
 }
 
 fn segment_has_unclosed_session(path: &Path) -> Result<bool> {
@@ -1107,21 +1260,24 @@ fn read_blob(dir: &Path, subdir: &str, id: &str) -> Result<(Vec<CapturedResponse
     let path = dir.join(subdir).join(format!("{id}.cbor.zst"));
     let file = File::open(&path).with_context(|| format!("read {}", path.display()))?;
     let disk_bytes = file.metadata()?.len();
-    let reader = zstd::Decoder::new(BufReader::new(file))?;
-    let mut payload = Vec::new();
-    reader
-        .take((MAX_RECORD_BYTES + 1) as u64)
-        .read_to_end(&mut payload)?;
-    ensure!(!payload.is_empty(), "empty {subdir} capture blob");
+    let decoder = zstd::Decoder::new(BufReader::new(file))?;
+    let mut hashing = HashingBoundedReader {
+        inner: decoder,
+        hash: blake3::Hasher::new(),
+        len: 0,
+    };
+    let mut buffered = BufReader::new(&mut hashing);
+    let responses: Vec<CapturedResponse> = ciborium::de::from_reader(&mut buffered)?;
     ensure!(
-        payload.len() <= MAX_RECORD_BYTES,
-        "capture record exceeds size limit"
+        buffered.fill_buf()?.is_empty(),
+        "trailing bytes in {subdir} capture blob"
     );
+    drop(buffered);
+    ensure!(hashing.len > 0, "empty {subdir} capture blob");
     ensure!(
-        blake3::hash(&payload).to_hex().as_str() == id,
+        hashing.hash.finalize().to_hex().as_str() == id,
         "{subdir} capture digest mismatch"
     );
-    let responses = decode(&payload)?;
     Ok((responses, disk_bytes))
 }
 
@@ -1261,12 +1417,9 @@ pub struct SegmentIndex {
     pub last_at: Option<Timestamp>,
     pub static_ids: BTreeSet<String>,
     pub payload_ids: BTreeSet<String>,
-    pub bindings: BTreeMap<Uuid, StaticBinding>,
     pub coverage: Coverage,
     pub activations: Vec<(Timestamp, StaticBinding)>,
-    pub failed: u64,
-    pub degraded: u64,
-    pub gaps: u64,
+    pub session_closed: bool,
 }
 
 impl SegmentIndex {
@@ -1274,25 +1427,17 @@ impl SegmentIndex {
         let at = record.event_at();
         match record {
             Record::Gap { kind, .. } => {
-                self.gaps += 1;
                 if kind.is_none() || *kind == Some(StreamKind::Realtime) {
                     self.coverage.break_span();
                 }
             }
             Record::Attempt(attempt) => {
-                match attempt.outcome {
-                    AttemptOutcome::Failed => self.failed += 1,
-                    AttemptOutcome::Degraded => self.degraded += 1,
-                    _ => {}
-                }
+                self.session_closed = false;
                 if let PayloadRef::Blob(digest) = &attempt.payload {
                     self.payload_ids.insert(digest.clone());
                 }
                 if let Some(binding) = &attempt.static_binding {
                     self.static_ids.insert(binding.blob_digest.clone());
-                    self.bindings
-                        .entry(binding.revision_id)
-                        .or_insert_with(|| binding.clone());
                     if attempt.activates_static() {
                         self.activations.push((attempt.event_at(), binding.clone()));
                     }
@@ -1303,16 +1448,21 @@ impl SegmentIndex {
                     self.coverage.break_span();
                 }
             }
-            Record::SessionStarted { .. } | Record::SessionEnded { .. } => {
-                self.coverage.break_span()
+            Record::SessionStarted { .. } => {
+                self.session_closed = false;
+                self.coverage.break_span();
+            }
+            Record::SessionEnded { .. } => {
+                self.session_closed = true;
+                self.coverage.break_span();
             }
         }
         self.first_at.get_or_insert(at);
         self.last_at = Some(at);
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
-        codec::write_atomic(&path.with_extension("index"), self)
+    fn save(&self, path: &Path) -> Result<u64> {
+        write_meta_atomic(&segment_index_path(path), self)
     }
 }
 
@@ -1355,6 +1505,36 @@ pub fn scan_segments(root: &Path, source: Source) -> Result<Vec<SealedSegment>> 
     scan_segments_in_range(root, source, None, None)
 }
 
+pub struct SegmentRef {
+    pub path: PathBuf,
+    pub first_at: Timestamp,
+    pub last_at: Timestamp,
+}
+
+pub fn sealed_segments_in_range(
+    root: &Path,
+    source: Source,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+) -> Result<Vec<SegmentRef>> {
+    let mut segments = Vec::new();
+    for (bounds, path) in sealed_segments(root, source)? {
+        if to.is_some_and(|to| bounds.first >= to) || from.is_some_and(|from| bounds.last < from) {
+            continue;
+        }
+        segments.push(SegmentRef {
+            path,
+            first_at: bounds.first,
+            last_at: bounds.last,
+        });
+    }
+    Ok(segments)
+}
+
+pub fn verify_segment(path: &Path) -> Result<SegmentIndex> {
+    read_index(path, None)
+}
+
 pub fn scan_segments_in_range(
     root: &Path,
     source: Source,
@@ -1367,7 +1547,7 @@ pub fn scan_segments_in_range(
             continue;
         }
         let index: SegmentIndex =
-            codec::read(&path.with_extension("index")).or_else(|_| read_index(&path, None))?;
+            read_meta(&segment_index_path(&path)).or_else(|_| read_index(&path, None))?;
         segments.push(SealedSegment {
             path,
             first_at: bounds.first,

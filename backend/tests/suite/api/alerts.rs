@@ -1,10 +1,10 @@
 use crate::support::{TestContext, app_state_from_owners, test_owners};
 use axum_test::TestServer;
+use backend::alerts::types::AlertId;
 use backend::alerts::types::{
     ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
     AlertTranslation, MtaAlert, MtaAlertData,
 };
-use backend::operations::identity::AlertId;
 use backend::source::Source;
 use backend::utils::clock::Clock;
 use jiff::{SignedDuration, Timestamp};

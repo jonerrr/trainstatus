@@ -47,7 +47,7 @@ fn detour_alert_uses_period_identity_and_description_with_default_language() {
 }
 
 #[test]
-fn route_only_or_undated_alert_is_skipped() {
+fn route_only_alert_is_skipped_and_undated_alert_uses_observed_presence() {
     let observed_at = jiff::Timestamp::from_second(1_800_000_000).unwrap();
     let (_, input) = fixture_alert_where(Source::NjtBus, |alert| {
         alert.description_text.is_some() && !alert.active_period.is_empty()
@@ -61,9 +61,9 @@ fn route_only_or_undated_alert_is_skipped() {
     );
     let mut undated = input;
     undated.active_period.clear();
-    assert!(
-        NjtBusAlerts
-            .process_alert("undated".into(), undated, observed_at)
-            .is_none()
-    );
+    let parsed = NjtBusAlerts
+        .process_alert("undated".into(), undated, observed_at)
+        .expect("undated NJT alert should use observed presence");
+    assert_eq!(parsed.created_at, observed_at);
+    assert!(parsed.active_periods.is_empty());
 }

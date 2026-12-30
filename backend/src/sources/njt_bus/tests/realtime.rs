@@ -222,3 +222,53 @@ fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
         ]
     );
 }
+
+#[test]
+fn process_trip_remaps_child_stop_id_before_resolving_visit_sequence() {
+    let mut revision = revision(vec![scheduled(
+        "20261013",
+        "2026-10-14T03:50:00Z",
+        "2026-10-14T04:30:00Z",
+    )]);
+    std::sync::Arc::make_mut(&mut revision.stop_remap).insert("gate-1".into(), "31717".into());
+    let observed = time("2026-10-14T03:59:00Z");
+    let mut update = update();
+    update.timestamp = Some(observed.as_second() as u64);
+    update.stop_time_update = vec![StopTimeUpdate {
+        stop_sequence: None,
+        stop_id: Some("gate-1".into()),
+        arrival: Some(StopTimeEvent {
+            time: Some(observed.as_second() + 60),
+            ..Default::default()
+        }),
+        departure: None,
+        ..Default::default()
+    }];
+    let (trip, visits) = NjtBusRealtime::process_trip(update, &revision, None);
+    assert!(trip.is_some());
+    assert_eq!(visits.len(), 1);
+    assert_eq!(visits[0].stop_id, "31717");
+    assert_eq!(visits[0].stop_sequence, 1);
+}
+
+#[test]
+fn process_vehicle_falls_back_to_nonempty_label_and_rejects_empty_descriptor() {
+    let observed = time("2026-10-14T03:59:00Z");
+    let make = |id: Option<&str>, label: Option<&str>| VehiclePosition {
+        vehicle: Some(crate::feed::VehicleDescriptor {
+            id: id.map(str::to_owned),
+            label: label.map(str::to_owned),
+            ..Default::default()
+        }),
+        position: Some(crate::feed::Position {
+            latitude: 40.7,
+            longitude: -74.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let label_only = NjtBusRealtime::process_vehicle(make(Some(""), Some("BUS-9")), Some(observed))
+        .expect("label fallback should succeed");
+    assert_eq!(label_only.vehicle_id, "BUS-9");
+    assert!(NjtBusRealtime::process_vehicle(make(Some(""), Some("")), Some(observed)).is_none());
+}

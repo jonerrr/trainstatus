@@ -5,7 +5,7 @@ use crate::integrations::{
 use crate::network::dataset::NetworkDataset;
 use crate::utils::normalization::{normalize_title, normalize_whitespace};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io::Cursor,
 };
 
@@ -116,7 +116,8 @@ pub fn build_static_dataset_from_patterns(
 // ── Build routes ──────────────────────────────────────────────────────────────
 
 fn build_routes(gtfs: &Gtfs) -> Vec<Route> {
-    gtfs.routes
+    let mut routes: Vec<Route> = gtfs
+        .routes
         .values()
         .map(|r| {
             let color = r
@@ -142,7 +143,9 @@ fn build_routes(gtfs: &Gtfs) -> Vec<Route> {
                 data: RouteData::NjtBus,
             }
         })
-        .collect()
+        .collect();
+    routes.sort_by(|a, b| a.id.cmp(&b.id));
+    routes
 }
 
 pub fn prepare_schedule_template(
@@ -164,7 +167,8 @@ fn build_static_dataset(
     stops: Vec<Stop>,
     stop_remap: &HashMap<String, String>,
 ) -> NetworkDataset {
-    let PatternDataset { shapes, trips } = patterns;
+    let PatternDataset { mut shapes, trips } = patterns;
+    shapes.sort_by(|a, b| a.id.cmp(&b.id));
 
     NetworkDataset {
         source: Source::NjtBus,
@@ -236,20 +240,38 @@ fn collapse_stops(gtfs: &Gtfs) -> (Vec<Stop>, HashMap<String, String>) {
 
     // Defensive: the validator and `StopStore::save_all` key stops on the
     // uppercased id, so a case-insensitive collision would bail the whole import.
-    // Drop such duplicates here (keep the first) rather than crash.
-    let mut seen: HashSet<String> = HashSet::new();
+    // Drop such duplicates deterministically (keep the smallest id) and repoint
+    // any remap entries referencing the dropped id to the kept canonical stop.
+    stops.sort_by(|a, b| stop_id_sort_key(&a.id).cmp(&stop_id_sort_key(&b.id)));
+    let mut kept_by_upper: HashMap<String, String> = HashMap::new();
+    let mut dropped_repoint: HashMap<String, String> = HashMap::new();
     stops.retain(|s| {
-        if seen.insert(s.id.to_uppercase()) {
-            true
-        } else {
+        let upper = s.id.to_uppercase();
+        if let Some(kept) = kept_by_upper.get(&upper) {
             warn!(
                 trainstatus.source = Source::NjtBus.as_str(),
                 trainstatus.stop.id = %s.id,
+                canonical_stop_id = %kept,
                 "Dropping NJT stop with case-insensitive duplicate id"
             );
+            dropped_repoint.insert(s.id.clone(), kept.clone());
             false
+        } else {
+            kept_by_upper.insert(upper, s.id.clone());
+            true
         }
     });
+    if !dropped_repoint.is_empty() {
+        for target in remap.values_mut() {
+            if let Some(kept) = dropped_repoint.get(target.as_str()) {
+                *target = kept.clone();
+            }
+        }
+        for (dropped, kept) in dropped_repoint {
+            remap.insert(dropped, kept);
+        }
+        remap.retain(|k, v| k != v);
+    }
 
     (stops, remap)
 }
@@ -322,7 +344,7 @@ fn build_route_stops(gtfs: &Gtfs, stop_remap: &HashMap<String, String>) -> Vec<R
             }
         }
     }
-    memberships
+    let mut route_stops: Vec<RouteStop> = memberships
         .into_iter()
         .map(|((route_id, stop_id), entry)| RouteStop {
             route_id,
@@ -347,7 +369,9 @@ fn build_route_stops(gtfs: &Gtfs, stop_remap: &HashMap<String, String>) -> Vec<R
                     .collect(),
             },
         })
-        .collect()
+        .collect();
+    route_stops.sort_by(|a, b| (&a.route_id, &a.stop_id).cmp(&(&b.route_id, &b.stop_id)));
+    route_stops
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

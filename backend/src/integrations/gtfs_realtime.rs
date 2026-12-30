@@ -73,6 +73,16 @@ pub fn stop_event_times(
 #[path = "tests/gtfs_realtime.rs"]
 mod tests;
 
+/// Extract a non-empty vehicle identifier from a GTFS-RT descriptor (`id` preferred over `label`).
+pub fn vehicle_id(desc: Option<&crate::feed::VehicleDescriptor>) -> Option<String> {
+    let desc = desc?;
+    desc.id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| desc.label.as_deref().filter(|label| !label.is_empty()))
+        .map(str::to_owned)
+}
+
 /// Rewrite realtime stop ids to their canonical static stop id.
 ///
 /// Sources that collapse parent/child stops (e.g. NJT bus gates) publish a

@@ -399,11 +399,11 @@ fn build_static_dataset(
 
     let mut route_stops = Vec::new();
     for s in &infra.stations {
-        for (i, route_id) in s.canonical_route_ids.iter().enumerate() {
+        for route_id in &s.canonical_route_ids {
             route_stops.push(RouteStop {
                 route_id: route_id.clone(),
                 stop_id: s.station_id.to_string(),
-                stop_sequence: i as i16,
+                stop_sequence: 0,
                 data: RouteStopData::MtaSubway {
                     stop_type: StopType::FullTime,
                 },
@@ -411,7 +411,13 @@ fn build_static_dataset(
         }
     }
 
-    let shapes: Vec<Shape> = infra
+    let mut routes = routes;
+    routes.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut stops = stops;
+    stops.sort_by(|a, b| a.id.cmp(&b.id));
+    route_stops.sort_by(|a, b| (&a.route_id, &a.stop_id).cmp(&(&b.route_id, &b.stop_id)));
+
+    let mut shapes: Vec<Shape> = infra
         .shape_segments
         .iter()
         .filter_map(|(id, coords)| {
@@ -429,6 +435,7 @@ fn build_static_dataset(
             })
         })
         .collect();
+    shapes.sort_by(|a, b| a.id.cmp(&b.id));
 
     NetworkDataset {
         source: Source::MtaSubway,

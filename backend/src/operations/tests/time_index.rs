@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use crate::network::assets::ShapeAssets;
 use crate::network::dataset::NetworkDataset;
 use crate::network::index::NetworkRevision;
-use crate::operations::active::{
-    ActiveState, ArchivedRun, PreparedPoll, apply_archived_shadow, apply_prepared, prepare_poll,
-    runs_for_window,
-};
 use crate::operations::identity::RunId;
 use crate::operations::samples::SourceSampleSeries;
 use crate::operations::types::trip::{
     BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
+};
+use crate::operations::{
+    archive::ArchivedRun,
+    native_poll::{PreparedPoll, apply_prepared, prepare_poll},
+    native_state::ActiveState,
 };
 use crate::source::Source;
 
@@ -56,23 +57,16 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
         updated_at: at,
         data: StopTimeData::NjtBus(BusStopTimeData::default()),
     };
-    let shadows: HashMap<_, _> = trips
-        .iter()
-        .map(|trip| {
-            (
-                trip.id,
-                ArchivedRun {
-                    trip: trip.clone(),
-                    visits: vec![visit(trip, at)],
-                    samples: SourceSampleSeries::empty(Source::NjtBus),
-                    shapes: vec![],
-                    min_call: at,
-                    max_call: at,
-                },
-            )
-        })
-        .collect();
-    apply_archived_shadow(&mut state, &shadows).unwrap();
+    for trip in &trips {
+        state.seed_run(&ArchivedRun {
+            trip: trip.clone(),
+            visits: vec![visit(trip, at)],
+            samples: SourceSampleSeries::empty(Source::NjtBus),
+            shapes: vec![],
+            min_call: at,
+            max_call: at,
+        });
+    }
 
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
     let assets = ShapeAssets::open_root(&root, Source::NjtBus).unwrap();
@@ -87,20 +81,21 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
             &revision,
             &HashMap::new(),
             &assets,
-            &HashMap::new(),
+            &crate::utils::clock::Clock::System,
         )
         .unwrap();
         apply_prepared(&mut state, frame);
     }
     let mut expected: Vec<_> = trips.iter().map(|trip| trip.id).collect();
     expected.sort();
-    assert_eq!(
-        runs_for_window(&state, at, None)
-            .iter()
-            .map(|trip| trip.id)
-            .collect::<Vec<_>>(),
-        expected
-    );
+    let mut actual: Vec<_> = state
+        .window(at, None)
+        .trips
+        .into_iter()
+        .map(|trip| trip.id)
+        .collect();
+    actual.sort();
+    assert_eq!(actual, expected);
 
     let corrected_at = at + SignedDuration::from_hours(5);
     let PreparedPoll { frame, .. } = prepare_poll(
@@ -110,19 +105,23 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
         &revision,
         &HashMap::new(),
         &assets,
-        &HashMap::new(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     apply_prepared(&mut state, frame);
     assert_eq!(
-        runs_for_window(&state, at, None)
+        state
+            .window(at, None)
+            .trips
             .iter()
             .map(|trip| trip.id)
             .collect::<Vec<_>>(),
         [trips[1].id]
     );
     assert_eq!(
-        runs_for_window(&state, corrected_at, None)
+        state
+            .window(corrected_at, None)
+            .trips
             .iter()
             .map(|trip| trip.id)
             .collect::<Vec<_>>(),

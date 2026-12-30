@@ -64,7 +64,13 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
         std::env::temp_dir().join(format!("network-uncertain-pointer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     network.persist(sample_dataset()).await.unwrap();
     let old = network.network_index().get(Source::MtaBus).unwrap();
     let old_updated = network.network_index().source_updated_at(Source::MtaBus);
@@ -141,7 +147,13 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
             .is_none()
     );
 
-    let reopened = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let reopened = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let restored = reopened.network_index().get(Source::MtaBus).unwrap();
     assert!(restored.routes.contains_key("B63"));
     reopened.persist(changed).await.unwrap();
@@ -183,7 +195,13 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
     let storage = Storage::open(&dir).unwrap();
     let imported_at: jiff::Timestamp = "2026-03-08T12:00:00Z".parse().unwrap();
     let clock = Clock::Recorded(Arc::new(std::sync::Mutex::new(imported_at)));
-    let network = Network::new(storage.clone(), NetworkIndex::new(), clock).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        clock,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let template = Arc::new(TripTemplate {
         trip_id: "t".into(),
         route_id: "b63".into(),
@@ -246,7 +264,13 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     let dir = std::env::temp_dir().join(format!("network-shape-retirement-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut dataset = sample_dataset();
     let geom = Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into());
     dataset.shapes.push(crate::network::types::shape::Shape {
@@ -259,21 +283,39 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     let id = assets.put(&geom).unwrap();
     dataset.shapes.clear();
     network.persist(dataset).await.unwrap();
-    let restored = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let restored = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     assert_eq!(
         restored
             .network_index()
-            .shape_geom(Source::MtaBus, "shape-a")
+            .get(Source::MtaBus)
             .unwrap()
-            .as_deref(),
-        Some(&geom)
+            .shapes
+            .get_asset(id)
+            .unwrap()
+            .as_ref(),
+        &geom
     );
     assert_eq!(assets.get(id).unwrap(), geom);
     std::fs::remove_file(shape_block(&dir, id)).unwrap();
-    let lazy = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let lazy = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     assert!(
         lazy.network_index()
-            .shape_geom(Source::MtaBus, "shape-a")
+            .get(Source::MtaBus)
+            .unwrap()
+            .shapes
+            .get_asset(id)
             .is_err()
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -321,7 +363,13 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
     let dir = std::env::temp_dir().join(format!("network-selective-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut bus = sample_dataset();
     bus.shapes.push(crate::network::types::shape::Shape {
         id: "shape-a".into(),
@@ -403,7 +451,13 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     let dir = std::env::temp_dir().join(format!("network-njt-wire-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut dataset = sample_dataset();
     dataset.source = Source::NjtBus;
     dataset.routes[0].data = RouteData::NjtBus;
@@ -440,7 +494,13 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
     dataset.stops[0].id = "2".into();
     dataset.route_stops[0].stop_id = "2".into();
     network.persist(dataset).await.unwrap();
-    let restored = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let restored = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     assert!(
         matches!(restored.network_index().stop(Source::NjtBus, "1").unwrap().data,
         StopData::NjtBus(data) if data.stop_code == "10001")
@@ -452,7 +512,13 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
 async fn same_timestamp_and_catalog_persist_publishes_new_revision_and_schedules() {
     let dir = std::env::temp_dir().join(format!("network-pub-collision-{}", uuid::Uuid::now_v7()));
     let storage = Storage::open(&dir).unwrap();
-    let network = Network::new(storage.clone(), NetworkIndex::new(), Clock::System).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let imported_at = jiff::Timestamp::from_second(1_780_000_000).unwrap();
     let date = jiff::civil::date(2026, 5, 28);
 
@@ -533,7 +599,13 @@ async fn same_timestamp_and_catalog_persist_publishes_new_revision_and_schedules
     );
 
     drop(network);
-    let reopened = Network::new(storage, NetworkIndex::new(), Clock::System).unwrap();
+    let reopened = Network::new(
+        storage,
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let restored = reopened.network_index().get(Source::MtaBus).unwrap();
     assert_eq!(restored.revision_id, rev2);
     assert!(
@@ -550,7 +622,13 @@ async fn consecutive_static_imports_share_per_source_geometry_cache() {
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
     let index = NetworkIndex::new();
-    let network = Network::new(storage, index.clone(), Clock::System).unwrap();
+    let network = Network::new(
+        storage,
+        index.clone(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut dataset = sample_dataset();
     dataset.shapes.push(crate::network::types::shape::Shape {
         id: "shared-shape".into(),
@@ -629,4 +707,166 @@ fn packed_shapes_deduplicate_reclaim_orphans_and_reject_missing_index() {
 
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(legacy_dir);
+}
+
+#[test]
+fn shape_assets_recover_index_from_disk_after_failed_append() {
+    let dir = std::env::temp_dir().join(format!("shape-append-recover-{}", uuid::Uuid::new_v4()));
+    let storage = Storage::open(&dir).unwrap();
+    let assets = ShapeAssets::open(&storage, Source::MtaBus).unwrap();
+    let first = Geom(Point::new(-74.0, 40.6).into());
+    let second = Geom(Point::new(-73.9, 40.7).into());
+    let first_id = assets.put(&first).unwrap();
+
+    let index_path = dir.join("network/shapes/mta_bus/index.trst");
+    let saved = dir.join("network/shapes/mta_bus/saved-index.trst");
+    std::fs::rename(&index_path, &saved).unwrap();
+    std::fs::create_dir(&index_path).unwrap();
+    assert!(assets.put(&second).is_err());
+
+    std::fs::remove_dir(&index_path).unwrap();
+    std::fs::rename(&saved, &index_path).unwrap();
+    let second_id = assets.put(&second).unwrap();
+    assert_eq!(assets.get(first_id).unwrap(), first);
+    assert_eq!(assets.get(second_id).unwrap(), second);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restore_all_cleans_stale_publications_and_orphan_blobs_when_no_current_pointer() {
+    let dir = std::env::temp_dir().join(format!("network-empty-gc-{}", uuid::Uuid::new_v4()));
+    let storage = Storage::open(&dir).unwrap();
+    let stale_pub = dir.join("network/publications/stale-pub");
+    let orphan_blob_dir = dir.join("network/blobs");
+    std::fs::create_dir_all(&stale_pub).unwrap();
+    std::fs::create_dir_all(&orphan_blob_dir).unwrap();
+    let orphan_blob = orphan_blob_dir.join(format!("{}.trst", "a".repeat(64)));
+    std::fs::write(&orphan_blob, b"orphan").unwrap();
+
+    let _network = Network::new(
+        storage,
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
+    assert!(!stale_pub.exists());
+    assert!(!orphan_blob.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn importing_distant_source_skips_rewriting_unchanged_cross_source_stops() {
+    let dir = std::env::temp_dir().join(format!("network-skip-nearby-{}", uuid::Uuid::new_v4()));
+    let storage = Storage::open(&dir).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        NetworkIndex::new(),
+        Clock::System,
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
+    network.persist(sample_dataset()).await.unwrap();
+    let before = crate::network::publication::load_current_publication(storage.root())
+        .unwrap()
+        .unwrap();
+    let bus_before =
+        crate::network::publication::publication_manifest(storage.root(), &before, Source::MtaBus)
+            .unwrap()
+            .unwrap();
+    let bus_etag_before = network
+        .network_index()
+        .get(Source::MtaBus)
+        .unwrap()
+        .catalog
+        .as_ref()
+        .unwrap()
+        .etag
+        .clone();
+
+    // NJT stop far away does not change MTA Bus nearby_stops.
+    let mut njt = NetworkDataset::new(Source::NjtBus);
+    njt.routes.push(Route {
+        id: "N1".into(),
+        long_name: "N1".into(),
+        short_name: "N1".into(),
+        color: "112233".into(),
+        text_color: "FFFFFF".into(),
+        data: RouteData::NjtBus,
+    });
+    let stop = Stop {
+        id: "NJT_FAR".into(),
+        name: "Far".into(),
+        geom: Geom(Point::new(-75.0, 41.5).into()),
+        nearby_stops: Vec::new(),
+        data: StopData::NjtBus(NjtBusStopData {
+            stop_code: "99999".into(),
+        }),
+        routes: vec![RouteStop {
+            route_id: "N1".into(),
+            stop_id: "NJT_FAR".into(),
+            stop_sequence: 1,
+            data: RouteStopData::NjtBus { directions: vec![] },
+        }],
+    };
+    njt.route_stops = stop.routes.clone();
+    njt.stops.push(stop);
+    njt.trip_patterns.insert(
+        "t1".into(),
+        TripPattern {
+            route_id: "N1".into(),
+            direction: 0,
+            shape_id: None,
+        },
+    );
+    network.persist(njt).await.unwrap();
+
+    let after = crate::network::publication::load_current_publication(storage.root())
+        .unwrap()
+        .unwrap();
+    let bus_after =
+        crate::network::publication::publication_manifest(storage.root(), &after, Source::MtaBus)
+            .unwrap()
+            .unwrap();
+    assert_eq!(bus_before.stops, bus_after.stops);
+    assert_eq!(
+        network
+            .network_index()
+            .get(Source::MtaBus)
+            .unwrap()
+            .catalog
+            .as_ref()
+            .unwrap()
+            .etag,
+        bus_etag_before
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn shape_id_validation_is_case_sensitive() {
+    let mut dataset = sample_dataset();
+    if let RouteData::MtaBus(data) = &mut dataset.routes[0].data {
+        data.shape_ids.push("shape-a".into());
+    }
+    let geom = Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into());
+    dataset.shapes.push(crate::network::types::shape::Shape {
+        id: "SHAPE-A".into(),
+        source: Source::MtaBus,
+        geom: geom.clone(),
+    });
+    let report = dataset.validate().unwrap();
+    assert_eq!(
+        report.missing_shape_references,
+        vec!["route:b63 shape:shape-a"]
+    );
+
+    dataset.shapes.push(crate::network::types::shape::Shape {
+        id: "shape-a".into(),
+        source: Source::MtaBus,
+        geom,
+    });
+    let report = dataset.validate().unwrap();
+    assert!(report.duplicate_shape_ids.is_empty());
+    assert!(report.missing_shape_references.is_empty());
 }

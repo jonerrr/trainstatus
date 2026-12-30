@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::Staging;
 
-use crate::{
+use backend::{
     integrations::provider::{CapturedResponse, ResponseOutcome},
     recording::{
         format::{
@@ -98,6 +98,11 @@ pub fn list_failures(
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 ) -> Result<Vec<FailureEntry>> {
+    ensure!(
+        root.join(SPOOL_VERSION_DIR).is_dir(),
+        "{} is not a {SPOOL_VERSION_DIR} recording spool",
+        root.display()
+    );
     let mut entries: Vec<FailureEntry> = Vec::new();
     let mut groups: HashMap<_, usize> = HashMap::new();
     let mut verified_static: HashMap<(Source, String), bool> = HashMap::new();
@@ -185,6 +190,11 @@ pub fn extract_event(
     output: &Path,
     warmup_from: Option<Timestamp>,
 ) -> Result<ExtractedCase> {
+    ensure!(
+        root.join(SPOOL_VERSION_DIR).is_dir(),
+        "{} is not a {SPOOL_VERSION_DIR} recording spool",
+        root.display()
+    );
     let stage = Staging::new(output)?;
     let mut found = None;
     for source in Source::ALL {
@@ -233,10 +243,11 @@ pub fn extract_event(
     while let Some(attempt) = reader.next_attempt()? {
         let at = attempt.event_at();
         let in_warmup = warmup_from.is_some_and(|from| at >= from && at < target_at);
-        if in_warmup {
+        let in_chain = chain_ids.contains(&attempt.event_id);
+        if in_warmup && !in_chain {
             warmup_events += 1;
         }
-        if in_warmup || chain_ids.contains(&attempt.event_id) {
+        if in_warmup || in_chain {
             selected.insert(attempt.event_id, attempt);
         }
     }

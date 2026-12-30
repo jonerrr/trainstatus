@@ -67,7 +67,8 @@ async fn concurrent_historical_requests_share_snapshot() {
         .ingest(collected_trip("B94", &B94_STOP_IDS))
         .await
         .unwrap();
-    let service = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let service =
+        TrajectoryService::open(stores.ingestor.history(), &stores.storage, Clock::System).unwrap();
     let at = fixed_time();
     let results =
         futures::future::join_all((0..8).map(|_| service.snapshot(Source::MtaBus, Some(at)))).await;
@@ -111,7 +112,8 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
     input.positions[0].geom = Some(Geom::from(geo::Point::new(-73.954116, 40.730018)));
     stores.ingestor.ingest(input).await.unwrap();
 
-    let forward = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let forward =
+        TrajectoryService::open(stores.ingestor.history(), &stores.storage, Clock::System).unwrap();
     let first_at = forward
         .snapshot(Source::MtaBus, Some(at))
         .await
@@ -123,7 +125,8 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
         .unwrap()
         .unwrap();
 
-    let reverse = TrajectoryService::open(stores.ingestor.history(), &stores.storage).unwrap();
+    let reverse =
+        TrajectoryService::open(stores.ingestor.history(), &stores.storage, Clock::System).unwrap();
     let second_later = reverse
         .snapshot(Source::MtaBus, Some(later))
         .await

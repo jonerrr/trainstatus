@@ -1,6 +1,5 @@
 use crate::support::fixture_root;
 use backend::{
-    fixtures::{self, FixtureKind},
     operations::{
         source::CollectedSnapshot,
         types::trip::{StopTimeData, SubwayStopStatus},
@@ -8,6 +7,7 @@ use backend::{
     source::Source,
     sources::mta_subway::realtime::build_realtime_from_fixture,
 };
+use fixtures::FixtureKind;
 
 #[test]
 fn realtime_fixture_maps_trips_and_positions() {

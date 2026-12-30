@@ -5,7 +5,6 @@ use anyhow::{Context, Result, ensure};
 use backend::{
     app::LocalApplication,
     config::MapAssetsConfig,
-    fixtures::{self, FixtureKind},
     network::{dataset::NetworkDataset, expansion::expand_gtfs},
     operations::{
         identity::{RunId, service_date},
@@ -23,6 +22,7 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
+use fixtures::FixtureKind;
 use gtfs_structures::{Gtfs, GtfsReader};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};

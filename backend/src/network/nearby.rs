@@ -1,4 +1,4 @@
-use crate::network::projection::project_stop;
+use crate::geometry::project_wgs84_point_to_epsg;
 use crate::network::types::stop::{NearbyStop, Stop, StopData};
 use crate::source::Source;
 use geo::{Centroid, Geometry, Point};
@@ -20,8 +20,10 @@ pub fn attach_nearby_stops(stops_by_source: &mut HashMap<Source, Vec<Stop>>) {
     let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for (source, stops) in stops_by_source.iter() {
         for stop in stops.iter() {
-            let point = stop_point(&stop.geom.0);
-            let Some(projected_point) = project_stop(&point) else {
+            let Some(point) = stop_point(&stop.geom.0) else {
+                continue;
+            };
+            let Some(projected_point) = project_wgs84_point_to_epsg(&point, 6538) else {
                 continue;
             };
             let cell = cell_coords(&projected_point);
@@ -61,7 +63,10 @@ fn compute_nearby_grid(
         let (cx, cy) = cell_coords(&stop.point);
         for dx in -1..=1 {
             for dy in -1..=1 {
-                let Some(candidates) = grid.get(&(cx + dx, cy + dy)) else {
+                let (Some(nx), Some(ny)) = (cx.checked_add(dx), cy.checked_add(dy)) else {
+                    continue;
+                };
+                let Some(candidates) = grid.get(&(nx, ny)) else {
                     continue;
                 };
                 for &candidate in candidates {
@@ -128,9 +133,9 @@ fn is_boardable(source: Source, stop: &Stop) -> bool {
     !stop.routes.is_empty()
 }
 
-fn stop_point(geometry: &Geometry<f64>) -> Point<f64> {
+fn stop_point(geometry: &Geometry<f64>) -> Option<Point<f64>> {
     match geometry {
-        Geometry::Point(point) => *point,
-        other => Centroid::centroid(other).unwrap_or_else(|| Point::new(0., 0.)),
+        Geometry::Point(point) => Some(*point),
+        other => Centroid::centroid(other),
     }
 }

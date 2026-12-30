@@ -46,4 +46,16 @@ fn telemetry_config_respects_flags_endpoints_and_service_name() {
     )]);
     let cfg = TelemetryConfig::from_lookup(lookup_from(&signal_endpoint));
     assert!(!cfg.traces && cfg.metrics && !cfg.logs);
+
+    let blank_endpoint = HashMap::from([("OTEL_EXPORTER_OTLP_ENDPOINT", "   ")]);
+    let cfg = TelemetryConfig::from_lookup(lookup_from(&blank_endpoint));
+    assert!(!cfg.traces && !cfg.metrics && !cfg.logs);
+
+    let case_insensitive = HashMap::from([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+        ("OTEL_TRACES_EXPORTER", "NONE"),
+        ("OTEL_SDK_DISABLED", "TRUE"),
+    ]);
+    let cfg = TelemetryConfig::from_lookup(lookup_from(&case_insensitive));
+    assert!(!cfg.traces && !cfg.metrics && !cfg.logs);
 }

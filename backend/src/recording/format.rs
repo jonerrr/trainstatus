@@ -89,9 +89,6 @@ impl AttemptOutcome {
 pub enum GapReason {
     QueueOverflow,
     ByteBudgetExceeded,
-    MissingBaseline,
-    DiskBudgetReached,
-    WriterFault,
 }
 
 impl GapReason {
@@ -99,9 +96,6 @@ impl GapReason {
         match self {
             Self::QueueOverflow => "queue_overflow",
             Self::ByteBudgetExceeded => "byte_budget_exceeded",
-            Self::MissingBaseline => "missing_baseline",
-            Self::DiskBudgetReached => "disk_budget_reached",
-            Self::WriterFault => "writer_fault",
         }
     }
 }

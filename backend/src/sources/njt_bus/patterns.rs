@@ -5,13 +5,13 @@ use anyhow::{Context, ensure};
 use geo::{Coord, LineString, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::{
+    project_point_onto_line, project_wgs84_point_to_epsg, projected_linestring_metrics,
+};
 use crate::integrations::provider::{Input, Inputs};
 use crate::network::index::TripPattern;
 use crate::network::types::shape::Shape;
 use crate::source::Source;
-use crate::trajectory::geometry::build_shape_geometry;
-use crate::trajectory::geometry::project_point_onto_line;
-use crate::trajectory::geometry::project_wgs84_point_to_epsg;
 use crate::utils::normalization::normalize_id;
 
 pub const PATTERN_URL: &str = "https://services6.arcgis.com/M0t0HPE53pFK525U/arcgis/rest/services/Bus_Operating_Patterns_of_NJ_Transit/FeatureServer/7/query";
@@ -176,7 +176,7 @@ fn connected_line(geometry: &PatternGeometry) -> anyhow::Result<LineString> {
     }
     let line = LineString::new(line);
     ensure!(
-        build_shape_geometry(&line, 6538).is_some(),
+        projected_linestring_metrics(&line, 6538).is_some(),
         "zero-length geometry"
     );
     Ok(line)
@@ -187,7 +187,8 @@ fn orient_line(
     mut line: LineString,
     trips: &[&gtfs_structures::Trip],
 ) -> anyhow::Result<LineString> {
-    let geometry = build_shape_geometry(&line, 6538).context("invalid projected geometry")?;
+    let (projected_line, cum_dist, _) =
+        projected_linestring_metrics(&line, 6538).context("invalid projected geometry")?;
     let mut orientations = HashSet::new();
     let mut seen_sequences = HashSet::new();
     for trip in trips {
@@ -202,7 +203,7 @@ fn orient_line(
             .filter_map(|st| {
                 let point = Point::new(st.stop.longitude?, st.stop.latitude?);
                 let p = project_wgs84_point_to_epsg(&point, 6538)?;
-                project_point_onto_line(&p, &geometry.projected_line, &geometry.cum_dist)
+                project_point_onto_line(&p, &projected_line, &cum_dist)
             })
             .collect();
         ensure!(distances.len() >= 2, "insufficient stops for orientation");

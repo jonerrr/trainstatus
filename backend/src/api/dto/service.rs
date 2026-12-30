@@ -167,21 +167,34 @@ pub fn encode_route(
         .min()
         .unwrap_or(0);
 
+    let total_calls: usize = input
+        .trip_indexes
+        .iter()
+        .map(|&index| {
+            input
+                .call_ranges
+                .get(&trips[index].id)
+                .map_or(0, |range| range.len())
+        })
+        .sum();
     let mut stops = vec![];
     let mut stop_indexes: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
     let mut call_offsets = Vec::with_capacity(input.trip_indexes.len() + 1);
     call_offsets.push(0);
-    let mut call_stop = Vec::new();
-    let mut call_sequence = Vec::new();
-    let mut call_arrival = Vec::new();
-    let mut dwells = Vec::new();
+    let mut call_stop = Vec::with_capacity(total_calls);
+    let mut call_sequence = Vec::with_capacity(total_calls);
+    let mut call_arrival = Vec::with_capacity(total_calls);
+    let mut dwells = Vec::with_capacity(total_calls);
     let mut any_dwell = false;
-    let mut last_seen = Vec::new();
+    let mut last_seen = Vec::with_capacity(total_calls);
     let mut any_frozen = false;
-    let mut stop_statuses = (input.source == Source::MtaSubway).then(Vec::new);
-    let mut schedule_rels = (input.source != Source::MtaSubway).then(Vec::new);
+    let mut stop_statuses =
+        (input.source == Source::MtaSubway).then(|| Vec::with_capacity(total_calls));
+    let mut schedule_rels =
+        (input.source != Source::MtaSubway).then(|| Vec::with_capacity(total_calls));
     let mut any_non_scheduled = false;
-    let mut platform_edges = (input.source == Source::MtaSubway).then(Vec::new);
+    let mut platform_edges =
+        (input.source == Source::MtaSubway).then(|| Vec::with_capacity(total_calls));
 
     let mut service_trips = Vec::with_capacity(input.trip_indexes.len());
     for &index in input.trip_indexes {
@@ -268,7 +281,13 @@ pub fn encode_route(
 fn encode_service(
     input: crate::operations::service::ServiceInputs<'_>,
 ) -> anyhow::Result<bytes::Bytes> {
-    let mut body = Vec::new();
+    let estimated = 96
+        + input
+            .routes
+            .iter()
+            .map(|(id, block)| id.len() + block.len() + 4)
+            .sum::<usize>();
+    let mut body = Vec::with_capacity(estimated);
     body.extend_from_slice(b"{\"source\":");
     serde_json::to_writer(&mut body, &input.source)?;
     if let Some(updated_at) = input.updated_at {

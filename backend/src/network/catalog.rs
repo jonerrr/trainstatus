@@ -2,8 +2,14 @@ use crate::source::Source;
 use bytes::Bytes;
 use std::sync::Arc;
 
+pub type CatalogEncoder = fn(
+    Source,
+    &[super::types::route::Route],
+    &[super::types::stop::Stop],
+) -> anyhow::Result<CatalogResponse>;
+
 /// Exact catalog bytes prepared with the network transaction.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CatalogResponse {
     pub body: Bytes,
     pub etag: String,

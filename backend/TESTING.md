@@ -50,7 +50,7 @@ Before deleting a test, identify the obsolete requirement or surviving test that
 
 ## Fixture commands
 
-The fixture CLI and library live in `backend/src/fixtures/`. Use `mise run fixtures --help` for command help and examples. `list` shows committed test bundles. `mise run test` validates committed payloads and checks adapter behavior with explicit assertions.
+The fixture CLI and library live in `backend/crates/fixtures/`. Use `mise run fixtures --help` for command help and examples. `list` shows committed test bundles. `mise run test` validates committed payloads and checks adapter behavior with explicit assertions.
 
 Committed test bundles use `<root>/<source>/<kind>/<scenario>`. A scenario is a directory label, such as `basic`, that the consuming test selects explicitly.
 

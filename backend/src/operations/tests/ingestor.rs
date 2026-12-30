@@ -51,7 +51,13 @@ async fn setup(at: Timestamp) -> (TempDir, Network, OperationsIngestor, LiveSnap
     let index = NetworkIndex::new();
     let live = LiveSnapshots::default();
     let clock = fixed_clock(at);
-    let network = Network::new(storage.clone(), index.clone(), clock.clone()).unwrap();
+    let network = Network::new(
+        storage.clone(),
+        index.clone(),
+        clock.clone(),
+        crate::api::dto::catalog::encode,
+    )
+    .unwrap();
     let mut dataset = NetworkDataset::new(Source::NjtBus);
     dataset.routes.push(Route {
         id: "R1".into(),

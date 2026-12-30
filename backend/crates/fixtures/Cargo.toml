@@ -1,0 +1,24 @@
+[package]
+name = "fixtures"
+version = "2.3.2"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.100"
+axum = { version = "0.8.6", features = ["macros"] }
+backend = { path = "../.." }
+blake3 = "1.8.2"
+jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
+prost = "0.14.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tokio = { version = "1.54.1", features = ["full"] }
+uuid = { version = "1.18.1", features = ["serde", "v7"] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
+
+[lints.clippy]
+pub_use = "deny"
+wildcard_imports = "warn"

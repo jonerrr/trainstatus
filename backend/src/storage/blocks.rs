@@ -14,7 +14,7 @@ use moka::sync::Cache;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    codec::{decode_file_bytes, encode_to_file_bytes},
+    codec::{decode_file_bytes, encode_batch},
     content::ContentId,
     format::{FORMAT_EPOCH, MAX_CODEC_UNCOMPRESSED, payload_checksum},
     sync::{create_dir_durable, fsync_parent},
@@ -114,18 +114,22 @@ impl BlockStore {
     }
 
     pub fn write<T: Serialize>(&self, records: &[T]) -> anyhow::Result<Vec<RecordRef>> {
-        let encoded = records
-            .iter()
-            .map(encode_to_file_bytes)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        self.write_raw(encoded)
+        self.pack(encode_batch(records)?)
     }
 
     pub fn write_raw(&self, records: Vec<Vec<u8>>) -> anyhow::Result<Vec<RecordRef>> {
+        self.pack(records.into_iter().map(Ok))
+    }
+
+    fn pack(
+        &self,
+        records: impl ExactSizeIterator<Item = anyhow::Result<Vec<u8>>>,
+    ) -> anyhow::Result<Vec<RecordRef>> {
         let mut references = Vec::with_capacity(records.len());
         let mut pending = Vec::with_capacity(records.len().min(MAX_RECORDS));
         let mut size = 0;
         for bytes in records {
+            let bytes = bytes?;
             if !pending.is_empty()
                 && (size + bytes.len() > TARGET_BLOCK_BYTES || pending.len() == MAX_RECORDS)
             {

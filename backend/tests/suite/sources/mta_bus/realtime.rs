@@ -1,6 +1,5 @@
 use crate::support::fixture_root;
 use backend::{
-    fixtures::{self, FixtureKind},
     integrations::provider::{CapturedResponse, Inputs, ResponseOutcome},
     operations::{
         source::CollectedSnapshot,
@@ -12,6 +11,7 @@ use backend::{
     source::Source,
     sources::mta_bus::realtime::MtaBusRealtime,
 };
+use fixtures::FixtureKind;
 
 #[tokio::test]
 async fn realtime_fixture_maps_trips_and_merges_oba_positions() {
@@ -43,6 +43,7 @@ async fn realtime_fixture_maps_trips_and_merges_oba_positions() {
             key: Some("MTA NYCT".into()),
             outcome: ResponseOutcome::Body(
                 serde_json::to_vec(&serde_json::json!({
+                    "code": 200,
                     "data": {"list": vehicles, "limitExceeded": false, "outOfRange": false}
                 }))
                 .unwrap()

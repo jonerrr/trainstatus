@@ -1,4 +1,6 @@
-use super::artifact::{NetworkBundle, ScheduledTripRecord, ShapeRecord};
+use super::artifact::{NetworkBundle, ScheduledTripRecord};
+use super::catalog::CatalogEncoder;
+use super::chunks::{gc_stale_publications, gc_unreferenced_blobs};
 use super::dataset::{NetworkDataset, attach_stop_routes, normalize_import_dataset};
 use super::index::{NetworkIndex, NetworkRevision};
 use super::nearby;
@@ -6,9 +8,7 @@ use super::publication::{
     PublicationDraft, commit_publication, load_current_publication, merge_publication_revisions,
     publication_manifest, retire_removed_sections,
 };
-use super::retired::RetiredImportDelta;
 use super::schedule::merge_schedules_on_import;
-use crate::api::dto::catalog;
 use crate::source::Source;
 use crate::storage::store::Storage;
 use crate::utils::clock::Clock;
@@ -42,16 +42,23 @@ pub struct Network {
     clock: Clock,
     storage: Storage,
     index: NetworkIndex,
+    catalog_encoder: CatalogEncoder,
     import_lock: Arc<std::sync::Mutex<()>>,
     publication_uncertain: Arc<AtomicBool>,
 }
 
 impl Network {
-    pub fn new(storage: Storage, index: NetworkIndex, clock: Clock) -> anyhow::Result<Self> {
+    pub fn new(
+        storage: Storage,
+        index: NetworkIndex,
+        clock: Clock,
+        catalog_encoder: CatalogEncoder,
+    ) -> anyhow::Result<Self> {
         let network = Self {
             clock,
             storage,
             index,
+            catalog_encoder,
             import_lock: Arc::default(),
             publication_uncertain: Arc::default(),
         };
@@ -66,9 +73,8 @@ impl Network {
     ) -> anyhow::Result<bool> {
         self.ensure_publication_certain()?;
         match self.index.source_updated_at(source) {
-            Some(updated_at) => Ok(
-                self.clock.now().duration_since(updated_at).as_secs() > refresh.as_secs() as i64
-            ),
+            Some(updated_at) => Ok(self.clock.now().duration_since(updated_at)
+                > jiff::SignedDuration::try_from(refresh)?),
             None => Ok(self.index.get(source).is_none()),
         }
     }
@@ -79,6 +85,14 @@ impl Network {
 
     pub fn publication_uncertain(&self) -> Arc<AtomicBool> {
         self.publication_uncertain.clone()
+    }
+
+    pub fn ensure_publication_certain(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.publication_uncertain.load(Ordering::Acquire),
+            "network publication is uncertain; reopen storage before further imports or restores"
+        );
+        Ok(())
     }
 
     pub async fn persist(&self, dataset: NetworkDataset) -> anyhow::Result<()> {
@@ -93,7 +107,9 @@ impl Network {
         imported_at: Option<Timestamp>,
         on_complete: impl FnOnce(Result<Timestamp, &anyhow::Error>) + Send + 'static,
     ) -> anyhow::Result<()> {
+        self.ensure_publication_certain()?;
         let network = self.clone();
+        let fence = self.publication_uncertain.clone();
         tokio::task::spawn_blocking(move || {
             let validation = dataset.validate().map_err(StaticValidationFailed);
             let _guard = network.import_lock.lock().expect("network import lock");
@@ -119,26 +135,26 @@ impl Network {
                 .publish_publication(&committed, revisions, retired);
             Ok(())
         })
-        .await?
-    }
-
-    fn ensure_publication_certain(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.publication_uncertain.load(Ordering::Acquire),
-            "network publication is uncertain; reopen storage before further imports or restores"
-        );
-        Ok(())
+        .await
+        .inspect_err(|_| {
+            fence.store(true, Ordering::Release);
+        })?
     }
 
     fn restore_all(&self) -> anyhow::Result<()> {
-        let Some(publication) = load_current_publication(self.storage.root())? else {
+        let root = self.storage.root();
+        let Some(publication) = load_current_publication(root)? else {
+            gc_stale_publications(root, None)?;
+            gc_unreferenced_blobs(root, None)?;
             return Ok(());
         };
         let revisions =
-            merge_publication_revisions(self.storage.root(), &publication, &self.index)?;
-        let retired = publication.retired_index(self.storage.root())?;
+            merge_publication_revisions(root, &publication, &self.index, self.catalog_encoder)?;
+        let retired = publication.retired_index(root)?;
         self.index
             .publish_publication(&publication, revisions, retired);
+        gc_stale_publications(root, Some(&publication.id))?;
+        gc_unreferenced_blobs(root, Some(&publication.id))?;
         Ok(())
     }
 
@@ -149,10 +165,6 @@ impl Network {
         imported_at: Timestamp,
     ) -> anyhow::Result<PreparedPublication> {
         let source = dataset.source;
-        let existing = NetworkBundle::load_schedules(&self.storage, source)?;
-        let schedules = merge_schedules_on_import(&existing, &dataset.scheduled_trips, imported_at);
-
-        let mut normalized = normalize_import_dataset(dataset)?;
         let root = self.storage.root();
         let current = load_current_publication(root)?;
         let mut manifests = HashMap::new();
@@ -163,7 +175,15 @@ impl Network {
                 }
             }
         }
+        let existing = match manifests.get(&source) {
+            Some(manifest) => super::artifact::read_schedules(root, manifest)?,
+            None => Vec::new(),
+        };
+        let schedules = merge_schedules_on_import(&existing, &dataset.scheduled_trips, imported_at);
+
+        let mut normalized = normalize_import_dataset(dataset)?;
         let mut stops_by_source = HashMap::new();
+        let mut old_nearby = HashMap::new();
         stops_by_source.insert(source, std::mem::take(&mut normalized.stops));
         for (&candidate, manifest) in &manifests {
             if candidate == source {
@@ -172,43 +192,54 @@ impl Network {
             let mut stops = super::artifact::read_stops(root, manifest)?;
             let route_stops = super::artifact::read_route_stops(root, manifest)?;
             attach_stop_routes(&mut stops, &route_stops);
+            old_nearby.insert(
+                candidate,
+                stops
+                    .iter()
+                    .map(|stop| stop.nearby_stops.clone())
+                    .collect::<Vec<_>>(),
+            );
             stops_by_source.insert(candidate, stops);
         }
         nearby::attach_nearby_stops(&mut stops_by_source);
         normalized.stops = stops_by_source
             .remove(&source)
             .expect("importing source stops");
-        let catalog = catalog::encode(source, &normalized.routes, &normalized.stops)?;
+        let catalog = (self.catalog_encoder)(source, &normalized.routes, &normalized.stops)?;
         let imported = build_bundle(normalized, schedules, catalog, revision_id, imported_at);
 
-        let mut retired = match &current {
-            Some(publication) => publication.retired_index(root)?,
-            None => super::retired::RetiredNetworkIndex::default(),
+        let (mut retired, previous_retired_stop_chunks) = match &current {
+            Some(publication) => (
+                publication.retired_index(root)?,
+                publication.retired_stop_chunks.clone(),
+            ),
+            None => (super::retired::RetiredNetworkIndex::default(), Vec::new()),
         };
-        let mut retired_delta = RetiredImportDelta::default();
+        let mut retired_stops_changed = false;
         if let Some(previous) = manifests.remove(&source) {
             let routes = super::artifact::read_routes(root, &previous)?;
             let stops = super::artifact::read_stops(root, &previous)?;
-            let shapes =
-                super::chunks::read_blob_union::<ShapeRecord>(root, &previous.shape_bindings)?;
-            retired = retire_removed_sections(
-                retired,
-                source,
-                &routes,
-                &stops,
-                &shapes,
-                &imported,
-                &mut retired_delta,
-            );
+            let (updated, stops_changed) =
+                retire_removed_sections(retired, source, &routes, &stops, &imported);
+            retired = updated;
+            retired_stops_changed = stops_changed;
         }
         let mut revisions = Vec::new();
         for (affected, stops) in stops_by_source {
+            let unchanged = old_nearby.get(&affected).is_some_and(|prior| {
+                prior.len() == stops.len()
+                    && prior
+                        .iter()
+                        .zip(&stops)
+                        .all(|(old, stop)| old == &stop.nearby_stops)
+            });
+            if unchanged {
+                continue;
+            }
             let manifest = manifests.get_mut(&affected).expect("source manifest");
             let routes = super::artifact::read_routes(root, manifest)?;
-            let catalog = catalog::encode(affected, &routes, &stops)?;
+            let catalog = (self.catalog_encoder)(affected, &routes, &stops)?;
             manifest.stops = super::artifact::write_stops(root, affected, &stops)?;
-            manifest.catalog = super::artifact::write_catalog(root, &catalog.body)?;
-            manifest.catalog_etag = catalog.etag.clone();
             let revision = self
                 .index
                 .get(affected)
@@ -217,7 +248,14 @@ impl Network {
         }
         let sources = HashMap::from([(source, imported)]);
         Ok(PreparedPublication {
-            draft: PublicationDraft::new(sources, retired, retired_delta).with_reused(manifests),
+            draft: PublicationDraft::new(
+                imported_at,
+                sources,
+                retired,
+                retired_stops_changed,
+                previous_retired_stop_chunks,
+            )
+            .with_reused(manifests),
             revisions,
         })
     }
@@ -228,7 +266,7 @@ fn build_bundle(
     schedules: Vec<ScheduledTripRecord>,
     catalog: super::catalog::CatalogResponse,
     revision_id: uuid::Uuid,
-    updated_at: jiff::Timestamp,
+    updated_at: Timestamp,
 ) -> NetworkBundle {
     NetworkBundle {
         source: dataset.source,
@@ -241,8 +279,7 @@ fn build_bundle(
         schedules,
         trip_patterns: dataset.trip_patterns,
         stop_remap: dataset.stop_remap,
-        catalog_body: catalog.body.to_vec(),
-        catalog_etag: catalog.etag,
+        catalog,
     }
 }
 

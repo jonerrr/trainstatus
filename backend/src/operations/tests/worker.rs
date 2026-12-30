@@ -23,7 +23,7 @@ fn trajectories() -> (TrajectoryService, std::path::PathBuf) {
     )
     .unwrap();
     (
-        TrajectoryService::open(ingestor.history(), &storage).unwrap(),
+        TrajectoryService::open(ingestor.history(), &storage, Clock::System).unwrap(),
         dir,
     )
 }
@@ -60,7 +60,7 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
             async move {
                 started.send(snapshot.changes.trips).unwrap();
                 release.acquire().await.unwrap().forget();
-                Ok(HotSnapshot::empty())
+                Ok(HotSnapshot::empty(jiff::Timestamp::from_second(0).unwrap()))
             }
         }
     }));
@@ -80,7 +80,7 @@ async fn busy_trajectory_worker_collapses_pending_snapshots_without_blocking_sen
 #[tokio::test(start_paused = true)]
 async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
     let (cache, dir) = trajectories();
-    let mut previous = HotSnapshot::empty();
+    let mut previous = HotSnapshot::empty(jiff::Timestamp::from_second(1).unwrap());
     previous.generated_at = jiff::Timestamp::from_second(1).unwrap();
     cache.publish_live(Source::NjtBus, previous).await;
     let (tx, rx) = watch::channel(None);
@@ -98,7 +98,7 @@ async fn derivation_error_keeps_hot_generation_and_empty_snapshot_clears_it() {
                 if snapshot.changes.trips == 1 {
                     anyhow::bail!("failed generation")
                 }
-                Ok(HotSnapshot::empty())
+                Ok(HotSnapshot::empty(jiff::Timestamp::from_second(0).unwrap()))
             }
         },
     ));
@@ -147,7 +147,8 @@ async fn trajectory_worker_stops_promptly_when_stop_watch_fires_with_open_live_c
         None,
     )
     .unwrap();
-    let trajectories = TrajectoryService::open(ingestor.history(), &storage).unwrap();
+    let trajectories =
+        TrajectoryService::open(ingestor.history(), &storage, Clock::System).unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
     let rx = live.subscribe(Source::MtaSubway);
     let worker = tokio::spawn(trajectory_worker(
@@ -155,7 +156,7 @@ async fn trajectory_worker_stops_promptly_when_stop_watch_fires_with_open_live_c
         rx,
         trajectories,
         stop_rx,
-        |_| async { Ok(HotSnapshot::empty()) },
+        |_| async { Ok(HotSnapshot::empty(jiff::Timestamp::from_second(0).unwrap())) },
     ));
 
     let started = std::time::Instant::now();

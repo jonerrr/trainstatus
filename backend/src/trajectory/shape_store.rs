@@ -21,8 +21,8 @@ pub fn retain(root: &Path, source: Source, snapshot: &HotSnapshot) -> anyhow::Re
             let path = shape_path(root, source, ContentId::parse_hex(&shape.key)?);
             if !path.try_exists()? {
                 codec::write_atomic(&path, shape.as_ref())?;
+                published = Some(path);
             }
-            published = Some(path);
         }
     }
     // A previous write may have renamed a file before failing to sync its directory.

@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use backend::{
     app::LocalApplication,
     config::MapAssetsConfig,
-    fixtures::{self, FixtureKind},
     network::dataset::NetworkDataset,
     operations::{
         identity::{RunId, RunRef, service_date},
@@ -17,6 +16,7 @@ use backend::{
     storage::store::Storage,
     utils::clock::Clock,
 };
+use fixtures::FixtureKind;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},

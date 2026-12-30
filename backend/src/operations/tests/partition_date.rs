@@ -1,8 +1,9 @@
 use crate::network::assets::ShapeAssets;
 use crate::network::dataset::NetworkDataset;
 use crate::network::index::NetworkRevision;
-use crate::operations::active::{ActiveState, PreparedPoll, apply_prepared, prepare_poll};
 use crate::operations::identity::RunId;
+use crate::operations::native_poll::{PreparedPoll, apply_prepared, prepare_poll};
+use crate::operations::native_state::ActiveState;
 use crate::operations::types::trip::{NjtBusData, TripData, TripRun};
 use crate::source::Source;
 
@@ -42,7 +43,7 @@ fn metadata_corrections_preserve_gtfs_partition_and_run_identity() {
         &revision,
         &Default::default(),
         &assets,
-        &Default::default(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     apply_prepared(&mut state, frame);
@@ -61,7 +62,7 @@ fn metadata_corrections_preserve_gtfs_partition_and_run_identity() {
         &revision,
         &Default::default(),
         &assets,
-        &Default::default(),
+        &crate::utils::clock::Clock::System,
     )
     .unwrap();
     let corrected = &published[0];

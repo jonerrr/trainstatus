@@ -143,7 +143,10 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
         ["operations", source, "blocks"] if source_name(source) => {
             target.strip_suffix(".trsb").is_some_and(hex_digest)
         }
-        ["alerts", "records"] => target.strip_suffix(".trsb").is_some_and(hex_digest),
+        ["alerts", source] if source_name(source) => target == "manifest.trst",
+        ["alerts", source, "blocks"] if source_name(source) => {
+            target.strip_suffix(".trsb").is_some_and(hex_digest)
+        }
         ["trajectory", source] if source_name(source) => hex_digest(target),
         ["operations", source] if source_name(source) => target == "journal",
         ["operations", source, "checkpoint" | "archive"] if source_name(source) => {
@@ -171,7 +174,6 @@ fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
         ["network", "publications", _, "sources", source] if source_name(source) => {
             target == "manifest.trst"
         }
-        ["alerts"] => target == "manifest.cbor.zst",
         _ => false,
     }
 }

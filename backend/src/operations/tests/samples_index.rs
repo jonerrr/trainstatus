@@ -82,9 +82,8 @@ fn append<S: SamplePageCodec>(
     accepted: Vec<(RunId, RunSample<S>)>,
 ) {
     let run = accepted[0].0;
-    let current = HashMap::from([(run, Arc::new(series.clone()))]);
     let seals = store
-        .prepare_seals(&current, &HashMap::new(), &accepted)
+        .prepare_seals(|id| (*id == run).then_some(&*series), &accepted)
         .unwrap();
     for (_, sample) in accepted {
         series.insert(sample);
@@ -212,11 +211,7 @@ fn replay_after_uncertain_checkpoint_keeps_the_newer_unsealed_remainder() {
         .map(|offset| (run, njt_sample(offset as i64)))
         .collect();
     let seals = store
-        .prepare_seals(
-            &HashMap::from([(run, Arc::new(runtime))]),
-            &HashMap::new(),
-            &accepted,
-        )
+        .prepare_seals(|id| (*id == run).then_some(&runtime), &accepted)
         .unwrap();
     let mut frame = Vec::new();
     ciborium::ser::into_writer(&seals, &mut frame).unwrap();
@@ -674,4 +669,59 @@ fn realistic_moving_bus_page_compresses_tightly() {
         block_bytes < 4096,
         "expected 256-sample moving bus block < 4096 bytes, got {block_bytes}"
     );
+}
+
+#[test]
+fn flush_tails_chunks_oversized_tail_into_multiple_pages() {
+    let context = TempStore::new();
+    let store = SampleStore::from_blocks(context.blocks.clone());
+    let run = RunId::arbitrary("oversized-tail");
+    let total = PAGE_SAMPLES + 44;
+    let mut series = SampleSeries::<NjtBus>::default();
+    for i in 0..total {
+        series.insert(njt_sample(i as i64));
+    }
+    let mut map = HashMap::from([(run, Arc::new(series))]);
+    let seals = store.flush_tails(&map).unwrap();
+    assert_eq!(seals.len(), 1);
+    let seal = seals.into_iter().next().unwrap();
+    assert!(seal.series.tail.is_empty());
+    store.apply_seal(Arc::make_mut(map.get_mut(&run).unwrap()), seal);
+    let all = store.all(&map[&run]).unwrap();
+    assert_eq!(all.len(), total);
+    for (i, sample) in all.iter().enumerate() {
+        assert_eq!(sample.observed_at, instant(i as i64));
+    }
+}
+
+#[test]
+fn trace_bypasses_node_cache_and_detects_missing_disk_block() {
+    let context = TempStore::new();
+    let store = SampleStore::from_blocks(context.blocks.clone());
+    let run = RunId::arbitrary("trace-bypass-cache");
+    let mut series = SampleSeries::<NjtBus>::default();
+    append(
+        &store,
+        &mut series,
+        (0..PAGE_SAMPLES)
+            .map(|i| (run, njt_sample(i as i64)))
+            .collect(),
+    );
+    let root = series.root.as_ref().unwrap();
+    // Populate `SampleStore.nodes` via a normal query.
+    let anchor = store
+        .latest_anchor(&series, instant(PAGE_SAMPLES as i64))
+        .unwrap();
+    assert!(anchor.is_some());
+    assert!(store.nodes.get(&root.record).is_some());
+    // Overwrite in place so an open BlockReader fd also sees the corrupted bytes.
+    let path = context
+        .blocks
+        .root()
+        .join(format!("{}.trsb", root.record.block));
+    let len = std::fs::metadata(&path).unwrap().len() as usize;
+    std::fs::write(&path, vec![0xffu8; len]).unwrap();
+    let mut live = HashSet::new();
+    assert!(store.live_blocks_root(Some(root), &mut live).is_err());
+    assert!(store.validate_root(root).is_err());
 }

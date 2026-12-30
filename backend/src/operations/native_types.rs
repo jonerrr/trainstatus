@@ -2,15 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::active::{ArchivedRun, ShapeBinding};
+use super::archive::ArchivedRun;
 use super::identity::{RunId, RunRef};
-use super::samples::PointE7;
-use super::samples::{SampleSeries, SourceSampleSeries};
+use super::native_poll::{Delta, DeltaPayload};
+use super::samples::{PointE7, SampleSeries, SourceSampleSeries};
 use super::source::CollectedObservation;
 use super::types::position::{
     MtaBusPositionData, MtaBusSampleData, MtaSubwayPositionData, MtaSubwaySampleData,
@@ -22,6 +23,19 @@ use super::types::trip::{
 };
 use crate::geometry::Geom;
 use crate::source::Source;
+use crate::storage::content::ContentId;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapeBinding {
+    pub provider_shape_id: String,
+    pub asset_id: ContentId,
+}
+
+impl ShapeBinding {
+    pub fn alias(&self) -> String {
+        format!("{}@{}", self.provider_shape_id, self.asset_id)
+    }
+}
 
 /// Payloads and edge conversions for one provider source.
 pub trait SourceSpec: Clone + Debug + PartialEq {
@@ -31,6 +45,7 @@ pub trait SourceSpec: Clone + Debug + PartialEq {
     type Position: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
     type Sample: Clone + Debug + PartialEq + Serialize + DeserializeOwned + super::compact::Compact;
 
+    fn delta_payload(delta: Delta<Self>) -> DeltaPayload;
     fn trip_from_edge(data: TripData) -> Result<Self::Trip>;
     fn trip_into_edge(data: Self::Trip) -> TripData;
     fn visit_from_edge(data: StopTimeData) -> Result<Self::Visit>;
@@ -43,8 +58,8 @@ pub trait SourceSpec: Clone + Debug + PartialEq {
     ) -> Self::Sample;
     fn sample_from_edge(data: SampleData) -> Result<Self::Sample>;
     fn sample_into_edge(data: Self::Sample) -> SampleData;
-    fn series_from_edge(series: SourceSampleSeries) -> Result<SampleSeries<Self>>;
-    fn series_into_edge(series: SampleSeries<Self>) -> SourceSampleSeries;
+    fn series_from_edge(series: SourceSampleSeries) -> Result<Arc<SampleSeries<Self>>>;
+    fn series_into_edge(series: Arc<SampleSeries<Self>>) -> SourceSampleSeries;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +116,9 @@ macro_rules! source_spec {
             type Position = $position;
             type Sample = $sample;
 
+            fn delta_payload(delta: Delta<Self>) -> DeltaPayload {
+                DeltaPayload::$source(delta)
+            }
             fn trip_from_edge(data: TripData) -> Result<Self::Trip> {
                 match data {
                     TripData::$source(value) => Ok(value),
@@ -159,7 +177,7 @@ macro_rules! source_spec {
             fn sample_into_edge(data: Self::Sample) -> SampleData {
                 SampleData::$source(data)
             }
-            fn series_from_edge(series: SourceSampleSeries) -> Result<SampleSeries<Self>> {
+            fn series_from_edge(series: SourceSampleSeries) -> Result<Arc<SampleSeries<Self>>> {
                 match series {
                     SourceSampleSeries::$source(value) => Ok(value),
                     other => bail!(
@@ -169,7 +187,7 @@ macro_rules! source_spec {
                     ),
                 }
             }
-            fn series_into_edge(series: SampleSeries<Self>) -> SourceSampleSeries {
+            fn series_into_edge(series: Arc<SampleSeries<Self>>) -> SourceSampleSeries {
                 SourceSampleSeries::$source(series)
             }
         }
@@ -372,6 +390,13 @@ impl<S: SourceSpec> Run<S> {
         });
     }
 
+    pub fn stop_times(&self) -> impl Iterator<Item = StopVisit> + '_ {
+        self.visits
+            .values()
+            .cloned()
+            .map(|visit| visit.into_edge(self.id, self.metadata.updated_at))
+    }
+
     pub fn to_trip(&self) -> TripRun {
         self.metadata.clone().into_trip(
             self.id,
@@ -407,23 +432,15 @@ pub enum PassengerRecord {
 impl PassengerRecord {
     pub fn from_archived(archived: &ArchivedRun) -> Result<Self> {
         match archived.trip.data.source() {
-            Source::MtaBus => Ok(Self::MtaBus(passenger_from_archived(archived)?)),
-            Source::MtaSubway => Ok(Self::MtaSubway(passenger_from_archived(archived)?)),
-            Source::NjtBus => Ok(Self::NjtBus(passenger_from_archived(archived)?)),
+            Source::MtaBus => Ok(Self::MtaBus(Run::from_archived(archived)?)),
+            Source::MtaSubway => Ok(Self::MtaSubway(Run::from_archived(archived)?)),
+            Source::NjtBus => Ok(Self::NjtBus(Run::from_archived(archived)?)),
         }
     }
 
     pub fn into_archived(self, samples: SourceSampleSeries) -> ArchivedRun {
-        match self {
-            Self::MtaBus(run) => passenger_into_archived(run, samples),
-            Self::MtaSubway(run) => passenger_into_archived(run, samples),
-            Self::NjtBus(run) => passenger_into_archived(run, samples),
-        }
+        with_source!(Self, self, |run| passenger_into_archived(run, samples))
     }
-}
-
-fn passenger_from_archived<S: SourceSpec>(archived: &ArchivedRun) -> Result<Run<S>> {
-    Run::from_archived(archived)
 }
 
 fn passenger_into_archived<S: SourceSpec>(

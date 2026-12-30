@@ -193,12 +193,16 @@ async fn exact_pattern_and_gate_remap_survive_ingestion_replay() {
             .iter()
             .all(|visit| visit.stop_id != "test-gate")
     );
-    let rendered = TrajectoryService::open(scenario.ingestor.history(), &scenario.storage)
-        .unwrap()
-        .snapshot(Source::NjtBus, Some(scenario.now))
-        .await
-        .unwrap()
-        .unwrap();
+    let rendered = TrajectoryService::open(
+        scenario.ingestor.history(),
+        &scenario.storage,
+        Clock::System,
+    )
+    .unwrap()
+    .snapshot(Source::NjtBus, Some(scenario.now))
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!rendered.trips.is_empty());
     let mut empty_patterns = NetworkRevision::from_dataset(&scenario.dataset);
     std::sync::Arc::make_mut(&mut empty_patterns.trip_patterns).clear();

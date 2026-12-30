@@ -68,11 +68,13 @@ fn parse_keys(raw: &str) -> Option<Vec<String>> {
     if raw.is_empty() {
         return None;
     }
-    let mut keys: Vec<String> = raw.split(',').map(str::to_owned).collect();
-    if keys.iter().any(String::is_empty) {
-        return None;
+    let mut keys = std::collections::BTreeSet::new();
+    for key in raw.split(',') {
+        crate::storage::content::ContentId::parse_hex(key).ok()?;
+        keys.insert(key);
+        if keys.len() > MAX_SHAPE_KEYS {
+            return None;
+        }
     }
-    keys.sort();
-    keys.dedup();
-    (keys.len() <= MAX_SHAPE_KEYS).then_some(keys)
+    Some(keys.into_iter().map(str::to_owned).collect())
 }

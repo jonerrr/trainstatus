@@ -64,7 +64,6 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         shapes: &shapes,
     };
     let error = snapshot_from_geometry(&trip, calls.clone(), vec![], &inputs, &cache, at)
-        .await
         .err()
         .expect("a relocated stop must reject historical interpolation");
     assert!(error.to_string().contains("incompatible"));
@@ -76,9 +75,7 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         stops: &stops,
         shapes: &shapes,
     };
-    let usable = snapshot_from_geometry(&trip, calls, vec![], &inputs, &cache, at)
-        .await
-        .unwrap();
+    let (usable, _) = snapshot_from_geometry(&trip, calls, vec![], &inputs, &cache, at).unwrap();
     assert_eq!(usable.stops[0].stop_id, "relocated");
     assert!(usable.stops[0].stop_distance_m > 0.0);
     assert!(usable.stops[0].stop_distance_m < usable.shape_length_m);
@@ -159,9 +156,8 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
             stops: &stops,
             shapes: &shapes,
         };
-        let snapshot = snapshot_from_geometry(&trip, calls.clone(), vec![], &inputs, &cache, at)
-            .await
-            .unwrap();
+        let (snapshot, _) =
+            snapshot_from_geometry(&trip, calls.clone(), vec![], &inputs, &cache, at).unwrap();
         assert_eq!(
             snapshot
                 .stops
