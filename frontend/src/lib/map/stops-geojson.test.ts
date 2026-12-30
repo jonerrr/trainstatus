@@ -27,16 +27,11 @@ describe('buildStopsGeoJSON', () => {
 						lat: 40.7,
 						nearby_stops: [],
 						routes: [],
-						data: {
+						station_group_id: '',
+						ext: {
 							source: 'mta_subway',
-							bubble_id: '',
-							gtfs_stop_id: '',
-							is_major: true,
-							line: '1',
 							north_headsign: 'Uptown',
-							south_headsign: 'Downtown',
-							station_group_id: '',
-							platform_edges: []
+							south_headsign: 'Downtown'
 						}
 					}
 				]
@@ -54,11 +49,7 @@ describe('buildStopsGeoJSON', () => {
 						lat: 40.76,
 						nearby_stops: [],
 						routes: [],
-						data: {
-							source: 'mta_bus',
-							direction: 'ne',
-							is_boardable: true
-						}
+						direction: 'ne'
 					}
 				]
 			})

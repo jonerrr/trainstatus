@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { page } from '$app/state';
 
-	import type { CatalogRoute, CatalogStop, Source } from '#lib/client/index.js';
+	import type { Source } from '#lib/client/index.js';
+	import type { DecodedRoute, DecodedStop } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import { geolocation } from '#lib/geolocation.svelte.js';
 	import List, { type TripItem } from '#lib/List.svelte';
@@ -61,7 +62,7 @@
 		bySource((source) =>
 			(stopPins.current[source] ?? [])
 				.map((pin) => catalogOf(source)?.stopsById.get(pin))
-				.filter((s): s is CatalogStop => s !== undefined)
+				.filter((s): s is DecodedStop => s !== undefined)
 		)
 	);
 
@@ -69,12 +70,12 @@
 		bySource((source) =>
 			(routePins.current[source] ?? [])
 				.map((pin) => catalogOf(source)?.routesById.get(pin))
-				.filter((r): r is CatalogRoute => r !== undefined)
+				.filter((r): r is DecodedRoute => r !== undefined)
 		)
 	);
 
 	// Interface for stops with distance
-	interface StopWithDistance extends CatalogStop {
+	interface StopWithDistance extends DecodedStop {
 		distance: number;
 	}
 

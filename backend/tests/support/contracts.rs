@@ -47,16 +47,14 @@ pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores
             .iter()
             .find(|stop| stop["id"] == expected.stop_id)
             .unwrap();
-        assert!(
-            stop["routes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(
-                    |actual| actual["route_id"] == expected.route_id.to_uppercase()
-                        && actual["stop_sequence"] == expected.stop_sequence
-                )
-        );
+        assert!(stop["routes"].as_array().unwrap().iter().any(|actual| {
+            actual["route_id"] == expected.route_id.to_uppercase()
+                && actual
+                    .get("stop_sequence")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    == i64::from(expected.stop_sequence)
+        }));
     }
     assert_eq!(revision.shapes.len(), dataset.shapes.len());
     for expected in &dataset.shapes {
@@ -80,10 +78,27 @@ pub async fn assert_static_persistence_contract(dataset: &NetworkDataset, stores
     for expected in &dataset.stops {
         let actual = stops.iter().find(|stop| stop["id"] == expected.id).unwrap();
         assert_eq!(actual["name"], expected.name);
-        assert_eq!(
-            actual["data"],
-            serde_json::to_value(&expected.data).unwrap()
-        );
+        assert!(actual.get("data").is_none());
+        match &expected.data {
+            backend::network::types::stop::StopData::MtaSubway(data) => {
+                assert_eq!(actual["ext"]["source"], "mta_subway");
+                assert_eq!(actual["ext"]["north_headsign"], data.north_headsign);
+                assert_eq!(actual["ext"]["south_headsign"], data.south_headsign);
+                if !data.station_group_id.is_empty() {
+                    assert_eq!(actual["station_group_id"], data.station_group_id);
+                }
+            }
+            backend::network::types::stop::StopData::MtaBus(data) => {
+                assert_eq!(
+                    actual.get("is_boardable").and_then(|v| v.as_bool()),
+                    (!data.is_boardable).then_some(false)
+                );
+                assert!(actual.get("ext").is_none());
+            }
+            backend::network::types::stop::StopData::NjtBus(_) => {
+                assert!(actual.get("ext").is_none());
+            }
+        }
         assert_eq!(revision.stops[&expected.id].geom.0, expected.geom.0);
     }
 }

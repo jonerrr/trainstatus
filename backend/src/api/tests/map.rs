@@ -313,7 +313,58 @@ fn api_alert_prefers_english_plain_over_non_english_html() {
         data: AlertData::NjtBus,
     };
     let api = crate::api::dto::alerts::ApiAlert::from(&alert);
-    assert_eq!(api.translations.len(), 1);
-    assert_eq!(api.translations[0].language, "en");
-    assert_eq!(api.translations[0].text, "Hello");
+    let header = api.header.expect("header selected");
+    assert_eq!(header.text, "Hello");
+    assert!(!header.html);
+    assert!(api.description.is_none());
+}
+
+#[test]
+fn encoded_shape_round_trips_delta_quantized_coords_and_monotonic_distances() {
+    use crate::api::dto::shapes::{EncodedShape, encode_shape, encode_shapes_response};
+    use crate::source::Source;
+    use crate::trajectory::types::TrajectoryShape;
+    use std::collections::BTreeMap;
+
+    let shape = TrajectoryShape {
+        key: "a".repeat(64),
+        positions: vec![
+            [-74.0000001, 40.7000002],
+            [-73.995, 40.705],
+            [-73.99, 40.71],
+        ],
+        distances_m: vec![0.0, 695.1234, 1390.5678],
+    };
+    let encoded = EncodedShape::from(&shape);
+    assert_eq!(encoded.coords_e7.len(), 6);
+    assert_eq!(encoded.distances_mm.len(), 3);
+    assert_eq!(encoded.distances_mm[0], 0);
+    assert!(encoded.distances_mm[1] > 0 && encoded.distances_mm[2] > 0);
+
+    let mut lon_e7 = 0_i64;
+    let mut lat_e7 = 0_i64;
+    for (i, &[orig_lon, orig_lat]) in shape.positions.iter().enumerate() {
+        lon_e7 += encoded.coords_e7[i * 2];
+        lat_e7 += encoded.coords_e7[i * 2 + 1];
+        assert!((lon_e7 as f64 / 1e7 - orig_lon).abs() <= 1e-7);
+        assert!((lat_e7 as f64 / 1e7 - orig_lat).abs() <= 1e-7);
+    }
+    let mut mm = 0_u64;
+    for (i, &orig_d) in shape.distances_m.iter().enumerate() {
+        mm += encoded.distances_mm[i];
+        assert!((mm as f64 / 1e3 - orig_d).abs() <= 1e-3);
+    }
+
+    let block = encode_shape(&shape).unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(shape.key.clone(), block);
+    let spliced = encode_shapes_response(Source::MtaBus, &map).unwrap();
+    let decoded: crate::api::dto::shapes::ShapesResponse =
+        serde_json::from_slice(&spliced).unwrap();
+    assert_eq!(decoded.source, Source::MtaBus);
+    assert_eq!(decoded.shapes[&shape.key].coords_e7, encoded.coords_e7);
+    assert_eq!(
+        decoded.shapes[&shape.key].distances_mm,
+        encoded.distances_mm
+    );
 }

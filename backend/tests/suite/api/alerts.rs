@@ -125,25 +125,29 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
         let response = server.get(&path).await;
         response.assert_status_ok();
         let body: Value = response.json();
-        let wire = &body[0];
+        assert_eq!(body["source"], "mta_bus");
+        if path.contains("?at=") {
+            assert_eq!(body["at"], json!(now.as_second()));
+        } else {
+            assert!(body.get("at").is_none());
+        }
+        let wire = &body["alerts"][0];
         assert_eq!(wire["id"], wire_id);
-        assert_eq!(
-            wire["data"],
-            json!({"source": "mta_bus", "display_before_active": 30, "alert_type": "detour", "clone_id": null})
-        );
-        assert_eq!(wire["start_time"], json!(start.as_second()));
-        assert_eq!(wire["created_at"], json!(start.as_second()));
+        assert_eq!(wire["alert_type"], "detour");
+        assert!(wire.get("data").is_none());
+        assert!(wire.get("original_id").is_none());
+        assert!(wire.get("start_time").is_none());
+        assert!(wire.get("created_at").is_none());
         assert_eq!(wire["updated_at"], json!(now.as_second()));
         assert!(wire.get("end_time").is_none());
         assert!(wire.get("recorded_at").is_none());
         assert!(wire.get("active_periods").is_none());
+        assert!(wire.get("translations").is_none());
         assert_eq!(
-            wire["translations"],
-            json!([
-                {"section": "header", "format": "html", "language": "en", "text": "HTML English"},
-                {"section": "description", "format": "plain", "language": "en", "text": "Description"}
-            ])
+            wire["header"],
+            json!({"text": "HTML English", "html": true})
         );
+        assert_eq!(wire["description"], json!({"text": "Description"}));
         assert_eq!(
             wire["entities"],
             json!([
@@ -160,7 +164,7 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
         .unwrap();
     let ended: Value = server.get("/alerts/mta_bus").await.json();
     assert_eq!(
-        ended[0]["end_time"],
+        ended["alerts"][0]["end_time"],
         json!((now + SignedDuration::from_hours(3)).as_second())
     );
 }
@@ -210,9 +214,16 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
         let response = server.get(&path).await;
         response.assert_status_ok();
         let body: Value = response.json();
-        let alert = &body[0];
-        assert_eq!(alert["original_id"], "feed-scoped");
-        assert_eq!(alert["translations"][0]["text"], "Feed-scoped notice");
+        assert_eq!(body["source"], "njt_bus");
+        let alert = &body["alerts"][0];
+        assert_eq!(
+            alert["id"],
+            AlertId::new(Source::NjtBus, "feed-scoped", created).to_hex()
+        );
+        assert!(alert.get("alert_type").is_none());
+        assert_eq!(alert["header"], json!({"text": "Feed-scoped notice"}));
+        assert!(alert.get("description").is_none());
+        assert!(alert.get("original_id").is_none());
         assert!(alert.get("start_time").is_none());
         assert!(alert.get("end_time").is_none());
     }

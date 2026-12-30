@@ -1,7 +1,7 @@
 import '../../app.css';
 
 import { chartFixture, chartNow } from '#lib/charts/fixtures.js';
-import type { CatalogStop } from '#lib/client/index.js';
+import type { DecodedStop } from '#lib/data/decode.js';
 import { TransitData } from '#lib/data/store.svelte.js';
 import { fixtureFetcher, fixtureTransitData } from '#lib/test/transit-fixture.js';
 import TransitProvider from '#lib/test/TransitProvider.svelte';
@@ -14,14 +14,11 @@ import Button from './Button.svelte';
 test('shared NJT directions reserve their label height when predictions load', async () => {
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	const fixture = chartFixture('njt_bus');
-	fixture.stops[0].routes[0].data = {
-		source: 'njt_bus',
-		directions: [
-			{ direction_id: null, headsign: 'Direction unknown' },
-			{ direction_id: 0, headsign: 'JFK Airport' },
-			{ direction_id: 1, headsign: 'PATH Station' }
-		]
-	};
+	fixture.stops[0].routes[0].directions = [
+		{ direction_id: null, headsign: 'Direction unknown' },
+		{ direction_id: 0, headsign: 'JFK Airport' },
+		{ direction_id: 1, headsign: 'PATH Station' }
+	];
 	const respond = fixtureFetcher({
 		catalogs: { njt_bus: fixture.catalog },
 		services: { njt_bus: fixture.service }
@@ -39,7 +36,7 @@ test('shared NJT directions reserve their label height when predictions load', a
 		}
 	});
 	data.replaceCatalog(fixture.catalog);
-	const view = await render(TransitProvider<{ data: CatalogStop }>, {
+	const view = await render(TransitProvider<{ data: DecodedStop }>, {
 		data,
 		component: Button,
 		childProps: { data: fixture.stops[0] }
@@ -80,7 +77,7 @@ test('njt_bus keeps stop row height when predictions replace skeletons', async (
 		}
 	});
 	data.replaceCatalog(fixture.catalog);
-	const view = await render(TransitProvider<{ data: CatalogStop }>, {
+	const view = await render(TransitProvider<{ data: DecodedStop }>, {
 		data,
 		component: Button,
 		childProps: { data: fixture.stops[0] }
@@ -119,7 +116,7 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 			}
 		});
 		try {
-			const view = await render(TransitProvider<{ data: CatalogStop }>, {
+			const view = await render(TransitProvider<{ data: DecodedStop }>, {
 				data,
 				component: Button,
 				childProps: { data: fixture.stops[0] }
@@ -148,12 +145,13 @@ test.each(
 	async ({ directionIds, hasTrips }) => {
 		vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 		const fixture = chartFixture('mta_bus');
-		if (fixture.route.data.source !== 'mta_bus') throw new Error('Expected MTA route');
-		fixture.route.data.directions = [
+		fixture.route.directions = [
 			{ direction_id: 0, headsign: 'CO-OP CITY' },
 			{ direction_id: 1, headsign: 'SEDGWICK AV via FORDHAM RD' }
 		];
-		fixture.stops[0].routes[0].data = { source: 'mta_bus', direction_ids: directionIds };
+		fixture.stops[0].routes[0].directions = directionIds.map((directionId) => ({
+			direction_id: directionId
+		}));
 		if (!hasTrips) {
 			fixture.service.routes['4'] = {
 				trips: [],
@@ -180,7 +178,7 @@ test.each(
 			}
 		});
 		data.replaceCatalog(fixture.catalog);
-		const view = await render(TransitProvider<{ data: CatalogStop }>, {
+		const view = await render(TransitProvider<{ data: DecodedStop }>, {
 			data,
 			component: Button,
 			childProps: { data: fixture.stops[0] }
@@ -224,7 +222,7 @@ test('shows both arrivals when one trip visits the same stop twice', async () =>
 		services: { njt_bus: fixture.service }
 	});
 	try {
-		const view = await render(TransitProvider<{ data: CatalogStop }>, {
+		const view = await render(TransitProvider<{ data: DecodedStop }>, {
 			data,
 			component: Button,
 			childProps: { data: fixture.stops[0] }

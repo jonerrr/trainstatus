@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 
-	import type { CatalogStop, ServiceTrip } from '#lib/client/index.js';
+	import type { DecodedStop, DecodedTrip } from '#lib/data/decode.js';
 	import { compareTransfers, type DepartureOption, type IncomingTrip } from '#lib/data/nearby.js';
 	import { createTransfers } from '#lib/data/transfers.svelte.js';
 	import Option from '#lib/transfers/Option.svelte';
@@ -19,10 +19,10 @@
 		platformEdges = [],
 		open = $bindable(true)
 	}: {
-		stop: CatalogStop;
+		stop: DecodedStop;
 		incoming: IncomingTrip;
 		timeFormat: 'time' | 'countdown';
-		trip?: ServiceTrip;
+		trip?: DecodedTrip;
 		platformEdges?: readonly string[];
 		open?: boolean;
 	} = $props();
@@ -57,7 +57,7 @@
 	}
 </script>
 
-{#if trip?.data.source === 'mta_subway'}
+{#if trip && (trip.consist || trip.consist_cars?.length)}
 	<PlatformExits {guidance} {trip} transfer={selected} />
 {/if}
 {#if transfers.state !== 'failed' && (options.length || transfers.state === 'loading')}
@@ -112,7 +112,7 @@
 			showSource={options.some(
 				(o) =>
 					o.route.short_name === departure.route.short_name &&
-					o.route.data.source !== departure.route.data.source
+					o.route.source !== departure.route.source
 			)}
 		/>
 	</div>

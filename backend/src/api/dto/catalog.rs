@@ -1,14 +1,8 @@
 use crate::geometry::Geom;
-use crate::network::types::route::MtaBusDirection;
-use crate::network::types::route::Route;
-use crate::network::types::route::RouteData;
-use crate::network::types::stop::Borough;
-use crate::network::types::stop::RouteStop;
-use crate::network::types::stop::RouteStopData;
-use crate::network::types::stop::Stop;
-use crate::network::types::stop::StopData;
-use crate::network::types::stop::StopType;
-use crate::network::types::stop::{NearbyStop, NjtBusStopDirection};
+use crate::network::types::{
+    route::{Route, RouteData},
+    stop::{CompassDirection, PlatformEdge, RouteStop, RouteStopData, Stop, StopData, StopType},
+};
 use crate::source::Source;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -18,6 +12,14 @@ pub struct Catalog {
     pub source: Source,
     pub routes: Vec<CatalogRoute>,
     pub stops: Vec<CatalogStop>,
+}
+
+/// Default headsign for one of a route's published direction IDs.
+#[derive(Serialize, ToSchema)]
+pub struct RouteDirection {
+    /// Matches `ServiceTrip.direction` for trips on this route.
+    pub direction_id: i16,
+    pub headsign: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -32,27 +34,30 @@ pub struct CatalogRoute {
     pub color: String,
     #[schema(example = "#FFFFFF")]
     pub text_color: String,
-    pub data: CatalogRouteData,
+    /// Destination headsigns; `direction_id` matches a service trip's `direction`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<RouteDirection>,
+    /// True when the route operates as a shuttle replacement/service.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub is_shuttle: bool,
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct MtaBusCatalogRoute {
-    pub sort_key: i32,
-    pub service_types: Vec<String>,
-    pub borough: Option<Borough>,
-    pub name_prefix: String,
-    pub name_number: i32,
-    pub name_suffix: Option<String>,
-    /// Destination headsigns; `direction_id` matches a service trip's `direction`.
-    pub directions: Vec<MtaBusDirection>,
+pub struct CatalogNearbyStop {
+    pub stop_id: String,
+    pub source: Source,
+    /// Straight-line distance between stop points, rounded to integer meters.
+    pub distance_m: u32,
 }
 
+/// Agency-unique stop metadata that does not map to shared stop capabilities.
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "source", rename_all = "snake_case")]
-pub enum CatalogRouteData {
-    MtaSubway,
-    MtaBus(MtaBusCatalogRoute),
-    NjtBus,
+pub enum StopExt {
+    MtaSubway {
+        north_headsign: String,
+        south_headsign: String,
+    },
 }
 
 #[derive(Serialize, ToSchema)]
@@ -65,33 +70,53 @@ pub struct CatalogStop {
     pub lat: f64,
     /// WGS 84 longitude in degrees.
     pub lon: f64,
-    pub nearby_stops: Vec<NearbyStop>,
-    pub data: StopData,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nearby_stops: Vec<CatalogNearbyStop>,
+    /// Present and `false` only when passengers cannot board at this stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_boardable: Option<bool>,
+    /// Compass sector describing travel direction through the stop, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<CompassDirection>,
+    /// Station complex/group identifier shared across co-located platforms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_edges: Vec<PlatformEdge>,
+    /// Agency-specific stop fields omitted when an agency has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext: Option<StopExt>,
     /// Routes serving this stop, ordered by route ID.
     pub routes: Vec<CatalogStopRoute>,
+}
+
+/// Published direction membership at a stop, with optional destination headsign.
+#[derive(Serialize, ToSchema)]
+pub struct StopRouteDirection {
+    /// Unknown provider direction remains absent rather than becoming direction 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction_id: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headsign: Option<String>,
+}
+
+/// Agency-unique stop-route membership metadata.
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum StopRouteExt {
+    MtaSubway { stop_type: StopType },
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct CatalogStopRoute {
     pub route_id: String,
-    /// Static position of the stop along the route.
-    pub stop_sequence: i16,
-    pub data: CatalogStopRouteData,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum CatalogStopRouteData {
-    MtaSubway {
-        stop_type: StopType,
-    },
-    MtaBus {
-        /// Published route direction IDs serving this stop. Empty means unknown.
-        direction_ids: Vec<i16>,
-    },
-    NjtBus {
-        directions: Vec<NjtBusStopDirection>,
-    },
+    /// Static position of the stop along the route, omitted when unknown or 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<i16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<StopRouteDirection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext: Option<StopRouteExt>,
 }
 
 impl Catalog {
@@ -106,25 +131,27 @@ impl Catalog {
 
 impl From<&Route> for CatalogRoute {
     fn from(route: &Route) -> Self {
+        let (directions, is_shuttle) = match &route.data {
+            RouteData::MtaBus(data) => (
+                data.directions
+                    .iter()
+                    .map(|d| RouteDirection {
+                        direction_id: d.direction_id,
+                        headsign: d.headsign.clone(),
+                    })
+                    .collect(),
+                data.service_types.iter().any(|s| s == "SHUTTLE"),
+            ),
+            RouteData::MtaSubway | RouteData::NjtBus => (Vec::new(), false),
+        };
         Self {
             id: route.id.clone(),
             short_name: route.short_name.clone(),
             long_name: route.long_name.clone(),
             color: route.color.clone(),
             text_color: route.text_color.clone(),
-            data: match &route.data {
-                RouteData::MtaSubway => CatalogRouteData::MtaSubway,
-                RouteData::NjtBus => CatalogRouteData::NjtBus,
-                RouteData::MtaBus(data) => CatalogRouteData::MtaBus(MtaBusCatalogRoute {
-                    sort_key: data.sort_key,
-                    service_types: data.service_types.clone(),
-                    borough: data.borough,
-                    name_prefix: data.name_prefix.clone(),
-                    name_number: data.name_number,
-                    name_suffix: data.name_suffix.clone(),
-                    directions: data.directions.clone(),
-                }),
-            },
+            directions,
+            is_shuttle,
         }
     }
 }
@@ -132,36 +159,85 @@ impl From<&Route> for CatalogRoute {
 impl From<&Stop> for CatalogStop {
     fn from(stop: &Stop) -> Self {
         let (lon, lat) = point(&stop.geom);
+        let (is_boardable, direction, station_group_id, platform_edges, ext) = match &stop.data {
+            StopData::MtaSubway(data) => (
+                None,
+                None,
+                (!data.station_group_id.is_empty()).then(|| data.station_group_id.clone()),
+                data.platform_edges.clone(),
+                Some(StopExt::MtaSubway {
+                    north_headsign: data.north_headsign.clone(),
+                    south_headsign: data.south_headsign.clone(),
+                }),
+            ),
+            StopData::MtaBus(data) => (
+                (!data.is_boardable).then_some(false),
+                (data.direction != CompassDirection::Unknown).then_some(data.direction),
+                None,
+                Vec::new(),
+                None,
+            ),
+            StopData::NjtBus(_) => (None, None, None, Vec::new(), None),
+        };
         Self {
             id: stop.id.clone(),
             name: stop.name.clone(),
             lat,
             lon,
-            nearby_stops: stop.nearby_stops.clone(),
-            data: stop.data.clone(),
+            nearby_stops: stop
+                .nearby_stops
+                .iter()
+                .map(|nearby| CatalogNearbyStop {
+                    stop_id: nearby.stop_id.clone(),
+                    source: nearby.source,
+                    distance_m: nearby.distance_m.max(0.0).round() as u32,
+                })
+                .collect(),
+            is_boardable,
+            direction,
+            station_group_id,
+            platform_edges,
+            ext,
             routes: stop.routes.iter().map(CatalogStopRoute::from).collect(),
         }
     }
 }
 
-// A stop already supplies its ID. Omit that redundant field and the MTA bus
-// shape candidates used only by trajectory resolution.
 impl From<&RouteStop> for CatalogStopRoute {
     fn from(route_stop: &RouteStop) -> Self {
+        let (directions, ext) = match &route_stop.data {
+            RouteStopData::MtaSubway { stop_type } => (
+                Vec::new(),
+                Some(StopRouteExt::MtaSubway {
+                    stop_type: stop_type.clone(),
+                }),
+            ),
+            RouteStopData::MtaBus { direction_ids, .. } => (
+                direction_ids
+                    .iter()
+                    .map(|&id| StopRouteDirection {
+                        direction_id: Some(id),
+                        headsign: None,
+                    })
+                    .collect(),
+                None,
+            ),
+            RouteStopData::NjtBus { directions } => (
+                directions
+                    .iter()
+                    .map(|d| StopRouteDirection {
+                        direction_id: d.direction_id,
+                        headsign: (!d.headsign.is_empty()).then(|| d.headsign.clone()),
+                    })
+                    .collect(),
+                None,
+            ),
+        };
         Self {
             route_id: route_stop.route_id.clone(),
-            stop_sequence: route_stop.stop_sequence,
-            data: match &route_stop.data {
-                RouteStopData::MtaSubway { stop_type } => CatalogStopRouteData::MtaSubway {
-                    stop_type: stop_type.clone(),
-                },
-                RouteStopData::MtaBus { direction_ids, .. } => CatalogStopRouteData::MtaBus {
-                    direction_ids: direction_ids.clone(),
-                },
-                RouteStopData::NjtBus { directions } => CatalogStopRouteData::NjtBus {
-                    directions: directions.clone(),
-                },
-            },
+            stop_sequence: (route_stop.stop_sequence != 0).then_some(route_stop.stop_sequence),
+            directions,
+            ext,
         }
     }
 }

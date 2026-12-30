@@ -1,6 +1,7 @@
 import type { ShapesResponse, Source, Trajectories } from '#lib/client/index.js';
 
 import {
+	decodeShape,
 	decodeTrajectories,
 	type MotionInterval,
 	type RenderUnitTable,
@@ -91,13 +92,31 @@ export function trajectoryResponseFixture(
 		}
 	};
 
+	const coordsE7: number[] = [];
+	let prevLon = 0;
+	let prevLat = 0;
+	for (const [lon, lat] of positions) {
+		const lonE7 = Math.round(lon * 1e7);
+		const latE7 = Math.round(lat * 1e7);
+		coordsE7.push(lonE7 - prevLon, latE7 - prevLat);
+		prevLon = lonE7;
+		prevLat = latE7;
+	}
+	const distancesMm: number[] = [];
+	let prevMm = 0;
+	for (const d of distances) {
+		const mm = Math.max(0, Math.round(d * 1e3));
+		const delta = Math.max(0, mm - prevMm);
+		distancesMm.push(delta);
+		prevMm += delta;
+	}
 	const shapes: ShapesResponse = {
 		source,
 		shapes: tripIds.length
 			? {
 					[shapeKey]: {
-						coords: positions.flat(),
-						distances_m: distances
+						coords_e7: coordsE7,
+						distances_mm: distancesMm
 					}
 				}
 			: {}
@@ -112,10 +131,7 @@ export function trajectoryTableFixture(
 ): RenderUnitTable {
 	const { trajectories, shapes } = trajectoryResponseFixture(end, options);
 	const shapeMap = new Map<string, TrajectoryShape>(
-		Object.entries(shapes.shapes).map(([key, shape]) => [
-			key,
-			{ key, coords: shape.coords, distancesM: shape.distances_m }
-		])
+		Object.entries(shapes.shapes).map(([key, shape]) => [key, decodeShape(key, shape)])
 	);
 	return decodeTrajectories(trajectories, shapeMap);
 }

@@ -10,19 +10,19 @@
 	const { status }: Props = $props();
 
 	const occupancy = $derived.by(() => {
-		const data = status?.data;
-		if (data?.source === 'mta_bus') {
-			if (!data.passengers || !data.capacity) return;
-			const pct = Math.floor((data.passengers / data.capacity) * 100);
+		const occ = status?.occupancy;
+		if (!occ) return;
+		if (occ.kind === 'count') {
+			if (!occ.passengers || !occ.capacity) return;
+			const pct = Math.floor((occ.passengers / occ.capacity) * 100);
 			return {
 				kind: 'count' as const,
-				label: String(data.passengers),
+				label: String(occ.passengers),
 				tone: pct > 80 ? 'full' : pct > 30 ? 'busy' : 'open'
 			};
 		}
-		if (data?.source !== 'njt_bus') return;
 		// Five steps, shortest to tallest. Not-boarding is a slash instead of another step.
-		switch (data.occupancy_status) {
+		switch (occ.status) {
 			case 'Empty':
 				return { kind: 'meter' as const, label: 'Empty', tone: 'open' as const, filled: 0 };
 			case 'ManySeatsAvailable':

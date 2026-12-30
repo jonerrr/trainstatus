@@ -1,11 +1,10 @@
-import type { CatalogRoute, CatalogStop, ServiceTrip } from '#lib/client/index.js';
-import type { Call } from '#lib/data/decode.js';
+import type { Call, DecodedRoute, DecodedStop, DecodedTrip } from '#lib/data/decode.js';
 import { tripDestinationTitle, tripHeadsign } from '#lib/util.svelte.js';
 
 import type { MapTarget } from './interactions';
 
 export interface FeaturePresentation {
-	route?: CatalogRoute;
+	route?: DecodedRoute;
 	title: string;
 	subtitle?: string;
 	detail?: string;
@@ -21,11 +20,11 @@ export function presentFeature(
 		stops = new Map(),
 		at = Date.now()
 	}: {
-		route?: CatalogRoute;
-		stop?: CatalogStop;
-		trip?: ServiceTrip;
+		route?: DecodedRoute;
+		stop?: DecodedStop;
+		trip?: DecodedTrip;
 		calls?: readonly Call[];
-		stops?: ReadonlyMap<string, CatalogStop>;
+		stops?: ReadonlyMap<string, DecodedStop>;
 		at?: number;
 	}
 ): FeaturePresentation {

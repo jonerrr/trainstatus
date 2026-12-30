@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::network::types::stop::Borough;
 
@@ -15,7 +14,7 @@ pub struct Route {
 }
 
 /// Default headsign for one of a bus route's published direction IDs.
-#[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MtaBusDirection {
     /// Matches `TripRun.direction` for trips on this route.
     pub direction_id: i16,

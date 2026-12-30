@@ -1,14 +1,14 @@
-import type { CatalogStop, ServiceTrip, Source } from '#lib/client/index.js';
-import type { Call } from '#lib/data/decode.js';
+import type { Source } from '#lib/client/index.js';
+import type { Call, DecodedStop, DecodedTrip } from '#lib/data/decode.js';
 
 import type { ChartPoint, ChartSeries } from './context.js';
 
 export type ChartInput = {
 	source: Source;
 	routeId: string;
-	trip: ServiceTrip;
+	trip: DecodedTrip;
 	calls: readonly Call[];
-	stops: ReadonlyMap<string, CatalogStop>;
+	stops: ReadonlyMap<string, DecodedStop>;
 };
 
 /** Merge itineraries without changing either one's travel order. Repeated

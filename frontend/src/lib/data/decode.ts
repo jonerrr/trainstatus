@@ -5,9 +5,15 @@ import type {
 	RouteService,
 	Service,
 	ServiceTrip,
-	Source,
-	StopScheduleRelationship
+	Source
 } from '#lib/client/index.js';
+
+export type DecodedRoute = CatalogRoute & { readonly source: Source };
+export type DecodedStop = CatalogStop & { readonly source: Source };
+export type DecodedTrip = Omit<ServiceTrip, 'partition_date'> & {
+	readonly source: Source;
+	readonly partitionDate: string;
+};
 
 /** One stop visit of a trip. Times are epoch milliseconds. */
 export interface Call {
@@ -17,9 +23,6 @@ export interface Call {
 	sequence: number;
 	arrival: number;
 	departure: number;
-	lastSeenAt?: number;
-	stopStatus?: string;
-	scheduleRelationship?: StopScheduleRelationship;
 	platformEdges: readonly string[];
 }
 
@@ -36,7 +39,7 @@ export interface RouteData {
 	fetchedAt: number | null;
 	/** Successful source commit, epoch milliseconds; absent on synthetic or historical data. */
 	sourceUpdatedAt?: number | null;
-	trips: ReadonlyMap<string, ServiceTrip>;
+	trips: ReadonlyMap<string, DecodedTrip>;
 	/** Calls of each trip in visit order. */
 	callsByTrip: ReadonlyMap<string, readonly Call[]>;
 	/** Calls at each stop in arrival order. */
@@ -45,10 +48,10 @@ export interface RouteData {
 
 export interface CatalogData {
 	source: Source;
-	routes: readonly CatalogRoute[];
-	stops: readonly CatalogStop[];
-	routesById: ReadonlyMap<string, CatalogRoute>;
-	stopsById: ReadonlyMap<string, CatalogStop>;
+	routes: readonly DecodedRoute[];
+	stops: readonly DecodedStop[];
+	routesById: ReadonlyMap<string, DecodedRoute>;
+	stopsById: ReadonlyMap<string, DecodedStop>;
 }
 
 /** Future predictions remain visible regardless of age. */
@@ -69,7 +72,13 @@ export function decodeRoute(
 	at: number | undefined = undefined,
 	fetchedAt: number | null = null
 ): RouteData {
-	const { trips, stops, calls } = route;
+	const {
+		trips,
+		partition_dates: partitionDates = [],
+		stops,
+		platform_edges: edgeDict = [],
+		calls
+	} = route;
 	if (calls.call_offsets.length !== trips.length + 1 || calls.call_offsets[0] !== 0) {
 		throw new Error(`Service call_offsets for ${routeId} mismatch trips`);
 	}
@@ -86,18 +95,23 @@ export function decodeRoute(
 		calls.sequence,
 		calls.arrival,
 		...(calls.dwell ? [calls.dwell] : []),
-		...(calls.last_seen_at ? [calls.last_seen_at] : []),
-		...(calls.stop_status ? [calls.stop_status] : []),
-		...(calls.schedule_relationship ? [calls.schedule_relationship] : []),
 		...(calls.platform_edges ? [calls.platform_edges] : [])
 	]) {
 		if (column.length !== length)
 			throw new Error(`Service columns for ${routeId} differ in length`);
 	}
+	const decodedTrips = new Map<string, DecodedTrip>();
 	const callsByTrip = new Map<string, Call[]>();
 	const callsByStop = new Map<string, Call[]>();
 	for (let t = 0; t < trips.length; t++) {
-		const tripId = trips[t].id;
+		const rawTrip = trips[t];
+		index('partition_date', rawTrip.partition_date, partitionDates.length);
+		const trip: DecodedTrip = {
+			...rawTrip,
+			source,
+			partitionDate: partitionDates[rawTrip.partition_date]
+		};
+		decodedTrips.set(trip.id, trip);
 		const start = calls.call_offsets[t];
 		const end = calls.call_offsets[t + 1];
 		const tripCalls: Call[] = [];
@@ -105,28 +119,28 @@ export function decodeRoute(
 			index('stop', calls.stop[i], stops.length);
 			const arrivalSec = calls.base_time + calls.arrival[i];
 			const dwellSec = calls.dwell?.[i] ?? 0;
+			const rawEdges = calls.platform_edges?.[i];
+			const platformEdges = rawEdges
+				? rawEdges.map((edgeIdx) => {
+						index('platform_edge', edgeIdx, edgeDict.length);
+						return edgeDict[edgeIdx];
+					})
+				: [];
 			const call: Call = {
-				tripId,
+				tripId: trip.id,
 				routeId,
 				stopId: stops[calls.stop[i]],
 				sequence: calls.sequence[i],
 				arrival: arrivalSec * 1000,
 				departure: (arrivalSec + dwellSec) * 1000,
-				...(calls.last_seen_at
-					? { lastSeenAt: (calls.base_time + calls.last_seen_at[i]) * 1000 }
-					: {}),
-				...(calls.stop_status ? { stopStatus: calls.stop_status[i] } : {}),
-				...(calls.schedule_relationship
-					? { scheduleRelationship: calls.schedule_relationship[i] }
-					: {}),
-				platformEdges: calls.platform_edges?.[i] ?? []
+				platformEdges
 			};
 			tripCalls.push(call);
 			let atStop = callsByStop.get(call.stopId);
 			if (!atStop) callsByStop.set(call.stopId, (atStop = []));
 			atStop.push(call);
 		}
-		callsByTrip.set(tripId, tripCalls);
+		callsByTrip.set(trip.id, tripCalls);
 	}
 	for (const atStop of callsByStop.values()) atStop.sort((a, b) => a.arrival - b.arrival);
 	return {
@@ -134,7 +148,7 @@ export function decodeRoute(
 		routeId,
 		at,
 		fetchedAt,
-		trips: new Map(trips.map((trip) => [trip.id, trip])),
+		trips: decodedTrips,
 		callsByTrip,
 		callsByStop
 	};
@@ -154,12 +168,14 @@ export function decodeService(body: Service, fetchedAt: number): Map<string, Rou
 }
 
 export function decodeCatalog(body: Catalog): CatalogData {
+	const routes: DecodedRoute[] = body.routes.map((route) => ({ ...route, source: body.source }));
+	const stops: DecodedStop[] = body.stops.map((stop) => ({ ...stop, source: body.source }));
 	return {
 		source: body.source,
-		routes: body.routes,
-		stops: body.stops,
-		routesById: new Map(body.routes.map((route) => [route.id, route])),
-		stopsById: new Map(body.stops.map((stop) => [stop.id, stop]))
+		routes,
+		stops,
+		routesById: new Map(routes.map((route) => [route.id, route])),
+		stopsById: new Map(stops.map((stop) => [stop.id, stop]))
 	};
 }
 

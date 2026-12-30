@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { chartContext, type ChartPoint, type ChartSeries } from '#lib/charts/context.js';
-	import type { CatalogRoute } from '#lib/client/index.js';
+	import type { DecodedRoute } from '#lib/data/decode.js';
 	import { openModal } from '#lib/url-params.svelte.js';
 
 	import { line } from 'd3-shape';
@@ -8,7 +8,7 @@
 	const cake = chartContext();
 
 	interface Props {
-		routes?: CatalogRoute[];
+		routes?: DecodedRoute[];
 		stopPoints?: boolean;
 	}
 
@@ -37,7 +37,7 @@
 	<!-- Draw a path for each train trip -->
 	{#each cake.data as group (`${group.source}:${group.trip.id}`)}
 		{const tripColor = $derived(
-			routes.find((r) => r.id === group.routeId && r.data.source === group.source)?.color
+			routes.find((r) => r.id === group.routeId && r.source === group.source)?.color
 		)}
 
 		{const tripPath = $derived(path(group.points))}

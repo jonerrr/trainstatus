@@ -1,14 +1,14 @@
 <script lang="ts">
 	import { page } from '$app/state';
 
-	import type { CatalogStop } from '#lib/client/index.js';
+	import type { DecodedStop } from '#lib/data/decode.js';
 	import type { DepartureOption } from '#lib/data/nearby.js';
 	import { createTransfers } from '#lib/data/transfers.svelte.js';
 	import Option from '#lib/transfers/Option.svelte';
 	import TransferThread from '#lib/trip/TransferThread.svelte';
 	import { getCurrentTime } from '#lib/url-params.svelte.js';
 
-	let { stop, timeFormat = 'countdown' }: { stop: CatalogStop; timeFormat?: 'time' | 'countdown' } =
+	let { stop, timeFormat = 'countdown' }: { stop: DecodedStop; timeFormat?: 'time' | 'countdown' } =
 		$props();
 	let open = $state(true);
 	const currentTime = getCurrentTime();
@@ -52,7 +52,7 @@
 			showSource={options.some(
 				(o) =>
 					o.route.short_name === departure.route.short_name &&
-					o.route.data.source !== departure.route.data.source
+					o.route.source !== departure.route.source
 			)}
 		/>
 	</div>

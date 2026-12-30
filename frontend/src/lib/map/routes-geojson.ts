@@ -43,8 +43,7 @@ function buildActiveRouteShapesGeoJSON(
 			if (seenShapes.has(shapeKey)) continue;
 			seenShapes.add(shapeKey);
 			const route = catalog.routesById.get(trip.routeId);
-			const shuttle =
-				route?.data.source === 'mta_bus' && route.data.service_types.includes('SHUTTLE');
+			const shuttle = route?.is_shuttle ?? false;
 			features.push({
 				type: 'Feature',
 				id: trip.routeId,

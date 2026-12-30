@@ -101,13 +101,16 @@ async fn catalog_preserves_static_detail_and_validates_with_etag() {
     assert!(stop.get("geom").is_none());
     let route_stop = &stop["routes"][0];
     assert!(route_stop.get("stop_id").is_none());
-    assert_eq!(route_stop["data"]["source"], "mta_subway");
-    assert!(route_stop["data"]["stop_type"].is_string());
+    assert!(route_stop.get("data").is_none());
+    assert_eq!(route_stop["ext"]["source"], "mta_subway");
+    assert!(route_stop["ext"]["stop_type"].is_string());
+    assert!(stop.get("data").is_none());
+    assert_eq!(stop["ext"]["source"], "mta_subway");
     assert!(
-        stops.iter().any(|stop| !stop["data"]["platform_edges"]
-            .as_array()
-            .unwrap()
-            .is_empty()),
+        stops.iter().any(|stop| stop
+            .get("platform_edges")
+            .and_then(Value::as_array)
+            .is_some_and(|edges| !edges.is_empty())),
         "platform edges remain in the catalog"
     );
 
@@ -126,16 +129,18 @@ async fn catalog_preserves_static_detail_and_validates_with_etag() {
 
     let bus: Value = server.get("/catalog/mta_bus").await.json();
     let route = &bus["routes"][0];
-    assert_eq!(route["data"]["source"], "mta_bus");
-    assert!(route["data"].get("shape_ids").is_none());
-    assert!(route["data"]["directions"].is_array());
+    assert!(route.get("data").is_none());
+    assert!(route.get("sort_key").is_none());
+    assert!(route.get("shape_ids").is_none());
+    assert!(route["directions"].is_array());
     let bus_route_stop = bus["stops"]
         .as_array()
         .unwrap()
         .iter()
         .find_map(|stop| stop["routes"].as_array().unwrap().first())
         .unwrap();
-    assert!(bus_route_stop["data"].get("shape_ids").is_none());
+    assert!(bus_route_stop.get("data").is_none());
+    assert!(bus_route_stop.get("ext").is_none());
 }
 
 #[tokio::test]
@@ -189,20 +194,25 @@ async fn live_subway_service_joins_status_and_lists_every_route() {
     );
     let route = &routes["A"];
     assert_eq!(route["trips"][0]["id"], committed.trips[0].id.to_string());
+    let date_idx = route["trips"][0]["partition_date"].as_u64().unwrap() as usize;
     assert_eq!(
-        route["trips"][0]["partition_date"],
+        route["partition_dates"][date_idx],
         committed.trips[0].partition_date.to_string()
     );
-    assert_eq!(
-        route["trips"][0]["status"]["data"],
-        json!({"source": "mta_subway", "assigned": false, "status": "EN_ROUTE"})
-    );
+    assert!(route["trips"][0].get("data").is_none());
+    assert!(route["trips"][0]["status"].get("data").is_none());
+    assert_eq!(route["trips"][0]["status"]["assigned"], false);
+    assert_eq!(route["trips"][0]["status"]["status"], "EN_ROUTE");
     assert_eq!(route["trips"][0]["status"]["stop_id"], "102");
     assert_eq!(route["stops"], json!(["101", "102"]));
     assert_eq!(route["calls"]["call_offsets"], json!([0, 3]));
     assert_eq!(route["calls"]["stop"], json!([0, 1, 0]));
     assert_eq!(route["calls"]["sequence"], json!([0, 1, 2]));
     assert!(route["calls"].get("dwell").is_none());
+    assert!(route["calls"].get("last_seen_at").is_none());
+    assert!(route["calls"].get("stop_status").is_none());
+    assert!(route["calls"].get("schedule_relationship").is_none());
+    assert!(route["calls"].get("platform_edges").is_none());
     let base_time = route["calls"]["base_time"].as_i64().unwrap();
     assert_eq!(
         base_time + route["calls"]["arrival"][2].as_i64().unwrap(),
@@ -279,7 +289,8 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
         json!({
             "updated_at": (at - SignedDuration::from_secs(25)).as_second(),
             "stop_id": "102",
-            "data": {"source": "mta_subway", "assigned": false, "status": "EN_ROUTE"}
+            "assigned": false,
+            "status": "EN_ROUTE"
         })
     );
     let base_time = route["calls"]["base_time"].as_i64().unwrap();
@@ -305,9 +316,11 @@ async fn historical_service_returns_whole_trips_with_historical_sample_status() 
         ))
         .await
         .json();
-    assert_eq!(
-        after_window["routes"]["A"]["trips"][0]["status"],
-        Value::Null
+    assert!(
+        after_window["routes"]["A"]["trips"][0]
+            .get("status")
+            .is_none(),
+        "absent historical status should be omitted"
     );
 }
 
@@ -410,12 +423,16 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
     assert_eq!(body["source"], "mta_subway");
     assert_eq!(body["run_id"], run_id);
     assert_eq!(body["partition_date"], partition_date.to_string());
-    let samples = body["samples"].as_array().unwrap();
-    assert_eq!(samples.len(), 3);
+    let base_time = body["base_time"].as_i64().unwrap();
+    assert_eq!(body["vehicles"], json!(["service-vehicle"]));
+    assert_eq!(body["stops"], json!(["102"]));
+    let cols = &body["samples"];
     assert_eq!(
-        samples
+        cols["observed_at"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|s| s["observed_at"].as_i64().unwrap())
+            .map(|s| base_time + s.as_i64().unwrap())
             .collect::<Vec<_>>(),
         vec![
             base.as_second(),
@@ -423,9 +440,13 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
             base.as_second() + 60
         ]
     );
-    assert_eq!(samples[0]["data"]["source"], "mta_subway");
-    assert!(samples[0]["lat"].as_f64().is_some());
-    assert!(samples[0]["lon"].as_f64().is_some());
+    assert_eq!(cols["vehicle"], json!([0, 0, 0]));
+    assert_eq!(cols["stop"], json!([0, 0, 0]));
+    assert_eq!(cols["assigned"], json!([false, false, false]));
+    assert!(cols["lat"].as_array().unwrap()[0].as_f64().is_some());
+    assert!(cols["lon"].as_array().unwrap()[0].as_f64().is_some());
+    assert!(cols.get("passengers").is_none());
+    assert!(cols.get("occupancy_status").is_none());
 
     let windowed = server
         .get(&format!(
@@ -436,9 +457,16 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
         .await;
     windowed.assert_status_ok();
     let windowed_body: Value = windowed.json();
-    assert_eq!(windowed_body["samples"].as_array().unwrap().len(), 1);
     assert_eq!(
-        windowed_body["samples"][0]["observed_at"],
+        windowed_body["samples"]["observed_at"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        windowed_body["base_time"].as_i64().unwrap()
+            + windowed_body["samples"]["observed_at"][0].as_i64().unwrap(),
         base.as_second() + 30
     );
 
@@ -449,5 +477,8 @@ async fn trip_samples_endpoint_returns_chronological_and_windowed_samples() {
         ))
         .await;
     wrong_partition.assert_status_ok();
-    assert_eq!(wrong_partition.json::<Value>()["samples"], json!([]));
+    assert_eq!(
+        wrong_partition.json::<Value>()["samples"]["observed_at"],
+        json!([])
+    );
 }

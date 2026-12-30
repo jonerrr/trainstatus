@@ -42,13 +42,13 @@ pub struct ConsistCar {
     pub car_type: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct MtaSubwayTripData {
     pub consist: Option<Consist>,
     pub consist_cars: Vec<ConsistCar>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct MtaBusData {
     /// Deviation from the schedule in seconds.
     /// A negative value means the bus is ahead of schedule and a positive value means the bus is behind schedule.
@@ -56,7 +56,7 @@ pub struct MtaBusData {
     pub deviation: Option<i32>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct NjtBusData {
     /// Deviation from the schedule in seconds.
     /// A negative value means the bus is ahead of schedule and a positive value means the bus is behind schedule.
@@ -66,7 +66,7 @@ pub struct NjtBusData {
 }
 
 /// TripRun data changes based on the `Source`
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum TripData {
     MtaBus(MtaBusData),
@@ -180,7 +180,7 @@ impl<'de> Deserialize<'de> for SubwayStopStatus {
 }
 
 /// GTFS-Realtime `StopTimeUpdate.ScheduleRelationship`.
-#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum StopScheduleRelationship {
     #[default]

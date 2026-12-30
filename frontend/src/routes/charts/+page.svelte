@@ -7,7 +7,8 @@
 	import AxisY from '#lib/charts/AxisY.svelte';
 	import { buildChartData, chartXDomain, type ChartInput } from '#lib/charts/data.js';
 	import Lines from '#lib/charts/Lines.svelte';
-	import type { CatalogRoute, Source } from '#lib/client/index.js';
+	import type { Source } from '#lib/client/index.js';
+	import type { DecodedRoute } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import Icon from '#lib/route/Icon.svelte';
 	import Skeleton from '#lib/Skeleton.svelte';
@@ -182,8 +183,8 @@
 			.flatMap((c) => c.value.routes)
 			.sort((a, b) => {
 				// Subway routes come first
-				if (a.data.source === 'mta_subway' && b.data.source !== 'mta_subway') return -1;
-				if (a.data.source !== 'mta_subway' && b.data.source === 'mta_subway') return 1;
+				if (a.source === 'mta_subway' && b.source !== 'mta_subway') return -1;
+				if (a.source !== 'mta_subway' && b.source === 'mta_subway') return 1;
 				// Then sort by short_name
 				return a.short_name.localeCompare(b.short_name);
 			})
@@ -216,7 +217,7 @@
 	);
 
 	// Get display name for a route
-	function getRouteDisplayName(route: CatalogRoute) {
+	function getRouteDisplayName(route: DecodedRoute) {
 		return route.short_name === 'S' ? route.id : route.short_name;
 	}
 
@@ -228,26 +229,26 @@
 	}
 
 	// Handle route selection
-	function selectRoute(selectedRoute: CatalogRoute) {
+	function selectRoute(selectedRoute: DecodedRoute) {
 		if (!isRouteSelected(selectedRoute)) {
-			selected = [...selected, { source: selectedRoute.data.source, id: selectedRoute.id }];
+			selected = [...selected, { source: selectedRoute.source, id: selectedRoute.id }];
 		}
 		isComboboxOpen = false;
 		searchQuery = ''; // Clear search when selection is made
 	}
 
 	// Remove a route from selection
-	function removeRoute(routeToRemove: CatalogRoute) {
+	function removeRoute(routeToRemove: DecodedRoute) {
 		// Don't remove if it's the last route
 		if (selected.length <= 1) return;
 		selected = selected.filter(
-			(key) => key.source !== routeToRemove.data.source || key.id !== routeToRemove.id
+			(key) => key.source !== routeToRemove.source || key.id !== routeToRemove.id
 		);
 	}
 
 	// Check if route is already selected
-	function isRouteSelected(route: CatalogRoute) {
-		return selected.some((key) => key.source === route.data.source && key.id === route.id);
+	function isRouteSelected(route: DecodedRoute) {
+		return selected.some((key) => key.source === route.source && key.id === route.id);
 	}
 
 	// Handle combobox keyboard navigation
@@ -271,7 +272,7 @@
 	}
 
 	// Handle option keyboard navigation
-	function handleOptionKeydown(event: KeyboardEvent, routeOption: CatalogRoute) {
+	function handleOptionKeydown(event: KeyboardEvent, routeOption: DecodedRoute) {
 		if (event.key === 'Enter' || event.key === ' ') {
 			event.preventDefault();
 			selectRoute(routeOption);
@@ -353,7 +354,7 @@
 						{#if selectedRoutesFlat.length === 0}
 							<span>Select routes</span>
 						{:else}
-							{#each selectedRoutesFlat as selectedRoute (`${selectedRoute.data.source}:${selectedRoute.id}`)}
+							{#each selectedRoutesFlat as selectedRoute (`${selectedRoute.source}:${selectedRoute.id}`)}
 								<div
 									class="flex items-center rounded-none border border-border-default bg-surface-2 px-2 py-1"
 								>
@@ -413,7 +414,7 @@
 							{#if filteredRoutes.length === 0}
 								<div class="px-4 py-2 text-muted">No routes found</div>
 							{:else}
-								{#each filteredRoutes as routeOption (`${routeOption.data.source}:${routeOption.id}`)}
+								{#each filteredRoutes as routeOption (`${routeOption.source}:${routeOption.id}`)}
 									<div
 										role="option"
 										tabindex="0"

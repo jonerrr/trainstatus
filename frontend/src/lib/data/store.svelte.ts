@@ -6,7 +6,7 @@ import { on } from 'svelte/events';
 
 import { browser } from '$app/env';
 
-import type { ApiAlert, Catalog, Service, ServiceTrip, Source } from '#lib/client/index.js';
+import type { AlertsResponse, Catalog, Service, Source } from '#lib/client/index.js';
 import { sourceConfig } from '#lib/sources.js';
 
 import { decodeAlerts, type AlertsData } from './alerts.js';
@@ -17,6 +17,7 @@ import {
 	STALE_AFTER_MS,
 	type Call,
 	type CatalogData,
+	type DecodedTrip,
 	type RouteData
 } from './decode.js';
 import { Entry, toError, type Read, type Resource } from './resource.svelte.js';
@@ -44,7 +45,7 @@ export interface TransitDataOptions {
 }
 
 export interface TripRead {
-	trip: ServiceTrip;
+	trip: DecodedTrip;
 	/** Calls in visit order. */
 	calls: readonly Call[];
 	route: RouteData;
@@ -606,10 +607,8 @@ export class TransitData {
 		return this.#load(
 			entry,
 			`/api/v1/alerts/${entry.source}${query}`,
-			entry.at === undefined
-				? { cache: 'no-cache', ...(headers ? { headers } : {}) }
-				: {},
-			(body: ApiAlert[]) => decodeAlerts(body)
+			entry.at === undefined ? { cache: 'no-cache', ...(headers ? { headers } : {}) } : {},
+			(body: AlertsResponse) => decodeAlerts(body)
 		);
 	}
 

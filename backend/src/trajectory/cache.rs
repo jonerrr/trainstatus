@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use moka::future::Cache as AsyncCache;
 use moka::sync::Cache as SyncCache;
@@ -35,6 +36,7 @@ pub struct TrajectoryCache {
     hot: crate::utils::source_snapshot::SourceSnapshot<HotSnapshot>,
     historical: AsyncCache<HistKey, Arc<HotSnapshot>>,
     shape_geom: SyncCache<ShapeKey, Arc<ShapeGeometry>>,
+    encoded_shapes: SyncCache<ShapeKey, Bytes>,
 }
 
 impl TrajectoryCache {
@@ -49,6 +51,10 @@ impl TrajectoryCache {
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
             shape_geom: SyncCache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(48 * 3600))
+                .build(),
+            encoded_shapes: SyncCache::builder()
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(48 * 3600))
                 .build(),
@@ -119,6 +125,22 @@ impl TrajectoryCache {
             shape_key: shape_key.to_owned(),
         };
         self.shape_geom.get(&key)
+    }
+
+    pub fn get_encoded_shape(&self, source: Source, shape_key: &str) -> Option<Bytes> {
+        let key = ShapeKey {
+            source,
+            shape_key: shape_key.to_owned(),
+        };
+        self.encoded_shapes.get(&key)
+    }
+
+    pub fn insert_encoded_shape(&self, source: Source, shape_key: &str, bytes: Bytes) {
+        let key = ShapeKey {
+            source,
+            shape_key: shape_key.to_owned(),
+        };
+        self.encoded_shapes.insert(key, bytes);
     }
 
     pub fn get_shape_geometry(

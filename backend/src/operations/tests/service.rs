@@ -4,8 +4,8 @@ use super::super::{
     types::{
         position::{MtaBusPositionData, PositionData},
         trip::{
-            BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
-            StopScheduleRelationship, StopTimeData, SubwayStopStatus, TripData,
+            BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
+            SubwayStopStatus, TripData,
         },
     },
 };
@@ -170,21 +170,24 @@ fn requested_routes_contain_ordered_visits_status_and_explicit_empty_routes() {
     );
     let route = &body["routes"]["A"];
     assert_eq!(route["trips"][0]["id"], case.linked.id.to_string());
+    assert_eq!(route["trips"][0]["partition_date"], 0);
     assert_eq!(
-        route["trips"][0]["partition_date"],
+        route["partition_dates"][0],
         at(0)
             .to_zoned_datetime(Source::MtaBus.timezone())
             .date()
             .to_string()
     );
     assert_eq!(route["trips"][0]["vehicle_id"], "bus-1");
-    assert_eq!(route["trips"][0]["data"]["deviation"], 90);
+    assert_eq!(route["trips"][0]["deviation"], 90);
+    assert!(route["trips"][0].get("data").is_none());
     assert_eq!(
         route["trips"][0]["status"],
         json!({
             "updated_at": 1_780_000_000 - 15,
             "stop_id": "Y",
-            "data": {"source": "mta_bus", "passengers": 12, "capacity": 60, "status": "approaching"}
+            "status": "approaching",
+            "occupancy": {"kind": "count", "passengers": 12, "capacity": 60}
         })
     );
     assert_eq!(route["stops"], json!(["X", "Y"]));
@@ -345,7 +348,7 @@ async fn historical_route_filter_includes_retired_routes() {
     index.publish_publication(&pub_meta, vec![next_rev], retired);
 
     let ops = Operations::new(
-        History::from_owner(owner),
+        super::super::history::History::from_owner(owner),
         live,
         index,
         crate::api::dto::service::ENCODER,
@@ -364,23 +367,20 @@ async fn historical_route_filter_includes_retired_routes() {
 }
 
 #[test]
-fn calls_omit_zero_dwell_and_emit_frozen_freshness_or_non_scheduled_bus_flags() {
+fn calls_omit_zero_dwell_and_drop_unused_call_columns() {
     let retained = trip("A", "bus-1");
     let mut c0 = call(&retained, 0, "X", 10);
     c0.departure = c0.arrival;
     let mut c1 = call(&retained, 1, "Y", 70);
     c1.departure = c1.arrival;
     c1.updated_at = at(-30);
-    c1.data = StopTimeData::MtaBus(BusStopTimeData {
-        schedule_relationship: StopScheduleRelationship::Skipped,
-    });
     let snapshot = ServiceSnapshot::new(
         Source::MtaBus,
         Some(1_780_000_000),
         Inputs::Historical {
             trips: vec![retained],
             stop_times: vec![c0, c1],
-            positions: vec![],
+            anchors: HashMap::new(),
         },
         ["A".to_owned()],
         crate::api::dto::service::ENCODER,
@@ -390,16 +390,13 @@ fn calls_omit_zero_dwell_and_emit_frozen_freshness_or_non_scheduled_bus_flags() 
     assert_eq!(calls["base_time"], 1_780_000_010);
     assert_eq!(calls["arrival"], json!([0, 60]));
     assert!(calls.get("dwell").is_none());
-    assert_eq!(calls["last_seen_at"], json!([-10, -40]));
-    assert_eq!(
-        calls["schedule_relationship"],
-        json!(["Scheduled", "Skipped"])
-    );
+    assert!(calls.get("last_seen_at").is_none());
+    assert!(calls.get("schedule_relationship").is_none());
     assert!(calls.get("stop_status").is_none());
 }
 
 #[test]
-fn subway_platform_assignments_follow_each_ordered_visit_including_repeated_stops() {
+fn subway_platform_assignments_use_route_dictionary_and_follow_visit_order() {
     let mut train = trip("A", "train-1");
     train.data = TripData::MtaSubway(MtaSubwayTripData {
         consist: None,
@@ -415,7 +412,7 @@ fn subway_platform_assignments_follow_each_ordered_visit_including_repeated_stop
     };
     let visits = vec![
         visit(2, SubwayStopStatus::Departed, vec!["south"]),
-        visit(0, SubwayStopStatus::AtStation, vec!["north", "other"]),
+        visit(0, SubwayStopStatus::AtStation, vec!["north", "south"]),
         visit(1, SubwayStopStatus::EnRoute, vec![]),
     ];
     let snapshot = ServiceSnapshot::new(
@@ -424,25 +421,27 @@ fn subway_platform_assignments_follow_each_ordered_visit_including_repeated_stop
         Inputs::Historical {
             trips: vec![train],
             stop_times: visits,
-            positions: vec![],
+            anchors: HashMap::new(),
         },
         ["A".to_owned(), "empty".to_owned()],
         crate::api::dto::service::ENCODER,
     );
     let (bytes, _) = snapshot.encode(&RouteSelection::All).unwrap();
     let body = decode(&bytes);
+    assert_eq!(
+        body["routes"]["A"]["platform_edges"],
+        json!(["north", "south"])
+    );
     assert_eq!(body["routes"]["A"]["calls"]["sequence"], json!([0, 1, 2]));
     assert_eq!(
         body["routes"]["A"]["calls"]["platform_edges"],
-        json!([["north", "other"], [], ["south"]])
+        json!([[0, 1], [], [1]])
     );
-    assert_eq!(
-        body["routes"]["A"]["calls"]["stop_status"],
-        json!(["AT_STATION", "EN_ROUTE", "DEPARTED"])
+    assert!(body["routes"]["A"]["calls"].get("stop_status").is_none());
+    assert!(body["routes"]["empty"].get("platform_edges").is_none());
+    assert!(
+        body["routes"]["empty"]["calls"]
+            .get("platform_edges")
+            .is_none()
     );
-    assert_eq!(
-        body["routes"]["empty"]["calls"]["platform_edges"],
-        json!([])
-    );
-    assert_eq!(body["routes"]["empty"]["calls"]["stop_status"], json!([]));
 }

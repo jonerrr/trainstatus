@@ -12,19 +12,12 @@
 //! - Calls: CSR `call_offsets`, `base_time`-relative `arrival`, optional `dwell`,
 //!   frozen-visit `last_seen_at`, subway `stop_status` and `platform_edges`, and optional
 //!   bus `schedule_relationship`.
-use super::history::{History, ObservationSample};
 use super::identity::RunId;
-use super::{
-    ingestor::SourceSnapshot,
-    live::LiveSnapshots,
-    types::{
-        position::{
-            MtaBusPositionData, MtaSubwayPositionData, NjtBusPositionData, PositionData,
-            SampleData, VehicleObservation,
-        },
-        trip::{StopVisit, TripRun},
-    },
+use super::types::{
+    position::VehicleObservation,
+    trip::{StopVisit, TripRun},
 };
+use super::{ingestor::SourceSnapshot, live::LiveSnapshots};
 use crate::network::index::NetworkIndex;
 use crate::source::Source;
 use bytes::Bytes;
@@ -81,7 +74,7 @@ enum Inputs {
     Historical {
         trips: Vec<TripRun>,
         stop_times: Vec<StopVisit>,
-        positions: Vec<VehicleObservation>,
+        anchors: HashMap<RunId, super::history::ObservationSample>,
     },
 }
 
@@ -98,12 +91,17 @@ impl Inputs {
             Self::Historical { stop_times, .. } => stop_times,
         }
     }
-    fn positions(&self) -> &[VehicleObservation] {
+    fn statuses(&self) -> StatusSource<'_> {
         match self {
-            Self::Live(snapshot) => &snapshot.positions,
-            Self::Historical { positions, .. } => positions,
+            Self::Live(snapshot) => StatusSource::Live(&snapshot.positions),
+            Self::Historical { anchors, .. } => StatusSource::Historical(anchors),
         }
     }
+}
+
+pub enum StatusSource<'a> {
+    Live(&'a [VehicleObservation]),
+    Historical(&'a HashMap<RunId, super::history::ObservationSample>),
 }
 
 struct RouteEntry {
@@ -117,7 +115,7 @@ pub struct RouteInputs<'a> {
     pub source: Source,
     pub trips: &'a [TripRun],
     pub visits: &'a [StopVisit],
-    pub positions: &'a [VehicleObservation],
+    pub statuses_source: StatusSource<'a>,
     pub trip_indexes: &'a [usize],
     pub call_ranges: &'a HashMap<RunId, Range<usize>>,
     pub ordered_calls: &'a [usize],
@@ -207,15 +205,20 @@ impl ServiceSnapshot {
 
         let mut statuses = HashMap::new();
         let mut vehicle_statuses = HashMap::new();
-        for (index, position) in inputs.positions().iter().enumerate() {
-            match position.trip_id {
-                Some(trip_id) => {
-                    statuses.insert(trip_id, index);
-                }
-                None => {
-                    vehicle_statuses.insert(position.vehicle_id.clone(), index);
+        match inputs.statuses() {
+            StatusSource::Live(positions) => {
+                for (index, position) in positions.iter().enumerate() {
+                    match position.trip_id {
+                        Some(trip_id) => {
+                            statuses.insert(trip_id, index);
+                        }
+                        None => {
+                            vehicle_statuses.insert(position.vehicle_id.clone(), index);
+                        }
+                    }
                 }
             }
+            StatusSource::Historical(_) => {}
         }
 
         Self {
@@ -240,7 +243,7 @@ impl ServiceSnapshot {
             source: self.source,
             trips: self.inputs.trips(),
             visits: self.inputs.stop_times(),
-            positions: self.inputs.positions(),
+            statuses_source: self.inputs.statuses(),
             trip_indexes: &entry.trips,
             call_ranges: &self.call_ranges,
             ordered_calls: &self.ordered_calls,
@@ -289,37 +292,11 @@ impl ServiceSnapshot {
     }
 }
 
-fn observation_from_sample(run_id: RunId, sample: ObservationSample) -> VehicleObservation {
-    VehicleObservation {
-        vehicle_id: sample.vehicle_id,
-        trip_id: Some(run_id),
-        stop_id: sample.stop_id,
-        updated_at: sample.observed_at,
-        data: match sample.data {
-            SampleData::MtaSubway(data) => PositionData::MtaSubway(MtaSubwayPositionData {
-                assigned: data.assigned,
-                status: data.status.map(|status| status.as_str().to_owned()),
-            }),
-            SampleData::MtaBus(data) => PositionData::MtaBus(MtaBusPositionData {
-                bearing: data.bearing,
-                passengers: data.passengers,
-                capacity: data.capacity,
-                status: data.status,
-                phase: data.phase,
-            }),
-            SampleData::NjtBus(data) => PositionData::NjtBus(NjtBusPositionData {
-                occupancy_status: data.occupancy_status,
-            }),
-        },
-        geom: None,
-    }
-}
-
 /// Serves passenger service from the committed live snapshot or retained history.
 #[derive(Clone)]
 pub struct Operations {
     encoder: ServiceEncoder,
-    history: History,
+    history: super::history::History,
     live_snapshots: LiveSnapshots,
     network: NetworkIndex,
     current: Arc<[Mutex<Option<Arc<ServiceSnapshot>>>; Source::ALL.len()]>,
@@ -327,7 +304,7 @@ pub struct Operations {
 
 impl Operations {
     pub fn new(
-        history: History,
+        history: super::history::History,
         live_snapshots: LiveSnapshots,
         network: NetworkIndex,
         encoder: ServiceEncoder,
@@ -410,7 +387,7 @@ impl Operations {
                 Inputs::Historical {
                     trips: vec![],
                     stop_times: vec![],
-                    positions: vec![],
+                    anchors: HashMap::new(),
                 },
                 vec![],
                 self.encoder,
@@ -425,18 +402,13 @@ impl Operations {
                 matches!(selection, RouteSelection::Routes(_)).then_some(route_ids.as_slice()),
             )
             .await?;
-        let positions = retained
-            .anchors
-            .into_iter()
-            .map(|(run_id, sample)| observation_from_sample(run_id, sample))
-            .collect();
         let snapshot = ServiceSnapshot::new(
             source,
             Some(at.as_second()),
             Inputs::Historical {
                 trips: retained.trips,
                 stop_times: retained.stop_times,
-                positions,
+                anchors: retained.anchors,
             },
             route_ids,
             self.encoder,
@@ -454,7 +426,7 @@ impl Operations {
         run_id: RunId,
         partition_date: Date,
         window: Option<(Timestamp, Timestamp)>,
-    ) -> anyhow::Result<Vec<ObservationSample>> {
+    ) -> anyhow::Result<Vec<super::history::ObservationSample>> {
         match window {
             Some((start, end)) => {
                 self.history

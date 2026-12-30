@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { CatalogRoute } from '#lib/client/index.js';
+	import type { DecodedRoute } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import icons from '#lib/icons.js';
 	import { getCurrentTime, openModal } from '#lib/url-params.svelte.js';
@@ -12,7 +12,7 @@
 		height = 16,
 		showAlerts = false
 	}: {
-		route: CatalogRoute;
+		route: DecodedRoute;
 		link: boolean;
 		class?: string;
 		width?: number;
@@ -22,7 +22,7 @@
 	const transit = getTransitData();
 	const currentTime = getCurrentTime();
 	const alertsResource = transit.alerts(() =>
-		showAlerts && route ? { source: route.data.source, at: currentTime.value } : null
+		showAlerts && route ? { source: route.source, at: currentTime.value } : null
 	);
 	const hasAlert = $derived(
 		showAlerts &&
@@ -32,7 +32,7 @@
 	);
 	const size = $derived(Math.max(width, height));
 	const icon = $derived(
-		route?.data.source === 'mta_subway' ? icons.find((item) => item.name === route.id) : undefined
+		route?.source === 'mta_subway' ? icons.find((item) => item.name === route.id) : undefined
 	);
 	const classes = $derived([
 		'inline-flex shrink-0 items-center',
@@ -41,9 +41,7 @@
 		className
 	]);
 	const label = $derived(route?.short_name ?? '');
-	const parts = $derived(
-		route?.data.source === 'mta_bus' ? label.match(/^([A-Za-z]+)(.*)$/) : null
-	);
+	const parts = $derived(route?.source === 'mta_bus' ? label.match(/^([A-Za-z]+)(.*)$/) : null);
 </script>
 
 {#snippet badge()}
@@ -77,7 +75,7 @@
 		type="button"
 		class={[classes, 'focus-visible:outline-2 focus-visible:outline-accent']}
 		aria-label={`Open route ${label}`}
-		onclick={() => openModal({ type: 'route', source: route.data.source, id: route.id })}
+		onclick={() => openModal({ type: 'route', source: route.source, id: route.id })}
 	>
 		{@render badge()}
 	</button>

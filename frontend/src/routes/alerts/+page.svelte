@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { page } from '$app/state';
 
-	import type { CatalogRoute, Source } from '#lib/client/index.js';
+	import type { Source } from '#lib/client/index.js';
+	import type { DecodedRoute } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import List from '#lib/List.svelte';
 	import { routePins } from '#lib/pins.svelte.js';
@@ -15,7 +16,7 @@
 	const sources = $derived(
 		Object.fromEntries(
 			catalogs.map(({ source, value }) => [source, alertRoutes(value)])
-		) as Partial<Record<Source, CatalogRoute[]>>
+		) as Partial<Record<Source, DecodedRoute[]>>
 	);
 </script>
 

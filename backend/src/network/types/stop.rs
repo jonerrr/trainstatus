@@ -23,7 +23,7 @@ pub struct Stop {
     pub routes: Vec<RouteStop>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NearbyStop {
     pub stop_id: String,
     pub source: Source,
@@ -122,7 +122,7 @@ pub struct PlatformEdge {
 }
 
 // TODO: should we use pathAdjusted or normal lat/lng for mtasubway
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MtaSubwayStopData {
     pub gtfs_stop_id: String,
     pub station_group_id: String,
@@ -134,21 +134,21 @@ pub struct MtaSubwayStopData {
     pub south_headsign: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MtaBusStopData {
     pub bearing: Option<f64>,
     pub is_boardable: bool,
     pub direction: CompassDirection,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NjtBusStopData {
     /// Public-facing 5-digit stop code (e.g. "10001"), shown on signs and NJT apps
     pub stop_code: String,
 }
 
 /// Stop data changes based on the `Source`
-#[derive(Serialize, Deserialize, Clone, Debug, ToSchema)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum StopData {
     MtaSubway(MtaSubwayStopData),
@@ -186,7 +186,7 @@ pub enum RouteStopData {
 }
 
 /// Published NJT direction membership and its most common destination at this stop.
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NjtBusStopDirection {
     /// Unknown provider direction remains null rather than becoming direction 0.
     pub direction_id: Option<i16>,
@@ -209,7 +209,7 @@ pub enum StopType {
     Unknown,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, ToSchema)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Borough {
     Brooklyn,

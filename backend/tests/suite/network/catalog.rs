@@ -46,7 +46,7 @@ async fn njt_shared_stop_direction_labels_survive_catalog_restore() {
         .find(|r| r["route_id"] == route_id)
         .unwrap();
     assert_eq!(
-        route["data"]["directions"],
+        route["directions"],
         serde_json::json!([
             { "direction_id": 0, "headsign": "JFK Airport" },
             { "direction_id": 1, "headsign": "PATH Station" },

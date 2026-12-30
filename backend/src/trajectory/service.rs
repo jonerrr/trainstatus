@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use jiff::Timestamp;
 
 use super::{
@@ -125,6 +126,31 @@ impl TrajectoryService {
                 tokio::task::spawn_blocking(move || shape_store::load(&root, source, missing))
                     .await??,
             );
+        }
+        Ok(found)
+    }
+
+    pub async fn encoded_shapes(
+        &self,
+        source: Source,
+        keys: &[String],
+        encode: fn(&TrajectoryShape) -> anyhow::Result<Bytes>,
+    ) -> anyhow::Result<BTreeMap<String, Bytes>> {
+        let mut found = BTreeMap::new();
+        let mut missing = Vec::new();
+        for key in keys {
+            if let Some(bytes) = self.cache.get_encoded_shape(source, key) {
+                found.insert(key.clone(), bytes);
+            } else {
+                missing.push(key.clone());
+            }
+        }
+        if !missing.is_empty() {
+            for (key, shape) in self.shapes(source, &missing).await? {
+                let bytes = encode(&shape)?;
+                self.cache.insert_encoded_shape(source, &key, bytes.clone());
+                found.insert(key, bytes);
+            }
         }
         Ok(found)
     }

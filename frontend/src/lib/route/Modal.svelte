@@ -86,12 +86,7 @@
 			{#if alertsRead.state === 'loading'}
 				<Skeleton lines={1} class="w-24" height="h-7" />
 			{:else if routeAlerts.length && idx < routeAlerts.length}
-				{const alertData = $derived(routeAlerts[idx].data)}
-				{#if alertData.source === 'mta_subway' || alertData.source === 'mta_bus'}
-					{alertData.alert_type}
-				{:else}
-					Alert
-				{/if}
+				{routeAlerts[idx].alert_type || 'Alert'}
 			{:else if alertsRead.state === 'ready'}
 				No alerts
 			{/if}
@@ -125,27 +120,25 @@
 		}}
 	>
 		{#each routeAlerts as alert (alert.id)}
-			{const header = $derived(alert.translations.find((t) => t.section === 'header'))}
-			{const description = $derived(alert.translations.find((t) => t.section === 'description'))}
 			<article
 				{@attach observeAlert(alert)}
 				class="alert flex max-h-[65dvh] w-full shrink-0 snap-start snap-always flex-col items-center justify-between gap-1"
 			>
 				<div class="max-h-[65dvh] overflow-auto bg-canvas px-3 py-2">
-					{#if header}
+					{#if alert.header}
 						<div
 							class="mb-3 text-base leading-snug font-semibold text-primary"
 							role="heading"
 							aria-level="2"
 						>
 							<!-- eslint-disable-next-line svelte/no-at-html-tags -- Alert feed markup is intentionally rendered with our static subway icons. -->
-							{@html header.text}
+							{@html alert.header.text}
 						</div>
 					{/if}
-					{#if description}
+					{#if alert.description}
 						<div class="text-sm leading-relaxed text-secondary">
 							<!-- eslint-disable-next-line svelte/no-at-html-tags -- Alert feed markup is intentionally rendered with our static subway icons. -->
-							{@html description.text}
+							{@html alert.description.text}
 						</div>
 					{/if}
 				</div>

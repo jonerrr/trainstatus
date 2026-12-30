@@ -191,8 +191,8 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
     full.assert_header("cache-control", "public, max-age=31536000, immutable");
     let body: ShapesResponse = full.json();
     let shape = body.shapes.get(&shape_key).expect("shape present");
-    assert_eq!(shape.coords.len(), 6);
-    assert_eq!(shape.distances_m.len(), 3);
+    assert_eq!(shape.coords_e7.len(), 6);
+    assert_eq!(shape.distances_mm.len(), 3);
 
     server
         .get("/api/v1/shapes/mta_bus?keys=missing")

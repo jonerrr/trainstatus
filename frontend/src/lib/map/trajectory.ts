@@ -1,4 +1,4 @@
-import type { Source, Trajectories } from '#lib/client/index.js';
+import type { EncodedShape, Source, Trajectories } from '#lib/client/index.js';
 
 export interface MotionInterval {
 	t0: number;
@@ -51,6 +51,32 @@ function assertIndex(name: string, value: number, length: number) {
 	if (!Number.isInteger(value) || value < 0 || value >= length) {
 		throw new Error(`Trajectory ${name} index ${value} is out of bounds`);
 	}
+}
+
+export function decodeShape(key: string, encoded: EncodedShape): TrajectoryShape {
+	const { coords_e7: rawCoords, distances_mm: rawDistances } = encoded;
+	if (!Array.isArray(rawCoords) || rawCoords.length % 2 !== 0) {
+		throw new Error(`Malformed shape coords_e7 for ${key}`);
+	}
+	if (!Array.isArray(rawDistances) || rawDistances.length * 2 !== rawCoords.length) {
+		throw new Error(`Shape distances_mm length mismatch for ${key}`);
+	}
+	const coords: number[] = new Array(rawCoords.length);
+	let lon = 0;
+	let lat = 0;
+	for (let i = 0; i < rawCoords.length; i += 2) {
+		lon += rawCoords[i];
+		lat += rawCoords[i + 1];
+		coords[i] = lon / 1e7;
+		coords[i + 1] = lat / 1e7;
+	}
+	const distancesM: number[] = new Array(rawDistances.length);
+	let mm = 0;
+	for (let i = 0; i < rawDistances.length; i++) {
+		mm += rawDistances[i];
+		distancesM[i] = mm / 1e3;
+	}
+	return { key, coords, distancesM };
 }
 
 export function decodeTrajectories(

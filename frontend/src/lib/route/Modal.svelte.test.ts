@@ -28,19 +28,18 @@ test('alert timestamps use the historical clock for countdown and same-day displ
 	const catalog = chartFixture('mta_bus').catalog;
 	const alert: ApiAlert = {
 		id: 'historical',
-		original_id: 'historical',
-		data: { source: 'mta_bus', alert_type: 'Alert', display_before_active: 0 },
-		created_at: now / 1000 - 3600,
+		alert_type: 'Alert',
 		updated_at: now / 1000 - 3600,
-		start_time: now / 1000 - 3600,
 		entities: [{ route_id: catalog.routes[0].id, sort_order: 0 }],
-		translations: [{ section: 'header', format: 'html', language: 'en', text: 'Historical alert' }]
+		header: { html: true, text: 'Historical alert' }
 	};
 	const data = new TransitData({
 		sources: ['mta_bus'],
 		fetcher: (async (input) =>
 			new Response(
-				JSON.stringify(String(input).includes('/alerts/') ? [alert] : catalog)
+				JSON.stringify(
+					String(input).includes('/alerts/') ? { source: 'mta_bus', alerts: [alert] } : catalog
+				)
 			)) as typeof fetch
 	});
 	try {
@@ -108,20 +107,13 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	});
 	const alert = (id: string): ApiAlert => ({
 		id,
-		original_id: id,
-		data: { source: 'mta_bus', alert_type: id, display_before_active: 0 },
-		created_at: 0,
+		alert_type: id,
 		updated_at: 100,
-		start_time: 0,
 		entities: [{ route_id: 'A', sort_order: 0 }],
-		translations: [
-			{
-				section: 'header',
-				format: 'html',
-				language: 'en',
-				text: `<a href="https://example.com">${id} text</a>`
-			}
-		]
+		header: {
+			html: true,
+			text: `<a href="https://example.com">${id} text</a>`
+		}
 	});
 	const view = await render(TransitProvider<ComponentProps<typeof Modal>>, {
 		props: {
@@ -131,7 +123,9 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 		}
 	});
 	await expect.poll(() => responses.length).toBe(1);
-	responses[0](new Response(JSON.stringify([alert('first'), alert('second')])));
+	responses[0](
+		new Response(JSON.stringify({ source: 'mta_bus', alerts: [alert('first'), alert('second')] }))
+	);
 	await expect.poll(() => view.container.querySelectorAll('.alert').length).toBe(2);
 	const cards = Array.from(view.container.querySelectorAll('.alert'));
 	await expect.poll(() => observers.flatMap((observer) => [...observer.targets])).toEqual(cards);
@@ -141,15 +135,15 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	await expect.element(view.getByRole('button', { name: 'Next alert' })).toBeDisabled();
 	data.retry();
 	await expect.poll(() => responses.length).toBe(2);
-	responses[1](new Response(JSON.stringify([alert('replacement')])));
+	responses[1](new Response(JSON.stringify({ source: 'mta_bus', alerts: [alert('replacement')] })));
 	await expect.element(view.getByText('replacement', { exact: true })).toBeVisible();
 	expect(view.container.querySelector('a')?.hasAttribute('href')).toBe(false);
 
 	data.retry();
 	await expect.poll(() => responses.length).toBe(3);
 	const refreshed = alert('replacement');
-	refreshed.translations[0].text = '<a href="https://example.com/new">refreshed text</a>';
-	responses[2](new Response(JSON.stringify([refreshed])));
+	refreshed.header = { html: true, text: '<a href="https://example.com/new">refreshed text</a>' };
+	responses[2](new Response(JSON.stringify({ source: 'mta_bus', alerts: [refreshed] })));
 	await expect.element(view.getByText('refreshed text', { exact: true })).toBeVisible();
 	expect(view.container.querySelector('a')?.hasAttribute('href')).toBe(false);
 	data.retry();
@@ -159,7 +153,7 @@ test('asynchronously loaded and replaced alert cards are observed and update nav
 	await expect.element(view.getByText('refreshed text', { exact: true })).toBeVisible();
 	data.retry();
 	await expect.poll(() => responses.length).toBe(5);
-	responses[4](new Response('[]'));
+	responses[4](new Response(JSON.stringify({ source: 'mta_bus', alerts: [] })));
 	await expect.element(view.getByText('No alerts', { exact: true })).toBeVisible();
 	expect(view.container.querySelectorAll('.alert')).toHaveLength(0);
 	await view.unmount();

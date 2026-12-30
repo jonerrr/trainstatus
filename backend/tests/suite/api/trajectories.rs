@@ -78,9 +78,8 @@ async fn assert_trajectory(source: Source, expected_units: usize) {
     shapes_resp.assert_header("cache-control", "public, max-age=31536000, immutable");
     let shapes: ShapesResponse = shapes_resp.json();
     let shape = shapes.shapes.get(shape_key).expect("referenced shape");
-    assert!(shape.coords.len() >= 4 && shape.coords.len().is_multiple_of(2));
-    assert_eq!(shape.distances_m.len() * 2, shape.coords.len());
-    assert!(shape.coords.iter().all(|v| v.is_finite()));
+    assert!(shape.coords_e7.len() >= 4 && shape.coords_e7.len().is_multiple_of(2));
+    assert_eq!(shape.distances_mm.len() * 2, shape.coords_e7.len());
 
     // Exercise the live transport path using the computed render generation.
     let hot = trajectories
@@ -113,8 +112,8 @@ async fn assert_trajectory(source: Source, expected_units: usize) {
     response.assert_status_ok();
     response.assert_header("cache-control", "public, max-age=31536000, immutable");
     let restored: ShapesResponse = response.json();
-    assert_eq!(restored.shapes[shape_key].coords, shape.coords);
-    assert_eq!(restored.shapes[shape_key].distances_m, shape.distances_m);
+    assert_eq!(restored.shapes[shape_key].coords_e7, shape.coords_e7);
+    assert_eq!(restored.shapes[shape_key].distances_mm, shape.distances_mm);
 }
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { chartFixture } from './charts/fixtures';
-import type { CatalogRoute, CatalogStopRoute, MtaBusDirection } from './client';
+import type { CatalogStopRoute, RouteDirection } from './client';
+import type { DecodedRoute } from './data/decode';
 import {
 	busHeadsign,
 	calculateStopHeight,
@@ -63,7 +64,7 @@ describe('mainRouteStops', () => {
 	const routes: CatalogStopRoute[] = ['6', '6X', '7', '7X', 'FX'].map((routeId) => ({
 		route_id: routeId,
 		stop_sequence: 1,
-		data: { source: 'mta_subway', stop_type: 'full_time' }
+		ext: { source: 'mta_subway', stop_type: 'full_time' }
 	}));
 
 	it('shows only express variants with actual trips, then hides them when service clears', () => {
@@ -75,7 +76,7 @@ describe('mainRouteStops', () => {
 });
 
 it('reserves subway row gaps once per displayed direction, excluding inactive express routes', () => {
-	const stop = chartFixture('mta_subway').catalog.stops[0];
+	const stop = chartFixture('mta_subway').stops[0];
 	const first = calculateStopHeight(stop);
 	stop.routes.push({ ...stop.routes[0], route_id: '5' });
 	expect(calculateStopHeight(stop) - first).toBe(28);
@@ -83,23 +84,15 @@ it('reserves subway row gaps once per displayed direction, excluding inactive ex
 	expect(calculateStopHeight(stop) - first).toBe(28);
 });
 
-function busRoute(directions: MtaBusDirection[]): CatalogRoute {
+function busRoute(directions: RouteDirection[]): DecodedRoute {
 	return {
 		id: 'B1',
+		source: 'mta_bus',
 		short_name: 'B1',
 		long_name: 'Manhattan Beach Kingsboro CC - Bay Ridge 4 Av',
 		color: '#00AEEF',
 		text_color: '#FFFFFF',
-		data: {
-			source: 'mta_bus',
-			sort_key: 0,
-			service_types: ['LOCAL'],
-			borough: 'brooklyn',
-			name_prefix: 'B',
-			name_number: 1,
-			name_suffix: null,
-			directions
-		}
+		directions
 	};
 }
 
@@ -126,7 +119,7 @@ describe('busHeadsign', () => {
 	it('returns undefined for a missing route or a non-bus route', () => {
 		expect(busHeadsign(undefined, 0)).toBeUndefined();
 		expect(
-			busHeadsign({ id: '1', data: { source: 'mta_subway' } } as unknown as CatalogRoute, 0)
+			busHeadsign({ id: '1', source: 'mta_subway' } as unknown as DecodedRoute, 0)
 		).toBeUndefined();
 	});
 });

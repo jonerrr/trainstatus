@@ -193,10 +193,8 @@ for (const [width, height] of [
 		fixture.stops[2].name = 'Jamaica Center–Parsons/Archer';
 
 		const stop = fixture.stops[0];
-		if (trip.data.source !== 'mta_subway' || stop.data.source !== 'mta_subway')
-			throw new Error('Expected subway');
-		trip.data.consist = { car_count: 10, car_length_feet: 51 };
-		stop.data.platform_edges = [
+		trip.consist = { car_count: 10, car_length_feet: 51 };
+		stop.platform_edges = [
 			{
 				id: 'platform',
 				length_ft: 600,
@@ -220,17 +218,19 @@ for (const [width, height] of [
 				}))
 			}
 		];
+		fixture.service.routes['4'].platform_edges = ['platform'];
 		fixture.service.routes['4'].calls.platform_edges = fixture.service.routes['4'].calls.stop.map(
-			() => ['platform']
+			() => [0]
 		);
 		for (let i = 0; i < 6; i++) {
 			const id = `X${i}`;
 			fixture.catalog.routes.push({ ...fixture.route, id, short_name: id });
 			stop.routes.push({ ...stop.routes[0], route_id: id });
 			fixture.service.routes[id] = {
+				partition_dates: ['2026-10-05'],
 				trips: [
-					{ ...trip, id: `${id}-early` },
-					{ ...trip, id: `${id}-later` }
+					{ ...fixture.service.routes['4'].trips[0], id: `${id}-early` },
+					{ ...fixture.service.routes['4'].trips[0], id: `${id}-later` }
 				],
 				stops: [stop.id],
 				calls: {

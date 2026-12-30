@@ -2,7 +2,8 @@
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 
-	import type { CatalogStop, Source } from '#lib/client/index.js';
+	import type { Source } from '#lib/client/index.js';
+	import type { DecodedStop } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import List from '#lib/List.svelte';
 	import { stopPins } from '#lib/pins.svelte.js';
@@ -28,7 +29,7 @@
 	const catalogs = $derived(catalogResources.current.filter((r) => r.state === 'ready'));
 	const allStops = $derived(
 		Object.fromEntries(catalogs.map(({ source, value }) => [source, value.stops])) as Partial<
-			Record<Source, readonly CatalogStop[]>
+			Record<Source, readonly DecodedStop[]>
 		>
 	);
 
@@ -42,7 +43,7 @@
 		}
 	});
 
-	function matchingStops(term: string): readonly CatalogStop[] | undefined {
+	function matchingStops(term: string): readonly DecodedStop[] | undefined {
 		const catalog = catalogs.find((c) => c.source === selectedSource.current)?.value;
 		if (!catalog || term === '') return undefined;
 
@@ -56,14 +57,14 @@
 				const r = s.routes.find((r) => r.route_id === route.id);
 				if (
 					r &&
-					(r.data.source !== 'mta_subway' ||
-						['full_time', 'part_time', 'rush_hour'].includes(r.data.stop_type))
+					(r.ext?.source !== 'mta_subway' ||
+						['full_time', 'part_time', 'rush_hour'].includes(r.ext.stop_type))
 				) {
-					sequences.set(s.id, r.stop_sequence);
+					sequences.set(s.id, r.stop_sequence ?? 0);
 				}
 			}
 			const stops = catalog.stops.filter((s) => sequences.has(s.id));
-			return route.data.source === 'mta_subway'
+			return route.source === 'mta_subway'
 				? stops.sort((a, b) => sequences.get(a.id)! - sequences.get(b.id)!)
 				: stops;
 		}
@@ -79,7 +80,7 @@
 	const visibleStops = $derived.by(() => {
 		const matches = matchingStops(searchInput.current);
 		return (matches ? { ...allStops, [selectedSource.current]: matches } : allStops) as Partial<
-			Record<Source, CatalogStop[]>
+			Record<Source, DecodedStop[]>
 		>;
 	});
 	// $inspect(visibleStops);

@@ -3,6 +3,7 @@ import { expect, test } from 'vitest';
 import vectors from '../../../../backend/tests/fixtures/trajectory/motion-vectors.json';
 import {
 	buildActiveVehiclesAtTime,
+	decodeShape,
 	decodeTrajectories,
 	evaluateMotion,
 	positionAtDistance,
@@ -79,6 +80,17 @@ test('lookup handles repeated coordinates and zero-length geometry edges in back
 	expect(positionAtDistance(shape, 35)).toEqual([0, 0.5]);
 	expect(positionAtDistance(shape, -1)).toEqual([0, 0]);
 	expect(positionAtDistance(shape, 50)).toEqual([0, 1]);
+});
+
+test('decodeShape decodes delta-quantized coords_e7 and distances_mm and validates lengths', () => {
+	const shape = decodeShape('s1', {
+		coords_e7: [-740_000_000, 400_000_000, 10_000_000, 0, 0, 10_000_000],
+		distances_mm: [0, 50_000, 50_000]
+	});
+	expect(shape.coords).toEqual([-74, 40, -73, 40, -73, 41]);
+	expect(shape.distancesM).toEqual([0, 50, 100]);
+	expect(() => decodeShape('bad', { coords_e7: [1, 2, 3], distances_mm: [0] })).toThrow();
+	expect(() => decodeShape('bad', { coords_e7: [1, 2], distances_mm: [0, 1] })).toThrow();
 });
 
 test('backend and browser share numerical vectors including joins and holds', () => {

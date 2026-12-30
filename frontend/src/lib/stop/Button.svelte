@@ -1,7 +1,6 @@
 <script lang="ts">
-	import type { CatalogStop } from '#lib/client/index.js';
 	import { stopArrivals, type StopArrival } from '#lib/data/arrivals.js';
-	import { upcomingCalls } from '#lib/data/decode.js';
+	import { upcomingCalls, type DecodedStop } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import Icon from '#lib/route/Icon.svelte';
 	import BusArrow from '#lib/stop/BusArrow.svelte';
@@ -12,12 +11,12 @@
 	const transit = getTransitData();
 
 	interface Props {
-		data: CatalogStop;
+		data: DecodedStop;
 	}
 
 	let { data: stop }: Props = $props();
 
-	const source = $derived(stop.data.source);
+	const source = $derived(stop.source);
 	const catalog = $derived(transit.peekCatalog(source));
 	const arrivalsResource = transit.stopArrivals(() => ({
 		source,
@@ -76,7 +75,7 @@
 	{/if}
 {/snippet}
 
-{#if stop.data.source === 'mta_subway'}
+{#if stop.ext?.source === 'mta_subway'}
 	<div class="grid w-full grid-cols-1 gap-1">
 		<div class="flex items-center gap-1">
 			{#each headerRoutes as route (route.id)}
@@ -90,7 +89,7 @@
 		<div class="grid grid-cols-2 gap-8">
 			{#each directions as { direction, routes } (direction)}
 				{const headsign = $derived(
-					direction === 1 ? stop.data.north_headsign : stop.data.south_headsign
+					direction === 1 ? stop.ext.north_headsign : stop.ext.south_headsign
 				)}
 				<div class="mt-auto flex flex-col">
 					<div class="table-cell max-w-[85%] text-left font-semibold">
@@ -116,9 +115,9 @@
 {:else}
 	<div class="flex flex-col text-white">
 		<div class="flex items-center">
-			{#if stop.data.source === 'mta_bus'}
+			{#if stop.direction}
 				<div>
-					<BusArrow direction={stop.data.direction} />
+					<BusArrow direction={stop.direction} />
 				</div>
 			{/if}
 			<div class="text-left text-lg font-medium">
@@ -133,12 +132,7 @@
 					predictions.arrivals.filter((call) => call.routeId === routeStop.route_id)
 				)}
 				{const next = $derived(calls[0])}
-				{const labelCount =
-					routeStop.data.source === 'mta_bus'
-						? Math.max(1, routeStop.data.direction_ids.length)
-						: routeStop.data.source === 'njt_bus'
-							? Math.max(1, routeStop.data.directions.length)
-							: 1}
+				{const labelCount = Math.max(1, routeStop.directions?.length ?? 0)}
 				{const times = $derived(
 					calls.filter((call) => call.trip.direction === next?.trip.direction)
 				)}
@@ -157,14 +151,16 @@
 										: undefined,
 									catalog?.stopsById
 								)}
-							{:else if routeStop.data.source === 'mta_bus'}
-								{#each routeStop.data.direction_ids as direction (direction)}
-									<div>{busHeadsign(route, direction)}</div>
+							{:else if routeStop.directions?.length}
+								{#each routeStop.directions as direction (direction.direction_id)}
+									<div>
+										{direction.headsign ||
+											(direction.direction_id != null
+												? busHeadsign(route, direction.direction_id)
+												: undefined) ||
+											(source === 'njt_bus' ? route?.long_name : '')}
+									</div>
 								{/each}
-							{:else if routeStop.data.source === 'njt_bus'}
-								{#each routeStop.data.directions as direction (direction.direction_id)}<div>
-										{direction.headsign || route?.long_name}
-									</div>{/each}
 							{/if}
 						</div>
 						<div class="flex gap-2 pr-1">

@@ -395,7 +395,7 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
             .get_all(source, None)
             .await?
             .into_iter()
-            .map(|alert| alert.original_id.clone())
+            .map(|alert| alert.id.to_hex())
             .collect();
         ids.sort();
         current_alert_ids.insert(source.as_str().to_owned(), ids);
@@ -478,9 +478,24 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
                 selected["vehicle_id"].as_str() == Some(&expect.vehicle_id),
                 "{source} service vehicle"
             );
+            let trip_data = &expect.provider_data;
+            let expected_deviation = trip_data.get("deviation").filter(|v| !v.is_null());
             anyhow::ensure!(
-                selected["data"] == expect.provider_data,
-                "{source} service provider payload"
+                selected.get("deviation") == expected_deviation,
+                "{source} service deviation"
+            );
+            let expected_headsign = trip_data
+                .get("headsign")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            anyhow::ensure!(
+                selected.get("headsign").and_then(Value::as_str) == expected_headsign,
+                "{source} service headsign"
+            );
+            let expected_consist = trip_data.get("consist").filter(|v| !v.is_null());
+            anyhow::ensure!(
+                selected.get("consist") == expected_consist,
+                "{source} service consist"
             );
             let route = &service["routes"][&expect.route_id];
             let dictionary = route["stops"]
@@ -570,20 +585,24 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
             if historical {
                 request = request.query(&[("at", expect.alert_query_at_unix)]);
             }
-            let alerts: Value = request.send().await?.error_for_status()?.json().await?;
-            let rows = alerts.as_array().context("alerts array")?;
+            let alerts_body: Value = request.send().await?.error_for_status()?.json().await?;
+            anyhow::ensure!(
+                alerts_body["source"].as_str() == Some(slug),
+                "{source} alerts envelope source"
+            );
+            let rows = alerts_body["alerts"].as_array().context("alerts array")?;
+            let expected_alert_id = expect.alert_payload["id"]
+                .as_str()
+                .context("expected alert id")?;
             // Current membership is a provider publication, not an assertion that an old
             // declared period remains active today. Compare with the owner's current read.
             if historical {
-                anyhow::ensure!(
-                    rows.iter()
-                        .any(|row| row["original_id"].as_str() == Some(&expect.alert_entity_id)),
-                    "{source} historical alert at declared period/observed presence"
-                );
                 let selected = rows
                     .iter()
-                    .find(|row| row["original_id"].as_str() == Some(&expect.alert_entity_id))
-                    .context("selected historical alert")?;
+                    .find(|row| row["id"].as_str() == Some(expected_alert_id))
+                    .with_context(|| {
+                        format!("{source} historical alert at declared period/observed presence")
+                    })?;
                 anyhow::ensure!(
                     selected == &expect.alert_payload,
                     "{source} retained alert text, entities, periods and provider payload"
@@ -594,12 +613,7 @@ async fn run_http(root: &Path) -> anyhow::Result<()> {
                     .context("current alert membership")?;
                 let mut actual: Vec<String> = rows
                     .iter()
-                    .map(|row| {
-                        row["original_id"]
-                            .as_str()
-                            .context("alert original_id")
-                            .map(str::to_owned)
-                    })
+                    .map(|row| row["id"].as_str().context("alert id").map(str::to_owned))
                     .collect::<anyhow::Result<_>>()?;
                 actual.sort();
                 anyhow::ensure!(&actual == expected, "{source} current alert membership");
@@ -652,10 +666,9 @@ async fn verify_trajectory_contract(
                     .get(key)
                     .with_context(|| format!("{source} missing shape {key}"))?;
                 anyhow::ensure!(
-                    shape.coords.len() >= 4
-                        && shape.coords.len().is_multiple_of(2)
-                        && shape.distances_m.len() * 2 == shape.coords.len()
-                        && shape.coords.iter().all(|v| v.is_finite()),
+                    shape.coords_e7.len() >= 4
+                        && shape.coords_e7.len().is_multiple_of(2)
+                        && shape.distances_mm.len() * 2 == shape.coords_e7.len(),
                     "{source} valid shape geometry for {key}"
                 );
             }

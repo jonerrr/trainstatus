@@ -21,9 +21,10 @@ test('shows three same-direction subway connections without expanding the transf
 		f.catalog.routes.push({ ...f.route, id, short_name: id });
 		f.stops[0].routes.push({ ...f.stops[0].routes[0], route_id: id });
 		f.service.routes[id] = {
+			partition_dates: ['2026-10-05'],
 			trips: [
-				{ ...f.trips[0], id: `${id}-north`, direction: 1 },
-				{ ...f.trips[0], id: `${id}-south`, direction: 3 }
+				{ ...f.service.routes['4'].trips[0], id: `${id}-north`, direction: 1 },
+				{ ...f.service.routes['4'].trips[0], id: `${id}-south`, direction: 3 }
 			],
 			stops: ['a'],
 			calls: {
@@ -119,9 +120,10 @@ test('repeated stop visits select one pinned preview with their own arrival time
 	fixture.catalog.routes.push({ ...fixture.route, id: 'X', short_name: 'X' });
 	fixture.stops[0].routes.push({ ...fixture.stops[0].routes[0], route_id: 'X' });
 	fixture.service.routes.X = {
+		partition_dates: ['2026-10-05'],
 		trips: [
-			{ ...fixture.trips[0], id: 'early' },
-			{ ...fixture.trips[0], id: 'late' }
+			{ ...fixture.service.routes['4'].trips[0], id: 'early' },
+			{ ...fixture.service.routes['4'].trips[0], id: 'late' }
 		],
 		stops: ['a'],
 		calls: {
@@ -175,8 +177,6 @@ function exitFixture() {
 	const fixture = chartFixture('mta_subway', 0, [['a', 'b', 'a']]);
 	const stop = fixture.stops[0];
 	const trip = fixture.trips[0];
-	if (stop.data.source !== 'mta_subway' || trip.data.source !== 'mta_subway')
-		throw new Error('Expected subway');
 	fixture.catalog.routes.push({ ...fixture.route, id: 'X', short_name: 'X' });
 	stop.routes.push({ ...stop.routes[0], route_id: 'X' });
 	fixture.service.routes.X = {
@@ -184,8 +184,8 @@ function exitFixture() {
 		stops: [],
 		calls: { call_offsets: [0], base_time: 0, stop: [], sequence: [], arrival: [] }
 	};
-	trip.data.consist = { car_count: 8, car_length_feet: 60 };
-	stop.data.platform_edges = [0, 120].map((positionFt, i) => ({
+	trip.consist = { car_count: 8, car_length_feet: 60 };
+	stop.platform_edges = [0, 120].map((positionFt, i) => ({
 		id: `edge-${i}`,
 		length_ft: 600,
 		car_markers: [
@@ -214,9 +214,10 @@ function exitFixture() {
 			}
 		]
 	}));
-	const calls = fixture.service.routes['4'].calls;
-	calls.platform_edges = calls.sequence.map((sequence) =>
-		sequence === 0 ? ['edge-0'] : sequence === 2 ? ['edge-1'] : []
+	const route4 = fixture.service.routes['4'];
+	route4.platform_edges = ['edge-0', 'edge-1'];
+	route4.calls.platform_edges = route4.calls.sequence.map((sequence) =>
+		sequence === 0 ? [0] : sequence === 2 ? [1] : []
 	);
 	return fixture;
 }
@@ -290,18 +291,19 @@ test('transfer car nodes preview matching access points while rows navigate, and
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	const f = exitFixture();
 	const stop = f.stops[0];
-	if (stop.data.source !== 'mta_subway') throw new Error('Expected subway');
-	stop.data.platform_edges[0].egress_points[0].transfer_paths = [
+	stop.platform_edges![0].egress_points[0].transfer_paths = [
 		{ to_platform_edge: 'destination-edge', accessible: false }
 	];
-	stop.data.platform_edges.push({
+	stop.platform_edges!.push({
 		id: 'destination-edge',
 		length_ft: 600,
 		car_markers: [],
 		egress_points: []
 	});
 	f.service.routes.X = {
-		trips: [{ ...f.trips[0], id: 'connecting-trip' }],
+		partition_dates: ['2026-10-05'],
+		platform_edges: ['destination-edge'],
+		trips: [{ ...f.service.routes['4'].trips[0], id: 'connecting-trip' }],
 		stops: ['a'],
 		calls: {
 			call_offsets: [0, 1],
@@ -309,14 +311,14 @@ test('transfer car nodes preview matching access points while rows navigate, and
 			stop: [0],
 			sequence: [0],
 			arrival: [chartNow / 1000 + 300],
-			platform_edges: [['destination-edge']]
+			platform_edges: [[0]]
 		}
 	};
 	f.catalog.routes.push({ ...f.route, id: 'Y', short_name: 'Y' });
 	stop.routes.push({ ...stop.routes[0], route_id: 'Y' });
 	f.service.routes.Y = {
 		...f.service.routes.X,
-		trips: [{ ...f.trips[0], id: 'transfer-without-car-guidance' }],
+		trips: [{ ...f.service.routes['4'].trips[0], id: 'transfer-without-car-guidance' }],
 		calls: { ...f.service.routes.X.calls, platform_edges: [[]] }
 	};
 	const data = fixtureTransitData({
@@ -400,7 +402,8 @@ test('transfer car nodes preview matching access points while rows navigate, and
 			routeId: 'X',
 			id: 'connecting-trip'
 		});
-		f.service.routes.X.calls.platform_edges = [['missing-edge']];
+		f.service.routes.X.platform_edges = ['missing-edge'];
+		f.service.routes.X.calls.platform_edges = [[0]];
 		data.retry();
 		await expect.element(preview).not.toBeInTheDocument();
 		await expect.poll(() => view.container.querySelectorAll('.transfer-row.active').length).toBe(0);

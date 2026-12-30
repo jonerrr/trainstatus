@@ -439,13 +439,13 @@ impl Alerts {
     pub async fn get_live_encoded(
         &self,
         source: Source,
-        encode: fn(&[Alert]) -> anyhow::Result<Bytes>,
+        encode: fn(Source, &[Alert]) -> anyhow::Result<Bytes>,
     ) -> anyhow::Result<(Bytes, String)> {
         let cached = self.load_live_cached(source).await?;
         if let Some(encoded) = cached.encoded.get() {
             return Ok(encoded.clone());
         }
-        let bytes = encode(&cached.alerts)?;
+        let bytes = encode(source, &cached.alerts)?;
         let etag = blake3::hash(&bytes).to_hex().to_string();
         Ok(cached.encoded.get_or_init(|| (bytes, etag)).clone())
     }

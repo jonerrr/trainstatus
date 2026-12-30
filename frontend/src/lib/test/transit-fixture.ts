@@ -19,7 +19,7 @@ export function fixtureFetcher(fixture: TransitFixture): typeof fetch {
 			string,
 			Source
 		];
-		if (kind === 'alerts') return json([]);
+		if (kind === 'alerts') return json({ source, alerts: [] });
 		if (kind === 'catalog') {
 			const catalog = fixture.catalogs[source];
 			return catalog ? json(catalog) : json({}, 404);

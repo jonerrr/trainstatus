@@ -55,7 +55,7 @@ fn named_platform_exits_keep_street_destinations_and_accessible_paths() {
         .iter()
         .find(|stop| stop["id"] == "181")
         .unwrap();
-    let edge = stop["data"]["platform_edges"]
+    let edge = stop["platform_edges"]
         .as_array()
         .unwrap()
         .iter()
@@ -74,7 +74,7 @@ fn named_platform_exits_keep_street_destinations_and_accessible_paths() {
         points[2]["street_exits"],
         serde_json::json!([{ "id": 0, "intersection": ["Utica Av"], "accessible": false }])
     );
-    let edge = stop["data"]["platform_edges"]
+    let edge = stop["platform_edges"]
         .as_array()
         .unwrap()
         .iter()

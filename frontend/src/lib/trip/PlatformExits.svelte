@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { ServiceTrip } from '#lib/client/index.js';
+	import type { DecodedTrip } from '#lib/data/decode.js';
 	import type { DepartureOption } from '#lib/data/nearby.js';
 	import Icon from '#lib/route/Icon.svelte';
 
@@ -13,16 +13,14 @@
 		transfer
 	}: {
 		guidance: ArrivalExits | null;
-		trip: ServiceTrip;
+		trip: DecodedTrip;
 		transfer?: DepartureOption;
 	} = $props();
 
 	// TODO: we are going to need a better way to separate UI between different sources
 	let labelHeights = $state<Record<string, number>>({});
-	const cars = $derived(trip.data.source === 'mta_subway' ? trip.data.consist_cars : []);
-	const carCount = $derived(
-		trip.data.source === 'mta_subway' ? (trip.data.consist?.car_count ?? cars.length) : 0
-	);
+	const cars = $derived(trip.consist_cars ?? []);
+	const carCount = $derived(trip.consist?.car_count ?? cars.length);
 	const width = $derived(carCount * 54 + 12);
 	const trainWidth = $derived(carCount * 54 - 2);
 	const labelWidth = 112;

@@ -23,8 +23,7 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 				short_name: 'A',
 				long_name: 'A Train',
 				color: '#0039A6',
-				text_color: '#FFFFFF',
-				data: { source: 'mta_subway' }
+				text_color: '#FFFFFF'
 			}
 		]
 	});
@@ -37,14 +36,7 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 				long_name: 'Crosstown',
 				color: '#00AEEF',
 				text_color: '#000000',
-				data: {
-					source: 'mta_bus',
-					directions: [],
-					name_number: 42,
-					name_prefix: 'M',
-					service_types: ['SHUTTLE'],
-					sort_key: 0
-				}
+				is_shuttle: true
 			}
 		]
 	});

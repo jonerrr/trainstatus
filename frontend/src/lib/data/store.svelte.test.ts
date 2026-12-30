@@ -16,12 +16,12 @@ import { TransitData } from './store.svelte.js';
 
 function routeService(tripIds: string[]): RouteService {
 	return {
+		partition_dates: tripIds.length ? ['2026-10-05'] : [],
 		trips: tripIds.map((id) => ({
 			id,
-			partition_date: '2026-10-05',
+			partition_date: 0,
 			vehicle_id: `vehicle-${id}`,
 			direction: 0,
-			data: { source: 'mta_bus' },
 			status: null
 		})),
 		stops: ['S1'],
@@ -54,7 +54,10 @@ function transport() {
 	const fetcher = ((input: RequestInfo | URL, init?: RequestInit) =>
 		new Promise<Response>((resolve, reject) => {
 			const url = new URL(String(input), location.origin);
-			if (url.pathname.startsWith('/api/v1/alerts/')) return resolve(json([]));
+			if (url.pathname.startsWith('/api/v1/alerts/')) {
+				const source = url.pathname.split('/').pop();
+				return resolve(json({ source, alerts: [] }));
+			}
 			if (url.pathname.startsWith('/api/v1/catalog/')) {
 				const source = url.pathname.split('/').pop();
 				return resolve(json({ source, routes: [], stops: [] }));
@@ -797,7 +800,7 @@ test('live service and alerts send If-None-Match and handle 304 without discardi
 			if (alertStatus === 304) {
 				return new Response(null, { status: 304, headers: { etag: '"alerts-v1"' } });
 			}
-			return new Response('[]', {
+			return new Response(JSON.stringify({ source: 'mta_bus', alerts: [] }), {
 				status: 200,
 				headers: { 'content-type': 'application/json', etag: '"alerts-v1"' }
 			});

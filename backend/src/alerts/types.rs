@@ -149,14 +149,14 @@ impl AlertCollection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertSection {
     Header,
     Description,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertFormat {
     Plain,
@@ -164,7 +164,7 @@ pub enum AlertFormat {
 }
 
 /// Alert translations for different content types
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertTranslation {
     pub section: AlertSection,
     pub format: AlertFormat,
@@ -173,7 +173,7 @@ pub struct AlertTranslation {
 }
 
 // used for mta subway and bus
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MtaAlertData {
     pub display_before_active: i32,
     pub alert_type: String,
@@ -181,7 +181,7 @@ pub struct MtaAlertData {
     pub clone_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum AlertData {
     MtaSubway(MtaAlertData),

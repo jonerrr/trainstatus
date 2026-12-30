@@ -27,11 +27,11 @@ export function buildStopsGeoJSON(
 				source,
 				name: stop.name
 			};
-			if (stop.data.source === 'mta_subway') {
-				properties.north_headsign = stop.data.north_headsign;
-				properties.south_headsign = stop.data.south_headsign;
-			} else if (stop.data.source === 'mta_bus') {
-				properties.direction = stop.data.direction;
+			if (stop.ext?.source === 'mta_subway') {
+				properties.north_headsign = stop.ext.north_headsign;
+				properties.south_headsign = stop.ext.south_headsign;
+			} else if (stop.direction) {
+				properties.direction = stop.direction;
 			}
 			features.push({
 				type: 'Feature',

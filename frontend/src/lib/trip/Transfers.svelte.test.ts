@@ -57,7 +57,7 @@ function fixtureData(
 test('shows every transfer before later departures and restores the full list after collapse', async () => {
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	const f = fixtureData((f) => {
-		f.origin.nearby_stops.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
+		f.origin.nearby_stops!.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
 		f.service.routes.B = f.serviceFor('B', [['far', 3, 0]]);
 	});
 	const view = await render(TransitProvider<ComponentProps<typeof Transfers>>, {

@@ -139,15 +139,20 @@ fn encode_bytes(source: Source, at: Option<i64>, snapshot: &HotSnapshot) -> anyh
         trips.route.push(route_idx);
         trips.shape.push(shape_idx);
         trips.unit_count.push(trip.unit_count);
-        trips.length_m.push(trip.length_m);
+        trips.length_m.push(super::round_e2_f32(trip.length_m));
 
         for interval in &trip.trajectory.motion {
-            motion.t0.push(interval.t0 - base_time);
-            motion.t1.push(interval.t1 - base_time);
-            motion.a.push(interval.a);
-            motion.b.push(interval.b);
-            motion.c.push(interval.c);
-            motion.d.push(interval.d);
+            let t0 = super::round_e3(interval.t0 - base_time);
+            let mut t1 = super::round_e3(interval.t1 - base_time);
+            if t1 <= t0 {
+                t1 = super::round_e3(t0 + 0.001);
+            }
+            motion.t0.push(t0);
+            motion.t1.push(t1);
+            motion.a.push(super::round_e2(interval.a));
+            motion.b.push(super::round_e2(interval.b));
+            motion.c.push(super::round_e2(interval.c));
+            motion.d.push(super::round_e2(interval.d));
         }
         trips.motion_offsets.push(motion.t0.len() as u32);
     }

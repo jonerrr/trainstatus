@@ -4,8 +4,8 @@ Motion validity belongs to the backend, which builds and reconciles trajectory p
 
 ## Wire format and evaluation
 
-- `/api/v1/trajectories/{source}` carries columnar JSON with one row per trip (`id`, `route`, `shape`, `unit_count`, `length_m`, `motion_offsets`), shared route/color/shape dictionaries, and flattened `[t0, t1, a, b, c, d]` cubics relative to `motion.base_time` (`ETag` / `If-None-Match` validated on live reads).
-- `/api/v1/shapes/{source}?keys=...` serves immutable content-addressed WGS84 coordinates (`coords`, rounded to `1e-7` deg) and EPSG:6538 cumulative meter distances (`distances_m`), cached client-side across polls and time changes.
+- `/api/v1/trajectories/{source}` carries columnar JSON with one row per trip (`id`, `route`, `shape`, `unit_count`, `length_m`, `motion_offsets`), shared route/color/shape dictionaries, and flattened `[t0, t1, a, b, c, d]` cubics relative to `motion.base_time` (`ETag` / `If-None-Match` validated on live reads). Time offsets are rounded to `1e-3` s (preserving `t1 > t0`); coefficients and `length_m` are rounded to `1e-2` m.
+- `/api/v1/shapes/{source}?keys=...` serves immutable content-addressed geometry as delta-encoded quantized WGS84 coordinates (`coords_e7`, `1e-7` deg deltas) and EPSG:6538 cumulative millimeter distances (`distances_mm`, non-negative deltas). The backend caches pre-encoded JSON blocks per shape and splices them into the response envelope; `decodeShape` in the browser reconstructs flat WGS84 coordinates and meter distances and caches them across polls and time changes.
 - Historical snapshots durably retain each referenced shape by source and content key before returning the trajectory response. Shape lookups can recover that geometry after memory eviction or restart without recalculating trajectories.
 - The browser expands rail consists client-side from `unit_count` and `length_m` (`offset_m = (index + 0.5) * length_m`).
 - Both evaluators use normalized `[t0,t1,a,b,c,d]` intervals. Position and velocity are continuous at ordinary joins; holds and outer endpoints have zero speed. Shared fixed vectors check agreement within `1e-7`.

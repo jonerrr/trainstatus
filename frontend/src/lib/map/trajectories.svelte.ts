@@ -7,7 +7,12 @@ import { toError } from '#lib/data/resource.svelte.js';
 import { getTransitData, type TrackedUpdate } from '#lib/data/store.svelte.js';
 import { sourceConfig } from '#lib/sources.js';
 
-import { decodeTrajectories, type RenderUnitTable, type TrajectoryShape } from './trajectory';
+import {
+	decodeShape,
+	decodeTrajectories,
+	type RenderUnitTable,
+	type TrajectoryShape
+} from './trajectory';
 
 const FIRST_RETRY_MS = 5_000;
 const SHAPE_BATCH_SIZE = 200;
@@ -120,11 +125,7 @@ function watchSource(
 			if (!res.ok) throw new Error(`Shape service returned ${res.status}`);
 			const body = (await res.json()) as ShapesResponse;
 			for (const [key, shape] of Object.entries(body.shapes)) {
-				shapeCache.set(key, {
-					key,
-					coords: shape.coords,
-					distancesM: shape.distances_m
-				});
+				shapeCache.set(key, decodeShape(key, shape));
 			}
 			const unresolved = chunk.filter((key) => !shapeCache.has(key));
 			if (unresolved.length) {

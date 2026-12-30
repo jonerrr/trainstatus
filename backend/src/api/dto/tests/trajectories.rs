@@ -88,8 +88,11 @@ fn shares_dictionaries_preserves_motion_precision_and_caches_live_bytes() {
     assert_eq!(decoded.trips.unit_count, vec![8, 8]);
     assert_eq!(decoded.trips.motion_offsets, vec![0, 1, 2]);
     assert_eq!(decoded.motion.base_time, 1_780_000_100.0);
-    assert!(((decoded.motion.base_time + decoded.motion.t0[0]) - interval.t0).abs() < 1e-12);
-    assert!(((decoded.motion.base_time + decoded.motion.t1[0]) - interval.t1).abs() < 1e-12);
-    assert!((decoded.motion.a[0] - interval.a).abs() < 1e-12);
-    assert!((decoded.motion.d[0] - interval.d).abs() < 1e-12);
+    assert!(((decoded.motion.base_time + decoded.motion.t0[0]) - interval.t0).abs() <= 1e-3);
+    assert!(((decoded.motion.base_time + decoded.motion.t1[0]) - interval.t1).abs() <= 1e-3);
+    assert!(decoded.motion.t1[0] > decoded.motion.t0[0]);
+    assert!((decoded.motion.a[0] - interval.a).abs() <= 1e-2);
+    assert!((decoded.motion.b[0] - interval.b).abs() <= 1e-2);
+    assert!((decoded.motion.c[0] - interval.c).abs() <= 1e-2);
+    assert!((decoded.motion.d[0] - interval.d).abs() <= 1e-2);
 }

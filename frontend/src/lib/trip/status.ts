@@ -1,5 +1,5 @@
-import type { CatalogStop, ServiceTrip } from '#lib/client/index.js';
-import type { Call } from '#lib/data/decode.js';
+import type { Call, DecodedStop, DecodedTrip } from '#lib/data/decode.js';
+import { sourceConfig } from '#lib/sources.js';
 
 export interface TripStatusSummary {
 	/** Human readable status string (e.g. "At 14 St-Union Sq", "Approaching Times Sq-42 St", "Not yet departed"). */
@@ -18,9 +18,9 @@ export interface TripVehicleSummary {
 }
 
 export function tripStatusSummary(
-	trip: ServiceTrip,
+	trip: DecodedTrip,
 	calls: readonly Call[],
-	stopsById: ReadonlyMap<string, CatalogStop> | undefined,
+	stopsById: ReadonlyMap<string, DecodedStop> | undefined,
 	nowMs: number
 ): TripStatusSummary {
 	// Invariant: backend RouteService and decode.ts guarantee trip calls are strictly ordered by stop_sequence.
@@ -30,12 +30,9 @@ export function tripStatusSummary(
 
 	const status = trip.status;
 
-	const rawStatus =
-		status && 'status' in status.data && status.data.status
-			? status.data.status.trim().toLowerCase().replace(/[_-]/g, ' ')
-			: '';
+	const rawStatus = status?.status ? status.status.trim().toLowerCase().replace(/[_-]/g, ' ') : '';
 
-	const isUnassigned = status?.data.source === 'mta_subway' && status.data.assigned === false;
+	const isUnassigned = status?.assigned === false;
 
 	let description: string;
 	const isAtStop = rawStatus === 'at stop' || rawStatus === 'stopped at';
@@ -98,55 +95,35 @@ export function tripStatusSummary(
 	};
 }
 
-export function tripVehicleSummary(trip: ServiceTrip): TripVehicleSummary {
-	const data = trip.data;
+export function tripVehicleSummary(trip: DecodedTrip): TripVehicleSummary {
+	const cars = trip.consist_cars ?? [];
+	const carCount = trip.consist?.car_count ?? cars.length;
+	let vehicleLabel: string | undefined;
+	if (trip.consist || cars.length > 0) {
+		const model = cars[0]?.type;
+		vehicleLabel = [model, carCount ? `${carCount} ${carCount === 1 ? 'car' : 'cars'}` : undefined]
+			.filter(Boolean)
+			.join(' · ');
+	} else if (sourceConfig[trip.source].mode === 'bus' && trip.vehicle_id) {
+		vehicleLabel = `Bus #${trip.vehicle_id}`;
+	}
 
-	switch (data.source) {
-		case 'mta_subway': {
-			const model = data.consist_cars?.[0]?.type;
-			const carCount = data.consist?.car_count ?? data.consist_cars?.length;
-			const vehicleLabel = [
-				model,
-				carCount ? `${carCount} ${carCount === 1 ? 'car' : 'cars'}` : undefined
-			]
-				.filter(Boolean)
-				.join(' · ');
-
-			return {
-				vehicleLabel: vehicleLabel || undefined,
-				deviationText: undefined,
-				deviationTone: undefined
-			};
-		}
-		case 'mta_bus': {
-			const vehicleLabel = trip.vehicle_id ? `Bus #${trip.vehicle_id}` : undefined;
-			let deviationText: string | undefined;
-			let deviationTone: 'warning' | 'secondary' | undefined;
-
-			if (data.deviation && Math.abs(data.deviation) > 120) {
-				const mins = Math.round(Math.abs(data.deviation) / 60);
-				if (data.deviation > 120) {
-					deviationText = `${mins} min late`;
-					deviationTone = 'warning';
-				} else if (data.deviation < -120) {
-					deviationText = `${mins} min early`;
-					deviationTone = 'secondary';
-				}
-			}
-
-			return {
-				vehicleLabel,
-				deviationText,
-				deviationTone
-			};
-		}
-		case 'njt_bus': {
-			const vehicleLabel = trip.vehicle_id ? `Bus #${trip.vehicle_id}` : undefined;
-			return {
-				vehicleLabel,
-				deviationText: undefined,
-				deviationTone: undefined
-			};
+	let deviationText: string | undefined;
+	let deviationTone: 'warning' | 'secondary' | undefined;
+	if (trip.deviation && Math.abs(trip.deviation) > 120) {
+		const mins = Math.round(Math.abs(trip.deviation) / 60);
+		if (trip.deviation > 120) {
+			deviationText = `${mins} min late`;
+			deviationTone = 'warning';
+		} else if (trip.deviation < -120) {
+			deviationText = `${mins} min early`;
+			deviationTone = 'secondary';
 		}
 	}
+
+	return {
+		vehicleLabel: vehicleLabel || undefined,
+		deviationText,
+		deviationTone
+	};
 }

@@ -1,12 +1,11 @@
 use super::{
-    dto::shapes::{EncodedShape, ShapesResponse},
+    dto::shapes::{ShapesResponse, encode_shape, encode_shapes_response},
     error::AppError,
     extract::{SourcePath, bad_request},
 };
 use crate::AppState;
 use crate::source::Source;
 use axum::{
-    Json,
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
@@ -28,7 +27,7 @@ pub struct ShapesQuery {
     path = "/shapes/{source}",
     tag = "STATIC",
     summary = "Get immutable trajectory shapes",
-    description = "Returns WGS84 polylines and cumulative EPSG:6538 distances for the requested shape keys. Unavailable keys are omitted; complete responses are immutable for one year.",
+    description = "Returns delta-encoded WGS84 polylines (`coords_e7`) and cumulative EPSG:6538 distances (`distances_mm`) for the requested shape keys. Unavailable keys are omitted; complete responses are immutable for one year.",
     params(("source" = Source, Path, description = "Data source"), ShapesQuery),
     responses(
         (status = 200, description = "Shapes keyed by content hash; missing keys are omitted", body = ShapesResponse),
@@ -46,20 +45,23 @@ pub async fn shapes_handler(
             "keys must be 1 to 500 nonempty comma-separated shape hashes",
         ));
     };
-    let found = state.trajectories.shapes(source, &keys).await?;
+    let found = state
+        .trajectories
+        .encoded_shapes(source, &keys, encode_shape)
+        .await?;
     let complete = found.len() == keys.len();
-    let shapes = found
-        .into_iter()
-        .map(|(key, shape)| (key, EncodedShape::from(shape.as_ref())))
-        .collect();
+    let body = encode_shapes_response(source, &found)?;
     let cache_control = if complete {
         "public, max-age=31536000, immutable"
     } else {
         "no-store"
     };
     Ok((
-        [(header::CACHE_CONTROL, cache_control)],
-        Json(ShapesResponse { source, shapes }),
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
     )
         .into_response())
 }

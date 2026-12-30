@@ -31,8 +31,8 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 	const byRoute = new Map<string, CatalogStop[]>();
 	for (const stop of stops) {
 		for (const route of stop.routes) {
-			if (route.data.source !== 'mta_subway') continue;
-			if (!qualifying.includes(route.data.stop_type)) continue;
+			if (route.ext?.source !== 'mta_subway') continue;
+			if (!qualifying.includes(route.ext.stop_type)) continue;
 			const list = byRoute.get(route.route_id) ?? [];
 			list.push(stop);
 			byRoute.set(route.route_id, list);
@@ -45,8 +45,8 @@ test('subway stop search filters by name, stop id, and route id', async ({ page 
 	expect(route?.[1].length).toBeGreaterThan(0);
 	const routeStops = [...route[1]].sort(
 		(a, b) =>
-			a.routes.find((entry) => entry.route_id === route[0])!.stop_sequence -
-			b.routes.find((entry) => entry.route_id === route[0])!.stop_sequence
+			(a.routes.find((entry) => entry.route_id === route[0])!.stop_sequence ?? 0) -
+			(b.routes.find((entry) => entry.route_id === route[0])!.stop_sequence ?? 0)
 	);
 
 	await page.goto('/stops');

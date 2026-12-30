@@ -20,7 +20,7 @@ use crate::source::Source;
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TripSamplesQuery {
-    /// Agency-local service partition date (`YYYY-MM-DD`) returned by `ServiceTrip.partition_date`.
+    /// Agency-local service partition date (`YYYY-MM-DD`) from `RouteService.partition_dates`.
     #[param(value_type = String, format = Date)]
     pub partition_date: Date,
     /// Optional inclusive window start in Unix seconds. Must be paired with `end`.

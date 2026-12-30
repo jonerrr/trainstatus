@@ -1,10 +1,5 @@
-import type {
-	CatalogStop,
-	Consist,
-	EgressPoint,
-	PlatformEdge,
-	ServiceTrip
-} from '#lib/client/index.js';
+import type { Consist, EgressPoint, PlatformEdge } from '#lib/client/index.js';
+import type { DecodedStop, DecodedTrip } from '#lib/data/decode.js';
 import type { DepartureOption } from '#lib/data/nearby.js';
 
 export interface ArrivalExit {
@@ -22,13 +17,13 @@ export interface ArrivalExits {
 }
 
 /** Only the arrival's assigned edge can supply boarding guidance. */
-function arrivalPoints(stop: CatalogStop, trip: ServiceTrip, edgeIds: readonly string[]) {
-	if (stop.data.source !== 'mta_subway' || trip.data.source !== 'mta_subway') return null;
+function arrivalPoints(stop: DecodedStop, trip: DecodedTrip, edgeIds: readonly string[]) {
+	if (!stop.platform_edges?.length) return null;
 	const ids = [...new Set(edgeIds)];
 	if (ids.length !== 1) return null;
-	const edge = stop.data.platform_edges.find((edge) => edge.id === ids[0]);
+	const edge = stop.platform_edges.find((edge) => edge.id === ids[0]);
 	if (!edge) return null;
-	const consist = trip.data.consist;
+	const consist = trip.consist;
 	const front = stoppingPosition(edge, trip.direction, consist);
 	if (front === null || !consist) return null;
 	const length = consist.car_count * consist.car_length_feet;
@@ -55,8 +50,8 @@ function arrivalPoints(stop: CatalogStop, trip: ServiceTrip, edgeIds: readonly s
 }
 
 export function arrivalExits(
-	stop: CatalogStop,
-	trip: ServiceTrip,
+	stop: DecodedStop,
+	trip: DecodedTrip,
 	edgeIds: readonly string[]
 ): ArrivalExits | null {
 	const arrival = arrivalPoints(stop, trip, edgeIds);
@@ -82,20 +77,16 @@ export function arrivalExits(
 
 /** Match the selected departure's actual platform, never a route's usual platform. */
 export function arrivalTransferExits(
-	stop: CatalogStop,
-	trip: ServiceTrip,
+	stop: DecodedStop,
+	trip: DecodedTrip,
 	edgeIds: readonly string[],
 	departure: DepartureOption
 ): ArrivalExits | null {
-	if (
-		departure.route.data.source !== 'mta_subway' ||
-		departure.boarding.stop.data.source !== 'mta_subway'
-	)
-		return null;
+	if (!departure.boarding.stop.platform_edges?.length) return null;
 	const targets = [...new Set(departure.call.platformEdges)];
 	if (
 		targets.length !== 1 ||
-		!departure.boarding.stop.data.platform_edges.some((edge) => edge.id === targets[0])
+		!departure.boarding.stop.platform_edges.some((edge) => edge.id === targets[0])
 	)
 		return null;
 	const arrival = arrivalPoints(stop, trip, edgeIds);
