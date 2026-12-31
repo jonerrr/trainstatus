@@ -9,9 +9,6 @@ use super::super::{
 };
 use crate::{
     network::types::stop::{MtaSubwayStopData, NjtBusStopData, StopData},
-    operations::types::trip::{
-        BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, SubwayStopStatus,
-    },
     source::Source,
 };
 
@@ -89,10 +86,7 @@ fn ten_minute_subway_revisions_preserve_continuity_and_bounded_forward_motion() 
                 arrival_unix: at(*offset + refresh / 120 * 2).as_second() as f64,
                 departure_unix: at(*offset + refresh / 120 * 2).as_second() as f64,
                 stop_distance_m: *distance,
-                stop_time_data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                    status: SubwayStopStatus::EnRoute,
-                    platform_edges: vec![],
-                }),
+                platform_edges: Vec::new(),
                 stop_data: StopData::MtaSubway(MtaSubwayStopData {
                     gtfs_stop_id: i.to_string(),
                     station_group_id: i.to_string(),
@@ -171,7 +165,7 @@ fn ten_minute_njt_predictions_preserve_compatible_handoffs_and_make_forward_prog
                     + refresh / 30 * 5)
                 .as_second() as f64,
                 stop_distance_m: fixture.njt_prediction.first_stop_distance_m + i as f64 * 2000.0,
-                stop_time_data: StopTimeData::NjtBus(BusStopTimeData::default()),
+                platform_edges: Vec::new(),
                 stop_data: StopData::NjtBus(NjtBusStopData {
                     stop_code: i.to_string(),
                 }),

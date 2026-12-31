@@ -1,7 +1,7 @@
+use super::super::schedule::{ScheduledTrip, TripTemplate};
+use super::super::types::route::Route;
+use super::super::types::stop::{NjtBusStopData, RouteStop, RouteStopData, Stop};
 use super::*;
-use crate::network::schedule::{ScheduledTrip, TripTemplate};
-use crate::network::types::route::Route;
-use crate::network::types::stop::{NjtBusStopData, RouteStop, RouteStopData, Stop};
 
 #[test]
 fn schedule_index_shares_equivalent_imported_templates() {
@@ -59,7 +59,7 @@ fn njt_revision_without_saved_patterns_is_not_reused() {
             Source::NjtBus,
             vec![subway_route()],
             vec![njt_stop()],
-            crate::network::shape_index::ShapeIndex::from_prepared(HashMap::new()),
+            super::super::shape_index::ShapeIndex::from_prepared(HashMap::new()),
             HashMap::new(),
             HashMap::new(),
         )
@@ -74,7 +74,7 @@ fn empty_tables_are_not_a_revision() {
             Source::MtaSubway,
             Vec::new(),
             Vec::new(),
-            crate::network::shape_index::ShapeIndex::from_prepared(HashMap::new()),
+            super::super::shape_index::ShapeIndex::from_prepared(HashMap::new()),
             HashMap::new(),
             HashMap::new(),
         )
@@ -98,7 +98,7 @@ fn dataset_revision_uses_the_same_canonical_keys_and_colors_as_persistence() {
         stop_id: "platform-a".into(),
         stop_sequence: 1,
         data: RouteStopData::NjtBus {
-            directions: vec![crate::network::types::stop::NjtBusStopDirection {
+            directions: vec![super::super::types::stop::NjtBusStopDirection {
                 direction_id: Some(1),
                 headsign: "Uptown".into(),
             }],

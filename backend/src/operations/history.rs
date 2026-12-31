@@ -1,5 +1,4 @@
 use super::{
-    archive::RetainedDictionary,
     identity::RunId,
     owner::OperationsOwner,
     types::{
@@ -61,7 +60,6 @@ pub enum HistoryProjection {
 pub struct HistoryWindow {
     pub service: RetainedService,
     pub gps: HashMap<RunId, GpsSample>,
-    pub dictionary: RetainedDictionary,
 }
 
 impl HistoryWindow {
@@ -70,13 +68,6 @@ impl HistoryWindow {
         self.service.stop_times.extend(day.service.stop_times);
         self.service.anchors.extend(day.service.anchors);
         self.gps.extend(day.gps);
-        // Prefer SSD descriptions, then the first cold day that supplied the ID.
-        for (id, color) in day.dictionary.routes {
-            self.dictionary.routes.entry(id).or_insert(color);
-        }
-        for (id, stop) in day.dictionary.stops {
-            self.dictionary.stops.entry(id).or_insert(stop);
-        }
     }
 }
 

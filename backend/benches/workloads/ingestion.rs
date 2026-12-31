@@ -120,7 +120,7 @@ pub async fn run() -> Result<Value> {
             updated_at: anchor_at,
             geom: Some(geo::Geometry::Point(anchor_point).into()),
             data: PositionData::MtaBus(MtaBusPositionData {
-                bearing: 180.0,
+                bearing: Some(180.0),
                 passengers: Some(12),
                 capacity: Some(45),
                 status: Some("default".into()),

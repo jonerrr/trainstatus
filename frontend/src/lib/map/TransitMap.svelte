@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+
 	import { browser } from '$app/env';
 	import { page } from '$app/state';
 
@@ -32,7 +34,10 @@
 	import { createTrajectories } from './trajectories.svelte.js';
 	import TripMarkers from './TripMarkers.svelte';
 
-	if (browser) registerPmtilesProtocol();
+	if (browser) {
+		const unregisterPmtiles = registerPmtilesProtocol();
+		onDestroy(unregisterPmtiles);
+	}
 
 	const currentTime = getCurrentTime();
 

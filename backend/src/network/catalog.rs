@@ -24,11 +24,11 @@ impl CatalogResponse {
 
 #[derive(Clone)]
 pub struct CatalogReader {
-    index: crate::network::index::NetworkIndex,
+    index: super::index::NetworkIndex,
 }
 
 impl CatalogReader {
-    pub fn new(index: crate::network::index::NetworkIndex) -> Self {
+    pub fn new(index: super::index::NetworkIndex) -> Self {
         Self { index }
     }
     pub fn is_initialized(&self, source: Source) -> bool {

@@ -1,10 +1,6 @@
 use crate::support::fixture_root;
 use backend::{
-    operations::{
-        source::CollectedSnapshot,
-        types::trip::{StopTimeData, SubwayStopStatus},
-    },
-    source::Source,
+    operations::source::CollectedSnapshot, source::Source,
     sources::mta_subway::realtime::build_realtime_from_fixture,
 };
 use fixtures::FixtureKind;
@@ -21,28 +17,10 @@ fn realtime_fixture_maps_trips_and_positions() {
         build_realtime_from_fixture(payload).expect("subway realtime fixture should build");
 
     assert_eq!(snapshot.source, Source::MtaSubway);
-    let mut statuses = std::collections::HashSet::new();
     for (trip, times) in &snapshot.trips {
         for time in times {
             assert_eq!(time.trip_id, trip.id);
-            assert_eq!(time.updated_at, trip.updated_at);
-            let StopTimeData::MtaSubway(data) = &time.data else {
-                panic!("expected subway stop time data");
-            };
-            statuses.insert(data.status.clone());
         }
-    }
-    for expected in [
-        SubwayStopStatus::Departed,
-        SubwayStopStatus::AtStation,
-        SubwayStopStatus::EnRoute,
-        SubwayStopStatus::Arriving,
-        SubwayStopStatus::PresumedDeparted,
-    ] {
-        assert!(
-            statuses.contains(&expected),
-            "expected fixture to contain subway stop status {expected:?}"
-        );
     }
     assert!(
         !snapshot.trips.is_empty(),

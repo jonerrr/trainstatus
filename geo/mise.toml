@@ -6,14 +6,14 @@ GEO_ASSETS_IMAGE = "ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1"
 run = { tasks = ["//geo:build:data", "//geo:build:assets"] }
 
 [tasks."build:data"]
-description = "Build geo data image (bump VALHALLA_VERSION ARG in Dockerfile when upgrading)"
+description = "Build geo data image (PMTiles basemap)"
 run = "podman build -f Dockerfile -t $GEO_DATA_IMAGE ."
 
 [tasks."build:assets"]
 run = "podman build -f Dockerfile.assets -t $GEO_ASSETS_IMAGE ."
 
 [tasks.export]
-description = "Export Valhalla tile extract, PMTiles basemap, and static glyphs for local development via podman mount"
+description = "Export PMTiles basemap and static glyphs for local development via podman mount"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -32,7 +32,7 @@ export_from_image() (
 	trap 'podman umount "$container_id" >/dev/null 2>&1 || true; podman rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
 	mnt="$(podman mount "$container_id")"
 	case "$2" in
-		data) cp "$mnt/valhalla_tiles.tar" "$mnt/basemap.pmtiles" "$out_dir/" ;;
+		data) cp "$mnt/basemap.pmtiles" "$out_dir/" ;;
 		assets)
 			test -d "$mnt/glyphs"
 			rm -rf "$out_dir/glyphs"

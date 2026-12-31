@@ -38,3 +38,15 @@ fn parse_created_at_handles_dst_spring_forward_gap_without_early_abort() {
         Some(expected),
     );
 }
+
+#[test]
+fn parse_created_at_resolves_origin_in_dst_spring_forward_gap() {
+    // 2026-03-08 02:30 ET falls in the spring-forward gap (02:00 EST -> 03:00 EDT).
+    // Resolving with the pre-transition EST (-05:00) offset yields 07:30Z.
+    let now: jiff::Timestamp = "2026-03-08T08:00:00Z".parse().unwrap();
+    let expected: jiff::Timestamp = "2026-03-08T07:30:00Z".parse().unwrap();
+    assert_eq!(
+        super::parse_created_at_from_trip_id("1W 0230 WHL/DIT", now),
+        Some(expected),
+    );
+}

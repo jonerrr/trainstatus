@@ -70,9 +70,10 @@ pub fn replace_file(
     let (temp, mut file) = loop {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(
-            ".{}.{}-{sequence}.part",
+            ".{}.{}-{sequence}{}",
             file_name.to_string_lossy(),
-            std::process::id()
+            std::process::id(),
+            super::format::TEMP_FILE_SUFFIX
         ));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => break (temp, file),

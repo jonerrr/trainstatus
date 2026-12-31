@@ -340,3 +340,98 @@ fn clean_session_end_uses_index_and_truncated_first_active_frame_marks_unclean()
     assert!(reopened_unclean.had_unclean_previous(source));
     assert!(!active_path.exists());
 }
+
+#[test]
+fn recover_active_truncates_zero_tails_but_rejects_mid_file_corruption() {
+    let dir = TempDir::new("active-torn-tail");
+    let source = Source::MtaBus;
+    let session = Uuid::now_v7();
+    let t0: Timestamp = "2026-10-07T04:00:00Z".parse().unwrap();
+    let active_path = dir
+        .0
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("active.cbor");
+    let write_record = |file: &mut std::fs::File, record: &Record| {
+        let mut payload = Vec::new();
+        ciborium::ser::into_writer(record, &mut payload).unwrap();
+        let checksum = blake3::hash(&payload);
+        let mut header = [0u8; 48];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let header_checksum = blake3::hash(&header[..8]);
+        header[8..16].copy_from_slice(&header_checksum.as_bytes()[..8]);
+        header[16..].copy_from_slice(checksum.as_bytes());
+        file.write_all(&header).unwrap();
+        file.write_all(&payload).unwrap();
+        (header, payload)
+    };
+    let make_attempt = |secs: i64| {
+        Record::Attempt(attempt(
+            session,
+            StreamKind::Realtime,
+            t0 + SignedDuration::from_secs(secs),
+            AttemptOutcome::Success,
+            None,
+            PayloadRef::Inline(vec![]),
+        ))
+    };
+
+    // (a) Zero-filled tail after a valid frame.
+    std::fs::create_dir_all(active_path.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(&active_path).unwrap();
+    let (h1, p1) = write_record(&mut file, &make_attempt(0));
+    file.write_all(&[0u8; 128]).unwrap();
+    drop(file);
+    let mut spool = Spool::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    spool.finish().unwrap();
+    drop(spool);
+    let mut reader = PollReader::open(&dir.0, source, None, None).unwrap();
+    assert!(reader.next_attempt().unwrap().is_some());
+    assert!(reader.next_attempt().unwrap().is_none());
+    drop(reader);
+
+    // (b) Valid header with a zeroed body at the tail.
+    let dir_b = TempDir::new("active-zero-body");
+    let active_b = dir_b
+        .0
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("active.cbor");
+    std::fs::create_dir_all(active_b.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(&active_b).unwrap();
+    file.write_all(&h1).unwrap();
+    file.write_all(&p1).unwrap();
+    let (h2, p2) = write_record(&mut file, &make_attempt(5));
+    let pos = h1.len() + p1.len() + h2.len();
+    drop(file);
+    let mut bytes = std::fs::read(&active_b).unwrap();
+    bytes[pos..].fill(0);
+    std::fs::write(&active_b, &bytes).unwrap();
+    let mut spool = Spool::open(&dir_b.0, 64 * 1024 * 1024).unwrap();
+    spool.finish().unwrap();
+    drop(spool);
+    let mut reader = PollReader::open(&dir_b.0, source, None, None).unwrap();
+    assert!(reader.next_attempt().unwrap().is_some());
+    assert!(reader.next_attempt().unwrap().is_none());
+    drop(reader);
+
+    // (c) Corrupt frame before a valid following frame must fail closed.
+    let dir_c = TempDir::new("active-mid-corrupt");
+    let active_c = dir_c
+        .0
+        .join(SPOOL_VERSION_DIR)
+        .join(source.as_str())
+        .join("active.cbor");
+    std::fs::create_dir_all(active_c.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(&active_c).unwrap();
+    file.write_all(&h1).unwrap();
+    file.write_all(&p1).unwrap();
+    file.write_all(&h2).unwrap();
+    let mut corrupt_p2 = p2;
+    corrupt_p2[0] ^= 0xff;
+    file.write_all(&corrupt_p2).unwrap();
+    write_record(&mut file, &make_attempt(10));
+    drop(file);
+    assert!(Spool::open(&dir_c.0, 64 * 1024 * 1024).is_err());
+}

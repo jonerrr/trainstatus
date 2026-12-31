@@ -1,12 +1,12 @@
 use super::artifact::{NetworkBundle, ScheduledTripRecord};
 use super::catalog::CatalogEncoder;
-use super::chunks::{gc_stale_publications, gc_unreferenced_blobs};
+use super::chunks::gc_unreferenced_blobs;
 use super::dataset::{NetworkDataset, attach_stop_routes, normalize_import_dataset};
 use super::index::{NetworkIndex, NetworkRevision};
 use super::nearby;
 use super::publication::{
     PublicationDraft, commit_publication, load_current_publication, merge_publication_revisions,
-    publication_manifest, retire_removed_sections,
+    retire_removed_sections,
 };
 use super::schedule::merge_schedules_on_import;
 use crate::source::Source;
@@ -144,7 +144,6 @@ impl Network {
     fn restore_all(&self) -> anyhow::Result<()> {
         let root = self.storage.root();
         let Some(publication) = load_current_publication(root)? else {
-            gc_stale_publications(root, None)?;
             gc_unreferenced_blobs(root, None)?;
             return Ok(());
         };
@@ -153,8 +152,7 @@ impl Network {
         let retired = publication.retired_index(root)?;
         self.index
             .publish_publication(&publication, revisions, retired);
-        gc_stale_publications(root, Some(&publication.id))?;
-        gc_unreferenced_blobs(root, Some(&publication.id))?;
+        gc_unreferenced_blobs(root, Some(&publication))?;
         Ok(())
     }
 
@@ -167,14 +165,10 @@ impl Network {
         let source = dataset.source;
         let root = self.storage.root();
         let current = load_current_publication(root)?;
-        let mut manifests = HashMap::new();
-        if let Some(publication) = &current {
-            for candidate in Source::ALL {
-                if let Some(manifest) = publication_manifest(root, publication, candidate)? {
-                    manifests.insert(candidate, manifest);
-                }
-            }
-        }
+        let mut manifests = current
+            .as_ref()
+            .map(|publication| publication.sources.clone())
+            .unwrap_or_default();
         let existing = match manifests.get(&source) {
             Some(manifest) => super::artifact::read_schedules(root, manifest)?,
             None => Vec::new(),

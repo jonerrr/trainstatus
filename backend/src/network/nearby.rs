@@ -1,5 +1,5 @@
+use super::types::stop::{NearbyStop, Stop, StopData};
 use crate::geometry::project_wgs84_point_to_epsg;
-use crate::network::types::stop::{NearbyStop, Stop, StopData};
 use crate::source::Source;
 use geo::{Centroid, Geometry, Point};
 use std::collections::HashMap;

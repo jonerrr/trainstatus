@@ -13,6 +13,9 @@ use super::geometry::{ShapeGeometry, build_shape_geometry};
 use super::types::{HotSnapshot, source_projected_epsg_code};
 
 const HISTORICAL_IMMUTABLE_AGE: SignedDuration = SignedDuration::from_hours(6);
+const HISTORICAL_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const SHAPE_GEOM_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const ENCODED_SHAPES_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ShapeKey {
@@ -41,31 +44,40 @@ pub struct TrajectoryCache {
 
 impl TrajectoryCache {
     pub fn new() -> Self {
+        Self::with_historical_max_bytes(HISTORICAL_MAX_BYTES)
+    }
+
+    pub fn with_historical_max_bytes(max_bytes: u64) -> Self {
         Self {
             // One entry per source, replaced when derivation finishes. A TTL
             // here drops every vehicle if a collection cycle runs long, while
             // LiveSnapshots keeps serving the last committed generation.
             hot: crate::utils::source_snapshot::SourceSnapshot::new(),
             historical: AsyncCache::builder()
-                .max_capacity(500)
+                .max_capacity(max_bytes)
+                .weigher(|_, snapshot: &Arc<HotSnapshot>| snapshot.approx_bytes())
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
             shape_geom: SyncCache::builder()
-                .max_capacity(10_000)
+                .max_capacity(SHAPE_GEOM_MAX_BYTES)
+                .weigher(|key: &ShapeKey, geom: &Arc<ShapeGeometry>| {
+                    (key.shape_key.len() as u32)
+                        .saturating_add(geom.approx_bytes())
+                        .max(1)
+                })
                 .time_to_live(Duration::from_secs(48 * 3600))
                 .build(),
             encoded_shapes: SyncCache::builder()
-                .max_capacity(10_000)
+                .max_capacity(ENCODED_SHAPES_MAX_BYTES)
+                .weigher(|key: &ShapeKey, bytes: &Bytes| {
+                    (key.shape_key.len() + bytes.len() + 64).clamp(1, u32::MAX as usize) as u32
+                })
                 .time_to_live(Duration::from_secs(48 * 3600))
                 .build(),
         }
     }
 
     pub async fn get_hot(&self, source: Source) -> Option<Arc<HotSnapshot>> {
-        self.hot.get(source)
-    }
-
-    pub fn get_hot_sync(&self, source: Source) -> Option<Arc<HotSnapshot>> {
         self.hot.get(source)
     }
 
@@ -200,5 +212,67 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(recent_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn historical_cache_evicts_entries_past_byte_budget() {
+        use super::super::types::{MotionInterval, Trajectory, TrajectoryShape, TripRender};
+
+        let make_snapshot = |at: Timestamp, count: usize| {
+            let shape = Arc::new(TrajectoryShape {
+                key: "shape-key".into(),
+                positions: vec![[0.0, 0.0]; 128],
+                distances_m: vec![0.0; 128],
+            });
+            let trips = (0..count)
+                .map(|i| {
+                    let trajectory = Arc::new(Trajectory {
+                        generated_at: at.as_second() as f64,
+                        trip_id: format!("trip-{i}"),
+                        route_id: "M15".into(),
+                        color: [0, 0, 0],
+                        shape: Arc::clone(&shape),
+                        motion: vec![
+                            MotionInterval {
+                                t0: 0.0,
+                                t1: 1.0,
+                                a: 0.0,
+                                b: 0.0,
+                                c: 0.0,
+                                d: 0.0,
+                            };
+                            32
+                        ],
+                        gps_fix: None,
+                    });
+                    TripRender {
+                        trip_id: format!("trip-{i}"),
+                        route_id: "M15".into(),
+                        color: [0, 0, 0],
+                        unit_count: 1,
+                        length_m: 12.0,
+                        trajectory,
+                    }
+                })
+                .collect();
+            Arc::new(HotSnapshot::historical_from(trips, at))
+        };
+
+        let sample = make_snapshot(Timestamp::from_second(1_780_000_000).unwrap(), 10);
+        let entry_bytes = u64::from(sample.approx_bytes());
+        let cache = TrajectoryCache::with_historical_max_bytes(entry_bytes * 2);
+        let now = Timestamp::from_second(1_780_100_000).unwrap();
+
+        for offset in 0..4 {
+            let at = Timestamp::from_second(1_780_000_000 + offset).unwrap();
+            cache
+                .get_historical_with(Source::MtaBus, at, now, async { Ok(make_snapshot(at, 10)) })
+                .await
+                .unwrap();
+        }
+        cache.historical.run_pending_tasks().await;
+
+        assert!(cache.historical.weighted_size() <= entry_bytes * 2);
+        assert!(cache.historical.entry_count() < 4);
     }
 }

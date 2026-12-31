@@ -20,32 +20,19 @@ impl ContentId {
     }
 
     pub fn to_hex(self) -> String {
-        blake3::Hash::from(self.0).to_hex().to_string()
+        to_hex(&self.0)
     }
 
     pub fn parse_hex(value: &str) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            value.len() == 64,
-            "content identity must contain 64 hexadecimal digits"
-        );
-        let mut bytes = [0; 32];
-        for (output, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-            let digit = |byte: u8| -> anyhow::Result<u8> {
-                match byte {
-                    b'0'..=b'9' => Ok(byte - b'0'),
-                    b'a'..=b'f' => Ok(byte - b'a' + 10),
-                    _ => anyhow::bail!("content identity must use lowercase hexadecimal"),
-                }
-            };
-            *output = (digit(pair[0])? << 4) | digit(pair[1])?;
-        }
-        Ok(Self(bytes))
+        parse_hex_bytes(value, false)
+            .map(Self)
+            .map_err(|msg| anyhow::anyhow!(msg))
     }
 }
 
 impl fmt::Display for ContentId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(blake3::Hash::from(self.0).to_hex().as_str())
+        format_hex(&self.0, formatter)
     }
 }
 
@@ -74,4 +61,63 @@ impl<'de> Deserialize<'de> for ContentId {
         }
         deserializer.deserialize_bytes(DigestVisitor)
     }
+}
+
+pub fn format_hex(bytes: &[u8; 32], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(blake3::Hash::from(*bytes).to_hex().as_str())
+}
+
+pub fn to_hex(bytes: &[u8; 32]) -> String {
+    blake3::Hash::from(*bytes).to_hex().to_string()
+}
+
+pub fn parse_hex_bytes(value: &str, allow_uppercase: bool) -> Result<[u8; 32], &'static str> {
+    if value.len() != 64 {
+        return Err("digest must contain 64 hexadecimal digits");
+    }
+    let mut bytes = [0u8; 32];
+    for (output, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+        let digit = |byte: u8| -> Result<u8, &'static str> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                b'A'..=b'F' if allow_uppercase => Ok(byte - b'A' + 10),
+                _ => Err("digest must use valid hexadecimal"),
+            }
+        };
+        *output = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Ok(bytes)
+}
+
+pub fn serialize_digest<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.serialize_str(blake3::Hash::from(*bytes).to_hex().as_str())
+    } else {
+        serializer.serialize_bytes(bytes)
+    }
+}
+
+pub fn deserialize_digest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[u8; 32], D::Error> {
+    struct DigestVisitor;
+    impl de::Visitor<'_> for DigestVisitor {
+        type Value = [u8; 32];
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a 32-byte identifier or 64-character hexadecimal string")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            parse_hex_bytes(value, true).map_err(E::custom)
+        }
+
+        fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+            value
+                .try_into()
+                .map_err(|_| E::invalid_length(value.len(), &self))
+        }
+    }
+    deserializer.deserialize_any(DigestVisitor)
 }

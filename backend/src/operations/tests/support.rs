@@ -150,7 +150,7 @@ impl ActiveState {
 
     pub fn seed_run(&mut self, archived: &ArchivedRun) {
         fn seed<S: SourceSpec>(state: &mut State<S>, archived: &ArchivedRun) {
-            let run = Run::from_archived(archived).unwrap();
+            let run = S::run_from_passenger(&archived.passenger).unwrap();
             let series = S::series_from_edge(archived.samples.clone()).unwrap();
             state.sample_store.track_series(&series);
             state.samples.insert(run.id, series);

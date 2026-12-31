@@ -15,9 +15,7 @@ use backend::{
         source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
         types::{
             position::{MtaSubwayPositionData, PositionData},
-            trip::{
-                MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData, SubwayStopStatus, TripData,
-            },
+            trip::{MtaSubwayTripData, TripData},
         },
     },
     source::Source,
@@ -56,11 +54,7 @@ fn subway_trip(
             stop_id: (*stop_id).into(),
             arrival: at + *offset,
             departure: at + *offset,
-            updated_at: at,
-            data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                status: SubwayStopStatus::EnRoute,
-                platform_edges: vec![],
-            }),
+            platform_edges: Vec::new(),
         })
         .collect();
     (trip, stops)

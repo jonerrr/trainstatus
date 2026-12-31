@@ -8,10 +8,7 @@ use backend::{
         ingestor::{IngestionChanges, SourceSnapshot},
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
-            trip::{
-                BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, StopVisit,
-                TripData, TripRun,
-            },
+            trip::{MtaBusData, StopVisit, TripData, TripRun},
         },
     },
     source::Source,
@@ -153,10 +150,7 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
                 stop_id: "S1".into(),
                 arrival: at + jiff::SignedDuration::from_secs(30),
                 departure: at + jiff::SignedDuration::from_secs(30),
-                updated_at: at,
-                data: StopTimeData::MtaBus(BusStopTimeData {
-                    schedule_relationship: StopScheduleRelationship::Scheduled,
-                }),
+                platform_edges: Vec::new(),
             }],
             positions: vec![VehicleObservation {
                 vehicle_id: "veh".into(),
@@ -164,7 +158,7 @@ async fn shapes_endpoint_serves_immutable_cached_shapes_and_validates_keys() {
                 stop_id: None,
                 updated_at: at,
                 data: PositionData::MtaBus(MtaBusPositionData {
-                    bearing: 0.0,
+                    bearing: Some(0.0),
                     passengers: None,
                     capacity: None,
                     status: None,

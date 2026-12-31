@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::content::ContentId;
-use super::format::{CODEC_MAGIC, FORMAT_EPOCH, MAX_CODEC_UNCOMPRESSED, payload_checksum};
+use super::format::{CODEC_FORMAT_VERSION, CODEC_MAGIC, MAX_CODEC_UNCOMPRESSED, payload_checksum};
 use super::sync::replace_file;
 
 const CODEC_HEADER_LEN: usize = 16;
@@ -17,6 +17,54 @@ pub fn record_digest<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<Content
     let mut hash = blake3::Hasher::new();
     ciborium::ser::into_writer(value, &mut hash)?;
     Ok(ContentId::from_bytes(*hash.finalize().as_bytes()))
+}
+
+/// Measure CBOR encoded byte length without allocating an output buffer.
+pub fn cbor_encoded_len<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<usize> {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    ciborium::ser::into_writer(value, &mut counter)?;
+    Ok(counter.0)
+}
+
+/// Return whether `value`'s CBOR encoding fits in `budget` bytes without buffering.
+pub fn fits_cbor_budget<T: Serialize + ?Sized>(value: &T, budget: usize) -> anyhow::Result<bool> {
+    struct Counter {
+        remaining: usize,
+        exceeded: bool,
+    }
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.remaining {
+                self.exceeded = true;
+                return Err(std::io::Error::other("cbor budget exceeded"));
+            }
+            self.remaining -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        remaining: budget,
+        exceeded: false,
+    };
+    let result = ciborium::ser::into_writer(value, &mut counter);
+    if counter.exceeded {
+        return Ok(false);
+    }
+    result?;
+    Ok(true)
 }
 
 /// Read a typed value from a codec file (`TSCB` envelope, zstd-compressed self-describing CBOR).
@@ -89,7 +137,7 @@ fn encode_codec_file<T: Serialize + ?Sized>(
 
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + compressed.len());
     out.extend_from_slice(&CODEC_MAGIC);
-    out.extend_from_slice(&FORMAT_EPOCH.to_le_bytes());
+    out.extend_from_slice(&CODEC_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(cbor.len() as u32).to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&compressed);
@@ -97,6 +145,21 @@ fn encode_codec_file<T: Serialize + ?Sized>(
 }
 
 pub fn decode_file_bytes<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    let cbor = decode_cbor_bytes(bytes)?;
+    ciborium::de::from_reader(Cursor::new(&cbor)).context("decode CBOR value")
+}
+
+/// Decodes a codec record and returns the BLAKE3 digest of its uncompressed CBOR bytes.
+pub fn decode_file_bytes_with_digest<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> anyhow::Result<(T, ContentId)> {
+    let cbor = decode_cbor_bytes(bytes)?;
+    let digest = ContentId::from_bytes(*blake3::hash(&cbor).as_bytes());
+    let value = ciborium::de::from_reader(Cursor::new(&cbor)).context("decode CBOR value")?;
+    Ok((value, digest))
+}
+
+fn decode_cbor_bytes(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     if bytes.len() < CODEC_HEADER_LEN {
         bail!("codec file too short");
     }
@@ -110,9 +173,9 @@ pub fn decode_file_bytes<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T>
         );
     }
 
-    let epoch = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if epoch != FORMAT_EPOCH {
-        bail!("unsupported codec format epoch {epoch} (expected {FORMAT_EPOCH})");
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != CODEC_FORMAT_VERSION {
+        bail!("unsupported codec format version {version} (expected {CODEC_FORMAT_VERSION})");
     }
 
     let uncompressed_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -131,7 +194,7 @@ pub fn decode_file_bytes<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T>
         bail!("codec payload checksum mismatch");
     }
 
-    ciborium::de::from_reader(Cursor::new(&cbor)).context("decode CBOR value")
+    Ok(cbor)
 }
 
 /// Stream-decompress with a hard ceiling so hostile zstd cannot allocate past the codec bound.

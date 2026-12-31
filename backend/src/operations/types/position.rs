@@ -1,6 +1,5 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use super::trip::SubwayStopStatus;
 use crate::geometry::Geom;
@@ -28,7 +27,8 @@ pub struct MtaSubwayPositionData {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MtaBusPositionData {
-    pub bearing: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearing: Option<f32>,
     pub passengers: Option<i32>,
     pub capacity: Option<i32>,
     pub status: Option<String>,
@@ -48,7 +48,7 @@ pub enum PositionData {
     NjtBus(NjtBusPositionData),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum OccupancyStatus {
     #[default]
     Empty,
@@ -113,7 +113,8 @@ impl OccupancyStatus {
 pub struct MtaBusSampleData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deviation: Option<i32>,
-    pub bearing: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearing: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passengers: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

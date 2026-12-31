@@ -12,35 +12,11 @@ use super::format::{
 };
 use super::sync::{create_dir_durable, replace_file, truncate_durable};
 
-/// Checkpoint-derived replay boundary (`generation`, `sequence`).
+/// Monotonic journal record identity and checkpoint replay boundary.
+/// Survives `reset()` via `generation`; `sequence` restarts per generation.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
-pub struct JournalWatermark {
-    pub generation: u64,
-    pub sequence: u64,
-}
-
-impl From<JournalRecordId> for JournalWatermark {
-    fn from(id: JournalRecordId) -> Self {
-        Self {
-            generation: id.generation,
-            sequence: id.sequence,
-        }
-    }
-}
-
-impl From<JournalWatermark> for JournalRecordId {
-    fn from(w: JournalWatermark) -> Self {
-        Self {
-            generation: w.generation,
-            sequence: w.sequence,
-        }
-    }
-}
-
-/// Monotonic journal record identity. Survives `reset()` via `generation`; `sequence` restarts per generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JournalRecordId {
     pub generation: u64,
     pub sequence: u64,
@@ -55,34 +31,11 @@ pub struct JournalReplaySummary {
     pub frames_replayed: u64,
 }
 
-/// Options for [`Journal::open_with_watermark`] when a checkpoint already exists.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct JournalOpenOptions {
-    /// Last record durably reflected in a checkpoint, absent for a fresh store.
-    pub watermark: Option<JournalWatermark>,
-    /// Explicit generation for initializing a missing journal.
-    pub initial_generation: Option<u64>,
-}
-
-impl JournalOpenOptions {
-    pub fn after_checkpoint(watermark: JournalWatermark) -> Self {
-        Self {
-            watermark: Some(watermark),
-            initial_generation: None,
-        }
-    }
-
-    pub fn with_initial_generation(mut self, generation: u64) -> Self {
-        self.initial_generation = Some(generation);
-        self
-    }
-}
-
 /// Append-only typed journal with zstd-compressed CBOR frames, generation-scoped sequences,
 /// durable tail recovery, and poisoned state.
 ///
-/// **Operations / Alerts:** persist `JournalWatermark` in checkpoints; on startup call
-/// [`Journal::open_with_watermark`] (recovery may truncate tails); skip frames with `id <= watermark`.
+/// **Operations:** persist `JournalRecordId` in checkpoints; on startup call
+/// [`Journal::open_with_watermark_replay`] (recovery may truncate tails); skip frames with `id <= watermark`.
 #[derive(Debug)]
 pub struct Journal<T> {
     path: PathBuf,
@@ -116,7 +69,22 @@ impl std::error::Error for JournalPoisoned {}
 #[derive(Clone, Copy, Debug)]
 enum ScanMode {
     Recover,
+    #[cfg(test)]
     ReadOnly,
+}
+
+impl ScanMode {
+    fn is_read_only(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::ReadOnly)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
 }
 
 impl<T> Journal<T>
@@ -124,15 +92,13 @@ where
     T: Serialize + DeserializeOwned,
 {
     /// Open with generation floor enforcement, recover tails, and return decoded records (`id > watermark` only).
-    ///
-    /// A short final frame is recoverable only if its remaining bytes contain no
-    /// sealed frame header; otherwise opening fails without truncating the file.
+    #[cfg(test)]
     pub fn open_with_watermark(
         path: &Path,
-        options: JournalOpenOptions,
+        watermark: Option<JournalRecordId>,
     ) -> anyhow::Result<(Self, Vec<T>)> {
         let mut records = Vec::new();
-        let (journal, _) = Self::open_with_watermark_replay(path, options, |_id, payload| {
+        let (journal, _) = Self::open_with_watermark_replay(path, watermark, |_id, payload| {
             let value: T =
                 ciborium::de::from_reader(payload).context("decode journal record CBOR")?;
             records.push(value);
@@ -144,30 +110,21 @@ where
     /// Recover journal tails, enforce generation floor, and stream frames with `id > watermark` to `replay`.
     pub fn open_with_watermark_replay<F>(
         path: &Path,
-        options: JournalOpenOptions,
+        watermark: Option<JournalRecordId>,
         mut replay: F,
     ) -> anyhow::Result<(Self, JournalReplaySummary)>
     where
         F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
     {
-        let watermark = options.watermark;
         anyhow::ensure!(
-            watermark.is_none() || path.exists() || options.initial_generation.is_some(),
+            watermark.is_none() || path.exists(),
             "checkpoint references missing journal {}",
             path.display()
         );
         let floor = watermark.map_or(0, |mark| mark.generation);
-        let initial = options.initial_generation.unwrap_or(floor);
         ensure_parent_durable(path)?;
 
-        let summary = scan_journal(
-            path,
-            ScanMode::Recover,
-            floor,
-            initial,
-            watermark,
-            &mut replay,
-        )?;
+        let summary = scan_journal(path, ScanMode::Recover, floor, watermark, &mut replay)?;
 
         let mut file = OpenOptions::new()
             .read(true)
@@ -194,16 +151,18 @@ where
     }
 
     /// Open without a checkpoint watermark (fresh storage).
+    #[cfg(test)]
     pub fn open(path: &Path) -> anyhow::Result<(Self, Vec<T>)> {
-        Self::open_with_watermark(path, JournalOpenOptions::default())
+        Self::open_with_watermark(path, None)
     }
 
     /// Read-only replay of all frames (no watermark filter).
+    #[cfg(test)]
     pub fn replay_records<F>(path: &Path, mut replay: F) -> anyhow::Result<JournalReplaySummary>
     where
         F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
     {
-        scan_journal(path, ScanMode::ReadOnly, 0, 0, None, &mut replay)
+        scan_journal(path, ScanMode::ReadOnly, 0, None, &mut replay)
     }
 
     pub fn append(&mut self, record: &T) -> anyhow::Result<()> {
@@ -329,26 +288,20 @@ fn scan_journal<F>(
     path: &Path,
     mode: ScanMode,
     generation_floor: u64,
-    initial_generation: u64,
-    watermark: Option<JournalWatermark>,
+    watermark: Option<JournalRecordId>,
     replay: &mut F,
 ) -> anyhow::Result<JournalReplaySummary>
 where
     F: FnMut(JournalRecordId, &mut dyn Read) -> anyhow::Result<()>,
 {
     if !path.exists() {
-        if matches!(mode, ScanMode::ReadOnly) {
+        if mode.is_read_only() {
             bail!("journal {} does not exist", path.display());
         }
-        if initial_generation < generation_floor {
-            bail!(
-                "initial journal generation {initial_generation} is below checkpoint generation {generation_floor}"
-            );
-        }
-        let header = journal_header_bytes(initial_generation);
+        let header = journal_header_bytes(generation_floor);
         replace_file(path, |file| file.write_all(&header)).context("initialize empty journal")?;
         return Ok(JournalReplaySummary {
-            generation: initial_generation,
+            generation: generation_floor,
             next_sequence: 0,
             durable_end: JOURNAL_HEADER_LEN as u64,
             frames_replayed: 0,
@@ -385,9 +338,14 @@ where
         let header = match read_frame_header(&mut file, file_len - offset) {
             HeaderRead::Complete(h) => h,
             HeaderRead::IncompleteTail => {
-                if matches!(mode, ScanMode::ReadOnly) {
+                if mode.is_read_only() {
                     bail!("journal has incomplete tail at offset {offset}");
                 }
+                tracing::warn!(
+                    path = %path.display(),
+                    offset,
+                    "truncating incomplete journal tail"
+                );
                 truncate_durable(path, offset).with_context(|| {
                     format!(
                         "truncate incomplete journal tail at offset {offset} in {}",
@@ -396,7 +354,26 @@ where
                 })?;
                 break;
             }
-            HeaderRead::Corrupt(err) => return Err(err).context("journal frame header corrupt"),
+            HeaderRead::Corrupt(err) => {
+                if matches!(mode, ScanMode::Recover)
+                    && !has_sealed_frame_header_after(&mut file, offset + 1, file_len)?
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        offset,
+                        error = %format_args!("{err:#}"),
+                        "truncating torn journal tail with no following sealed header"
+                    );
+                    truncate_durable(path, offset).with_context(|| {
+                        format!(
+                            "truncate torn journal tail at offset {offset} in {}",
+                            path.display()
+                        )
+                    })?;
+                    break;
+                }
+                return Err(err).context("journal frame header corrupt");
+            }
         };
 
         if header.generation != generation {
@@ -426,27 +403,30 @@ where
         let payload_available = file_len.saturating_sub(payload_start);
 
         if header.payload_len as u64 > payload_available {
-            let mut tail = vec![0u8; payload_available as usize];
-            file.seek(SeekFrom::Start(payload_start))?;
-            file.read_exact(&mut tail)
-                .context("read journal frame tail for length validation")?;
             // The unfinished payload can precede later established frames. Checking
             // only its first bytes would mistake a corrupted length for a torn tail
             // and discard those frames during recovery. Fail closed if any sealed
             // frame header survives in the remaining bytes.
-            if tail.windows(FRAME_HEADER_LEN).any(frame_header_valid) {
+            if has_sealed_frame_header_after(&mut file, payload_start, file_len)? {
                 bail!(
                     "corrupt journal frame payload length {} at offset {offset} ({payload_available} bytes follow)",
                     header.payload_len
                 );
             }
-            if matches!(mode, ScanMode::ReadOnly) {
+            if mode.is_read_only() {
                 bail!(
                     "journal frame body short at offset {offset}: declared {} bytes, {} available",
                     header.payload_len,
                     payload_available
                 );
             }
+            tracing::warn!(
+                path = %path.display(),
+                offset,
+                declared_len = header.payload_len,
+                available = payload_available,
+                "truncating incomplete journal frame tail"
+            );
             truncate_durable(path, offset).with_context(|| {
                 format!(
                     "truncate incomplete journal frame at offset {offset} in {}",
@@ -467,6 +447,24 @@ where
             &payload,
         );
         if body_checksum != header.body_checksum {
+            if matches!(mode, ScanMode::Recover)
+                && !has_sealed_frame_header_after(&mut file, payload_start, file_len)?
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    offset,
+                    generation = header.generation,
+                    sequence = header.sequence,
+                    "truncating torn journal tail with checksum mismatch and no following sealed header"
+                );
+                truncate_durable(path, offset).with_context(|| {
+                    format!(
+                        "truncate torn journal frame at offset {offset} in {}",
+                        path.display()
+                    )
+                })?;
+                break;
+            }
             bail!(
                 "journal frame body checksum mismatch at generation {} sequence {}",
                 header.generation,
@@ -478,7 +476,7 @@ where
             generation: header.generation,
             sequence: header.sequence,
         };
-        if !watermark.is_some_and(|mark| id <= JournalRecordId::from(mark)) {
+        if !watermark.is_some_and(|mark| id <= mark) {
             let decoder =
                 zstd::Decoder::new(Cursor::new(payload.as_slice())).with_context(|| {
                     format!(
@@ -550,6 +548,39 @@ enum HeaderRead {
     Complete(ParsedFrameHeader),
     IncompleteTail,
     Corrupt(anyhow::Error),
+}
+
+fn has_sealed_frame_header_after(
+    file: &mut File,
+    start: u64,
+    file_len: u64,
+) -> anyhow::Result<bool> {
+    if file_len.saturating_sub(start) < FRAME_HEADER_LEN as u64 {
+        return Ok(false);
+    }
+    const CHUNK_LEN: usize = 64 * 1024;
+    let overlap = FRAME_HEADER_LEN - 1;
+    let mut buf = vec![0u8; CHUNK_LEN + overlap];
+    let mut carry = 0usize;
+    let mut remaining = file_len - start;
+    file.seek(SeekFrom::Start(start))
+        .context("seek journal for sealed frame scan")?;
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK_LEN as u64) as usize;
+        file.read_exact(&mut buf[carry..carry + to_read])
+            .context("read journal for sealed frame scan")?;
+        let total = carry + to_read;
+        if buf[..total]
+            .windows(FRAME_HEADER_LEN)
+            .any(frame_header_valid)
+        {
+            return Ok(true);
+        }
+        remaining -= to_read as u64;
+        carry = total.min(overlap);
+        buf.copy_within(total - carry..total, 0);
+    }
+    Ok(false)
 }
 
 fn frame_header_valid(bytes: &[u8]) -> bool {

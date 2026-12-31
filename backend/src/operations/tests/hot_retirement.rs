@@ -2,9 +2,7 @@ use crate::network::{assets::ShapeAssets, dataset::NetworkDataset, index::Networ
 use crate::operations::identity::{RunId, RunRef};
 use crate::operations::samples::SourceSampleSeries;
 use crate::operations::types::position::{NjtBusPositionData, PositionData, VehicleObservation};
-use crate::operations::types::trip::{
-    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
-};
+use crate::operations::types::trip::{NjtBusData, StopVisit, TripData, TripRun};
 use crate::operations::{
     archive::ArchivedRun,
     native_poll::{PreparedPoll, apply_prepared, prepare_poll},
@@ -19,8 +17,8 @@ fn archived_run(provider: &str, at: Timestamp) -> ArchivedRun {
         provider,
         at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
     );
-    ArchivedRun {
-        trip: TripRun {
+    ArchivedRun::for_test(
+        TripRun {
             id,
             original_id: provider.into(),
             vehicle_id: format!("{provider}-bus"),
@@ -35,20 +33,17 @@ fn archived_run(provider: &str, at: Timestamp) -> ArchivedRun {
                 headsign: "A".into(),
             }),
         },
-        visits: vec![StopVisit {
+        vec![StopVisit {
             trip_id: id,
             stop_sequence: 0,
             stop_id: "STOP".into(),
             arrival: at,
             departure: at,
-            updated_at: at,
-            data: StopTimeData::NjtBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         }],
-        samples: SourceSampleSeries::empty(Source::NjtBus),
-        shapes: vec![],
-        min_call: at,
-        max_call: at,
-    }
+        vec![],
+        SourceSampleSeries::empty(Source::NjtBus),
+    )
 }
 
 #[test]
@@ -57,7 +52,7 @@ fn retired_run_can_be_reopened_from_archive_without_stale_selection() {
         .to_timestamp(jiff::civil::date(2026, 6, 1).at(10, 0, 0, 0))
         .unwrap();
     let archived = archived_run("retire", t);
-    let run_id = archived.trip.id;
+    let run_id = archived.passenger.id();
     let context = super::support::TempStore::new();
     let mut state = context.active(Source::NjtBus);
     state.seed_run(&archived);
@@ -87,9 +82,9 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
         .unwrap();
     let now = t + jiff::SignedDuration::from_hours(3);
     let live = archived_run("live", t);
-    let live_id = live.trip.id;
+    let live_id = live.passenger.id();
     let stale = archived_run("stale", t);
-    let stale_id = stale.trip.id;
+    let stale_id = stale.passenger.id();
     let context = super::support::TempStore::new();
     let mut state = context.active(Source::NjtBus);
     state.seed_run(&live);
@@ -112,7 +107,10 @@ fn prune_stale_positions_keeps_recent_unlinked_but_drops_archived_vehicle() {
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
     let PreparedPoll { frame, .. } = prepare_poll(
         &state,
-        &[(live.trip, live.visits), (stale.trip, stale.visits)],
+        &[
+            (live.passenger.to_trip(), live.passenger.stop_times()),
+            (stale.passenger.to_trip(), stale.passenger.stop_times()),
+        ],
         vec![
             obs(
                 "recent-unlinked",

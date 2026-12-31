@@ -5,6 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use utoipa::ToSchema;
 
 use crate::source::Source;
+use crate::storage::content::{
+    deserialize_digest, format_hex, parse_hex_bytes, serialize_digest, to_hex,
+};
 
 /// Stable identifier for one scheduled run occurrence within a source.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, ToSchema)]
@@ -35,7 +38,7 @@ impl RunId {
     }
 
     pub fn to_hex(&self) -> String {
-        encode_hex(&self.0)
+        to_hex(&self.0)
     }
 
     /// GTFS scheduled bus runs: provider trip id and resolved GTFS service date only.
@@ -134,7 +137,7 @@ impl<'de> Deserialize<'de> for RunId {
 
 impl std::fmt::Display for RunId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(hex_str(&hex_ascii(&self.0)))
+        format_hex(&self.0, formatter)
     }
 }
 
@@ -142,77 +145,9 @@ impl std::str::FromStr for RunId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        decode_hex(s)
-    }
-}
-
-fn hex_ascii(bytes: &[u8; 32]) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = [0; 64];
-    for (index, byte) in bytes.iter().enumerate() {
-        output[index * 2] = HEX[usize::from(byte >> 4)];
-        output[index * 2 + 1] = HEX[usize::from(byte & 0xf)];
-    }
-    output
-}
-
-fn hex_str(bytes: &[u8; 64]) -> &str {
-    std::str::from_utf8(bytes).expect("hexadecimal is ASCII")
-}
-
-fn encode_hex(bytes: &[u8; 32]) -> String {
-    hex_str(&hex_ascii(bytes)).to_owned()
-}
-
-fn serialize_digest<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-        serializer.serialize_str(hex_str(&hex_ascii(bytes)))
-    } else {
-        serializer.serialize_bytes(bytes)
-    }
-}
-
-fn deserialize_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
-    struct DigestVisitor;
-    impl serde::de::Visitor<'_> for DigestVisitor {
-        type Value = [u8; 32];
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a 32-byte identifier or 64-character hexadecimal string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            decode_hex(value).map(|id| id.0).map_err(E::custom)
-        }
-
-        fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-            value
-                .try_into()
-                .map_err(|_| E::invalid_length(value.len(), &self))
-        }
-    }
-    deserializer.deserialize_any(DigestVisitor)
-}
-
-fn decode_hex(hex: &str) -> Result<RunId, String> {
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("run id must be a 64-character hex string".into());
-    }
-    let mut out = [0u8; 32];
-    for (index, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let high = from_hex_digit(chunk[0])?;
-        let low = from_hex_digit(chunk[1])?;
-        out[index] = (high << 4) | low;
-    }
-    Ok(RunId(out))
-}
-
-fn from_hex_digit(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err("invalid hex digit".into()),
+        parse_hex_bytes(s, true)
+            .map(Self)
+            .map_err(|_| "run id must be a 64-character hex string".into())
     }
 }
 

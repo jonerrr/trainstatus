@@ -6,7 +6,7 @@ use backend::{
         source::CollectedSnapshot,
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
-            trip::{BusStopTimeData, MtaBusData, StopTimeData, StopVisit, TripData, TripRun},
+            trip::{MtaBusData, StopVisit, TripData, TripRun},
         },
     },
     source::Source,
@@ -42,8 +42,7 @@ fn collected_trip(route_id: &str, stop_ids: &[&str]) -> CollectedSnapshot {
                 stop_id: (*stop).into(),
                 arrival,
                 departure: arrival,
-                updated_at: now,
-                data: StopTimeData::MtaBus(BusStopTimeData::default()),
+                platform_edges: Vec::new(),
             }
         })
         .collect();
@@ -100,7 +99,7 @@ async fn nearby_historical_times_keep_their_own_samples_in_both_request_orders()
         geom: Some(Geom::from(geo::Point::new(-73.950969, 40.724258))),
         updated_at: at,
         data: PositionData::MtaBus(MtaBusPositionData {
-            bearing: 0.0,
+            bearing: Some(0.0),
             passengers: None,
             capacity: None,
             status: None,
@@ -177,7 +176,7 @@ async fn historical_inputs_use_final_departure_and_past_history_points() {
         geom: Some(Geom::from(old_point)),
         updated_at: observed_at,
         data: PositionData::MtaBus(MtaBusPositionData {
-            bearing: 0.0,
+            bearing: Some(0.0),
             passengers: None,
             capacity: None,
             status: None,

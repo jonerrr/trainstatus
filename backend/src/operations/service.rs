@@ -10,8 +10,7 @@
 //!   assignment and status text, MTA bus passengers/capacity/status, NJT occupancy, and
 //!   the observation time. Coordinates and bearing belong to the map transport.
 //! - Calls: CSR `call_offsets`, `base_time`-relative `arrival`, optional `dwell`,
-//!   frozen-visit `last_seen_at`, subway `stop_status` and `platform_edges`, and optional
-//!   bus `schedule_relationship`.
+//!   and subway `platform_edges`.
 use super::identity::RunId;
 use super::types::{
     position::VehicleObservation,

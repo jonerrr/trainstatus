@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::network::types::stop::Borough;
+use super::stop::Borough;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Route {

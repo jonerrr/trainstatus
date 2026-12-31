@@ -1,8 +1,6 @@
 //! Shared operations owner: hot state, journal, checkpoints, and archive.
 
-use super::archive::{
-    ArchiveBatch, ArchiveStore, PartitionBounds, archived_path, build_dictionary,
-};
+use super::archive::{ArchiveBatch, ArchiveStore, PartitionBounds, archived_path};
 use super::checkpoint;
 use super::cold::{ArchiveConfig, ColdArchiveStore};
 use super::history::{
@@ -20,10 +18,10 @@ use super::samples::SampleStore;
 use super::source::CollectedSnapshot;
 use super::types::trip::TripRun;
 use crate::network::assets::ShapeAssets;
-use crate::network::index::{IndexedStop, NetworkIndex, NetworkRevision};
+use crate::network::index::{NetworkIndex, NetworkRevision};
 use crate::source::Source;
 use crate::storage::content::ContentId;
-use crate::storage::journal::{Journal, JournalOpenOptions, JournalRecordId, JournalWatermark};
+use crate::storage::journal::{Journal, JournalRecordId};
 use crate::storage::store::Storage;
 use crate::utils::clock::{Clock, trunc_micros};
 use anyhow::Context;
@@ -105,15 +103,32 @@ struct SourceWriter {
     maintenance_blocked: bool,
     live_snapshots: Option<LiveSnapshots>,
     unhealthy: Arc<[AtomicBool; Source::ALL.len()]>,
+    fenced: Arc<[AtomicBool; Source::ALL.len()]>,
     clock: Clock,
+}
+
+/// The writer thread only exits early by panicking, which `update_health` cannot report.
+struct WriterExitGuard {
+    source: Source,
+    unhealthy: Arc<[AtomicBool; Source::ALL.len()]>,
+    fenced: Arc<[AtomicBool; Source::ALL.len()]>,
+}
+
+impl Drop for WriterExitGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.fenced[self.source.index()].store(true, Ordering::Release);
+            self.unhealthy[self.source.index()].store(true, Ordering::Release);
+        }
+    }
 }
 
 impl SourceWriter {
     fn update_health(&self) {
-        self.unhealthy[self.source.index()].store(
-            self.maintenance_blocked || self.journal.is_poisoned(),
-            Ordering::Release,
-        );
+        let poisoned = self.journal.is_poisoned();
+        self.fenced[self.source.index()].store(poisoned, Ordering::Release);
+        self.unhealthy[self.source.index()]
+            .store(self.maintenance_blocked || poisoned, Ordering::Release);
     }
 
     fn handle_commit(
@@ -150,7 +165,7 @@ impl SourceWriter {
         } = ensure_static_references(source, snapshot, revision)?;
         if (self.maintenance_blocked
             || self.frames_since_checkpoint >= MAX_JOURNAL_FRAMES_WITHOUT_CHECKPOINT)
-            && let Err(error) = maintain(self, hot, revision, self.clock.now())
+            && let Err(error) = maintain(self, hot, self.clock.now())
         {
             record_maintenance_failure(self, &error);
             return Err(anyhow::Error::new(OperationsMaintenancePending {
@@ -158,10 +173,11 @@ impl SourceWriter {
                 detail: format!("{error:#}"),
             }));
         }
-        let inputs = normalize_inputs(source, trips)?;
-        let locators = {
+        let (inputs, locators) = {
             let guard = hot.read().expect("operations hot read lock");
-            run_locators(&inputs, &positions, &guard.active)
+            let inputs = normalize_inputs(source, trips, &guard.active)?;
+            let locators = run_locators(&inputs, &positions, &guard.active);
+            (inputs, locators)
         };
         let reopened = self.archive.shadow_runs_with_refs(&locators)?;
         let PreparedPoll {
@@ -290,6 +306,7 @@ pub struct OperationsOwner {
     // Declared before `_storage` so writer threads exit before the root lock is released.
     sources: Arc<[SourceHandle; Source::ALL.len()]>,
     unhealthy: Arc<[AtomicBool; Source::ALL.len()]>,
+    fenced: Arc<[AtomicBool; Source::ALL.len()]>,
     _storage: Storage,
 }
 
@@ -302,22 +319,42 @@ impl OperationsOwner {
         archive_config: Option<ArchiveConfig>,
     ) -> anyhow::Result<Arc<Self>> {
         let root = storage.directory("operations")?;
-        let cold = archive_config.map(ColdArchiveStore::open).transpose()?;
         let unhealthy: Arc<[AtomicBool; Source::ALL.len()]> =
             Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
-        let mut handles = Vec::with_capacity(Source::ALL.len());
+        let fenced: Arc<[AtomicBool; Source::ALL.len()]> =
+            Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+        let mut opened = Vec::with_capacity(Source::ALL.len());
         for source in Source::ALL {
-            let mut assets = network_index.shape_assets(storage.root(), source)?;
-            if let Some(cold) = &cold {
-                assets = assets.with_fallback(cold.shapes(source));
+            let assets = network_index.shape_assets(storage.root(), source)?;
+            let (active, writer) = open_source_writer(source, &root, assets.clone(), &clock)?;
+            opened.push((source, assets, active, writer));
+        }
+        for (source, _, _, writer) in &opened {
+            if let Some(date) = writer.archive.newest_cold_date() {
+                let config = archive_config.as_ref().with_context(|| {
+                    format!("TRAINSTATUS_ARCHIVE_DIR required for {source} history")
+                })?;
+                // Check read-only before ColdArchiveStore::open creates locks or shape indexes.
+                ColdArchiveStore::verify_day(&config.root, &writer.archive, *source, date)
+                    .with_context(|| {
+                        format!(
+                            "TRAINSTATUS_ARCHIVE_DIR {} does not hold {source} history",
+                            config.root.display()
+                        )
+                    })?;
             }
-            let (active, mut writer) = open_source_writer(source, &root, assets.clone(), &clock)?;
-            anyhow::ensure!(
-                cold.is_some() || !writer.archive.has_cold_days(),
-                "TRAINSTATUS_ARCHIVE_DIR required for {source} history"
-            );
+        }
+        let cold = archive_config.map(ColdArchiveStore::open).transpose()?;
+        let mut handles = Vec::with_capacity(Source::ALL.len());
+        for (source, assets, active, mut writer) in opened {
             writer.live_snapshots = live_snapshots.clone();
             writer.unhealthy = Arc::clone(&unhealthy);
+            writer.fenced = Arc::clone(&fenced);
+            let exit_guard = WriterExitGuard {
+                source,
+                unhealthy: Arc::clone(&unhealthy),
+                fenced: Arc::clone(&fenced),
+            };
             let hot = Arc::new(RwLock::new(HotReadState {
                 active,
                 archive: writer.archive.clone(),
@@ -327,6 +364,7 @@ impl OperationsOwner {
             let worker = std::thread::Builder::new()
                 .name(format!("ops-writer-{}", source.as_str()))
                 .spawn(move || {
+                    let _exit_guard = exit_guard;
                     for request in rx {
                         match request {
                             WriterRequest::Commit {
@@ -343,9 +381,7 @@ impl OperationsOwner {
                                 writer.update_health();
                                 reply.send(result);
                                 if due {
-                                    if let Err(error) =
-                                        maintain(&mut writer, &thread_hot, &revision, now)
-                                    {
+                                    if let Err(error) = maintain(&mut writer, &thread_hot, now) {
                                         record_maintenance_failure(&mut writer, &error);
                                     }
                                     writer.update_health();
@@ -396,14 +432,19 @@ impl OperationsOwner {
                 worker: Mutex::new(Some(worker)),
             });
         }
-        let sources: Arc<[SourceHandle; 3]> =
-            Arc::new([handles.remove(0), handles.remove(0), handles.remove(0)]);
+        let sources: Arc<[SourceHandle; Source::ALL.len()]> = Arc::new(
+            handles
+                .try_into()
+                .ok()
+                .expect("one writer handle per source"),
+        );
         Ok(Arc::new(Self {
             clock,
             network_index,
             cold,
             sources,
             unhealthy,
+            fenced,
             _storage: storage,
         }))
     }
@@ -420,51 +461,120 @@ impl OperationsOwner {
     }
 
     pub fn run_archive_maintenance(&self) -> anyhow::Result<usize> {
+        self.run_archive_maintenance_until(|| false)
+    }
+
+    pub fn run_archive_maintenance_until(
+        &self,
+        should_stop: impl Fn() -> bool,
+    ) -> anyhow::Result<usize> {
         let Some(cold) = &self.cold else {
             return Ok(0);
         };
         let _maintenance = cold.maintenance.lock().unwrap();
         let mut moved = 0;
+        let mut first_error: Option<anyhow::Error> = None;
         for source in Source::ALL {
-            let cutoff = service_date(source, self.clock.now())
-                .checked_sub(jiff::ToSpan::days(i64::from(cold.hot_retention_days)))?;
-            let handle = &self.sources[source.index()];
-            let (reply, result) = mpsc::sync_channel(1);
-            self.dispatch(source, WriterRequest::ArchiveSnapshot(reply))?;
-            let (archive, active) = result
-                .recv()
-                .context("operations writer dropped archive snapshot")?;
+            if should_stop() {
+                break;
+            }
+            let cutoff = match service_date(source, self.clock.now())
+                .checked_sub(jiff::ToSpan::days(i64::from(cold.hot_retention_days)))
+            {
+                Ok(cutoff) => cutoff,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "trainstatus.archive.source_failed",
+                        {
+                            trainstatus.source = source.as_str(),
+                            error = %format_args!("{error:#}"),
+                        },
+                        "failed to compute archive cutoff; continuing with remaining sources"
+                    );
+                    first_error.get_or_insert_with(|| error.into());
+                    continue;
+                }
+            };
+            let (archive, active) = match (|| -> anyhow::Result<_> {
+                let (reply, result) = mpsc::sync_channel(1);
+                self.dispatch(source, WriterRequest::ArchiveSnapshot(reply))?;
+                result
+                    .recv()
+                    .context("operations writer dropped archive snapshot")
+            })() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "trainstatus.archive.source_failed",
+                        {
+                            trainstatus.source = source.as_str(),
+                            error = %format_args!("{error:#}"),
+                        },
+                        "failed to read archive snapshot; continuing with remaining sources"
+                    );
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
             for date in archive.partition_dates() {
+                if should_stop() {
+                    break;
+                }
                 if date > cutoff || active.contains(&date) {
                     continue;
                 }
-                let bounds = cold.seal_day(&archive, source, date, &handle.assets)?;
-                let (reply, result) = mpsc::sync_channel(1);
-                self.dispatch(
-                    source,
-                    WriterRequest::Handoff {
-                        date,
-                        expected: archive.partition(date)?.clone(),
-                        cold: bounds,
-                        reply,
-                    },
-                )?;
-                if result
-                    .recv()
-                    .context("operations writer dropped handoff reply")??
-                {
-                    moved += 1;
-                    if let Some(metrics) = crate::telemetry::metrics::metrics() {
-                        metrics.record_archive_pruned(source, 1);
+                let result = (|| -> anyhow::Result<bool> {
+                    let bounds = cold.seal_day(&archive, source, date)?;
+                    let (reply, result) = mpsc::sync_channel(1);
+                    self.dispatch(
+                        source,
+                        WriterRequest::Handoff {
+                            date,
+                            expected: archive.partition(date)?.clone(),
+                            cold: bounds,
+                            reply,
+                        },
+                    )?;
+                    result
+                        .recv()
+                        .context("operations writer dropped handoff reply")?
+                })();
+                match result {
+                    Ok(true) => {
+                        moved += 1;
+                        if let Some(metrics) = crate::telemetry::metrics::metrics() {
+                            metrics.record_archive_pruned(source, 1);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "trainstatus.archive.day_failed",
+                            {
+                                trainstatus.source = source.as_str(),
+                                service_date = %date,
+                                error = %format_args!("{error:#}"),
+                            },
+                            "failed to archive day; continuing with remaining days"
+                        );
+                        first_error.get_or_insert(error);
                     }
                 }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(moved)
     }
 
     pub fn unhealthy_flags(&self) -> Arc<[AtomicBool; Source::ALL.len()]> {
         Arc::clone(&self.unhealthy)
+    }
+
+    /// Sources that cannot accept writes until storage is reopened.
+    pub fn fenced_flags(&self) -> Arc<[AtomicBool; Source::ALL.len()]> {
+        Arc::clone(&self.fenced)
     }
 
     pub fn network_index(&self) -> &NetworkIndex {
@@ -630,11 +740,8 @@ impl OperationsOwner {
         source: Source,
         at: Timestamp,
     ) -> anyhow::Result<RetainedTrajectories> {
-        let HistoryWindow {
-            service,
-            gps,
-            dictionary,
-        } = self.load_window(source, at, None, HistoryProjection::Trajectory)?;
+        let HistoryWindow { service, gps } =
+            self.load_window(source, at, None, HistoryProjection::Trajectory)?;
         let network = if service.trips.is_empty() {
             None
         } else {
@@ -642,7 +749,6 @@ impl OperationsOwner {
                 source,
                 &service,
                 &self.network_index,
-                &dictionary,
                 &self.sources[source.index()].assets,
             )?)
         };
@@ -773,16 +879,16 @@ fn open_source_writer(
     clock: &Clock,
 ) -> anyhow::Result<(ActiveState, SourceWriter)> {
     let source_dir = root.join(source.as_str());
-    std::fs::create_dir_all(&source_dir)?;
+    crate::storage::sync::create_dir_durable(&source_dir)?;
     let checkpoint_dir = source_dir.join("checkpoint");
-    std::fs::create_dir_all(&checkpoint_dir)?;
+    crate::storage::sync::create_dir_durable(&checkpoint_dir)?;
     let journal_path = source_dir.join("journal");
     let sample_store = SampleStore::open(source_dir.join("blocks"))?;
     let checkpoint::LoadedCheckpoint { mut active, head } =
         checkpoint::load_active(&checkpoint_dir, source, sample_store.clone())?;
     let watermark = head.as_ref().map(|head| head.watermark);
     let mut last_checkpoint_at = head.as_ref().map(|head| head.checkpointed_at);
-    let journal_options = if head.is_some() {
+    let journal_watermark = if head.is_some() {
         let mark = watermark.context("checkpoint manifest missing journal watermark")?;
         if !journal_path.exists() {
             anyhow::bail!(
@@ -790,9 +896,9 @@ fn open_source_writer(
                 journal_path.display()
             );
         }
-        JournalOpenOptions::after_checkpoint(JournalWatermark::from(mark))
+        Some(mark)
     } else {
-        JournalOpenOptions::default()
+        None
     };
     let mut archive = ArchiveStore::open(archived_path(root, source), source, sample_store)?;
     if let Some(head) = &head {
@@ -803,7 +909,7 @@ fn open_source_writer(
     }
     let mut max_replayed = None;
     let (mut journal, _) =
-        Journal::open_with_watermark_replay(&journal_path, journal_options, |id, reader| {
+        Journal::open_with_watermark_replay(&journal_path, journal_watermark, |id, reader| {
             let frame: AcceptedPoll =
                 ciborium::de::from_reader(reader).context("decode operations journal frame")?;
             let baselines = frame
@@ -836,7 +942,7 @@ fn open_source_writer(
             checkpointed_at,
         )?;
         journal.reset()?;
-        archive.collect_garbage(&checkpoint_dir)?;
+        collect_garbage(source, &archive, &checkpoint_dir);
         last_checkpoint_at = Some(checkpointed_at);
     } else if let Some(watermark_id) = watermark {
         let next = journal.next_record_id();
@@ -857,6 +963,7 @@ fn open_source_writer(
         maintenance_blocked: false,
         live_snapshots: None,
         unhealthy: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
+        fenced: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
         clock: clock.clone(),
     };
     Ok((active, writer))
@@ -888,11 +995,10 @@ fn run_locators(
 fn maintain(
     writer: &mut SourceWriter,
     hot: &RwLock<HotReadState>,
-    revision: &NetworkRevision,
     now: Timestamp,
 ) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
-    maybe_archive(writer, hot, revision, now)?;
+    maybe_archive(writer, hot, now)?;
     let retire_us = start.elapsed().as_micros() as u64;
     let watermark = writer
         .last_appended
@@ -959,19 +1065,51 @@ fn write_checkpoint(
         guard.archive = writer.archive.clone();
     }
     writer.journal.reset()?;
-    writer.archive.collect_garbage(&writer.checkpoint_dir)?;
+    collect_garbage(writer.source, &writer.archive, &writer.checkpoint_dir);
     Ok(())
 }
 
-/// Duplicate occurrences in one poll: highest `updated_at`, first row on ties.
+/// The checkpoint is already durable, so unreadable history must not fail it or block
+/// live ingestion. A failed trace deletes nothing and the next checkpoint retries.
+fn collect_garbage(source: Source, archive: &ArchiveStore, checkpoint_dir: &Path) {
+    if let Err(error) = archive.collect_garbage(checkpoint_dir) {
+        tracing::warn!(
+            name: "trainstatus.operations.gc_failed",
+            {
+                trainstatus.source = source.as_str(),
+                error.message = %format_args!("{error:#}"),
+            },
+            "operations garbage collection failed"
+        );
+        if let Some(metrics) = crate::telemetry::metrics::metrics() {
+            metrics.record_operations_gc_failure(source);
+        }
+    }
+}
+
+/// Duplicate occurrences in one poll: keep the previously assigned vehicle while it
+/// still reports; otherwise pick the highest `updated_at`, first row on ties.
 pub fn select_poll_run_winner(
     entries: Vec<(TripRun, Vec<super::source::CollectedVisit>)>,
+    existing_vehicle_id: Option<&str>,
 ) -> anyhow::Result<(TripRun, Vec<super::source::CollectedVisit>)> {
     let mut iter = entries.into_iter();
-    let mut best = iter.next().context("empty run batch in poll dedup")?;
+    let first = iter.next().context("empty run batch in poll dedup")?;
+    let is_preferred = |entry: &(TripRun, Vec<super::source::CollectedVisit>)| {
+        existing_vehicle_id.is_some_and(|vehicle| entry.0.vehicle_id == vehicle)
+    };
+    let mut best = first;
+    let mut best_preferred = is_preferred(&best);
     for candidate in iter {
-        if candidate.0.updated_at > best.0.updated_at {
+        let candidate_preferred = is_preferred(&candidate);
+        let replace = match (candidate_preferred, best_preferred) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => candidate.0.updated_at > best.0.updated_at,
+        };
+        if replace {
             best = candidate;
+            best_preferred = candidate_preferred;
         }
     }
     Ok(best)
@@ -980,7 +1118,6 @@ pub fn select_poll_run_winner(
 fn maybe_archive(
     writer: &mut SourceWriter,
     hot: &RwLock<HotReadState>,
-    revision: &NetworkRevision,
     now: Timestamp,
 ) -> anyhow::Result<()> {
     let (to_archive, has_stale) = {
@@ -999,12 +1136,10 @@ fn maybe_archive(
         }
         return Ok(());
     }
-    let run_ids: Vec<_> = to_archive.iter().map(|run| run.trip.id).collect();
-    let dictionary = build_dictionary(&to_archive, revision);
+    let run_ids: Vec<_> = to_archive.iter().map(|run| run.passenger.id()).collect();
     let batch = ArchiveBatch {
         source: writer.source,
         runs: to_archive,
-        dictionary,
     };
     writer.archive.append_batch(batch)?;
     {
@@ -1018,23 +1153,19 @@ fn maybe_archive(
 fn normalize_inputs(
     source: Source,
     trips: Vec<(TripRun, Vec<super::source::CollectedVisit>)>,
+    active: &ActiveState,
 ) -> anyhow::Result<Vec<(TripRun, Vec<super::source::CollectedVisit>)>> {
     let mut seen = HashMap::<RunId, Vec<(TripRun, Vec<super::source::CollectedVisit>)>>::new();
-    let mut partition_anchor = HashMap::<RunId, jiff::civil::Date>::new();
     for (mut trip, stops) in trips {
         trip.created_at = trunc_micros(trip.created_at);
         trip.updated_at = trunc_micros(trip.updated_at);
         trip.route_id = trip.route_id.to_uppercase();
-        let anchor = partition_anchor
-            .entry(trip.id)
-            .or_insert(trip.partition_date);
-        trip.partition_date = *anchor;
         anyhow::ensure!(trip.data.source() == source, "Run has another source");
         seen.entry(trip.id).or_default().push((trip, stops));
     }
     let mut inputs = Vec::new();
-    for entries in seen.into_values() {
-        inputs.push(select_poll_run_winner(entries)?);
+    for (run_id, entries) in seen {
+        inputs.push(select_poll_run_winner(entries, active.vehicle_id(&run_id))?);
     }
     inputs.sort_by(|(left, _), (right, _)| {
         left.original_id
@@ -1049,7 +1180,6 @@ fn build_retained_geometry(
     source: Source,
     service: &RetainedService,
     index: &NetworkIndex,
-    dictionary: &super::archive::RetainedDictionary,
     assets: &ShapeAssets,
 ) -> anyhow::Result<RetainedGeometry> {
     let mut routes = HashMap::new();
@@ -1059,8 +1189,6 @@ fn build_retained_geometry(
         }
         if let Some(color) = index.route_color(source, &trip.route_id) {
             routes.insert(trip.route_id.clone(), color);
-        } else if let Some(color) = dictionary.routes.get(&trip.route_id) {
-            routes.insert(trip.route_id.clone(), color.clone());
         }
     }
     let mut stops = HashMap::new();
@@ -1070,14 +1198,6 @@ fn build_retained_geometry(
         }
         if let Some(stop) = index.stop(source, &visit.stop_id) {
             stops.insert(visit.stop_id.clone(), stop);
-        } else if let Some((geom, data)) = dictionary.stops.get(&visit.stop_id) {
-            stops.insert(
-                visit.stop_id.clone(),
-                IndexedStop {
-                    geom: geom.clone(),
-                    data: data.clone(),
-                },
-            );
         }
     }
     let mut bindings = HashMap::new();

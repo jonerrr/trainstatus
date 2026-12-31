@@ -1,15 +1,10 @@
-use super::{
-    artifact::{MANIFEST_NAME, NetworkManifest},
-    publication::{NetworkPublication, PUBLICATION_MANIFEST, PUBLICATIONS_DIR},
-    retired::RetiredStop,
-    types::stop::StopData,
-};
+use super::{publication::NetworkPublication, retired::RetiredStop, types::stop::StopData};
 use crate::source::Source;
 use crate::storage::format::MAX_CODEC_UNCOMPRESSED;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Headroom below the storage codec bound so chunk encoding stays under limit after envelope growth.
@@ -213,23 +208,8 @@ pub fn chunk_ranges_for_codec(
     Ok(ranges)
 }
 
-struct CountingWriter(usize);
-
-impl Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn cbor_encoded_len<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<usize> {
-    let mut counter = CountingWriter(0);
-    ciborium::ser::into_writer(value, &mut counter)?;
-    Ok(counter.0)
+    crate::storage::codec::cbor_encoded_len(value)
 }
 
 pub fn write_chunk_blobs<T: Serialize>(
@@ -284,19 +264,10 @@ pub fn unflatten_retired_stops(
     stops
 }
 
-pub fn collect_publication_blob_refs(
-    storage_root: &Path,
-    publication_id: &str,
-) -> anyhow::Result<HashSet<String>> {
-    let pub_dir = storage_root.join(PUBLICATIONS_DIR).join(publication_id);
-    let publication: NetworkPublication =
-        crate::storage::codec::read(&pub_dir.join(PUBLICATION_MANIFEST))?;
+pub fn collect_publication_blob_refs(publication: &NetworkPublication) -> HashSet<String> {
     let mut refs = HashSet::new();
     refs.extend(publication.retired_stop_chunks.iter().cloned());
-    for source_ref in publication.sources.values() {
-        let manifest: NetworkManifest = crate::storage::codec::read(
-            &pub_dir.join(&source_ref.relative_dir).join(MANIFEST_NAME),
-        )?;
+    for manifest in publication.sources.values() {
         refs.extend(manifest.trip_patterns.iter().cloned());
         refs.extend(manifest.stop_remap.iter().cloned());
         refs.extend(manifest.routes.iter().cloned());
@@ -306,17 +277,16 @@ pub fn collect_publication_blob_refs(
         refs.extend(manifest.schedule_templates.iter().cloned());
         refs.extend(manifest.schedules.iter().cloned());
     }
-    Ok(refs)
+    refs
 }
 
 pub fn gc_unreferenced_blobs(
     storage_root: &Path,
-    publication_id: Option<&str>,
+    publication: Option<&NetworkPublication>,
 ) -> anyhow::Result<()> {
-    let keep = match publication_id {
-        Some(id) => collect_publication_blob_refs(storage_root, id)?,
-        None => HashSet::new(),
-    };
+    let keep = publication
+        .map(collect_publication_blob_refs)
+        .unwrap_or_default();
     let blob_dir = storage_root.join(BLOBS_DIR);
     if !blob_dir.is_dir() {
         return Ok(());
@@ -339,32 +309,6 @@ pub fn gc_unreferenced_blobs(
     }
     if removed {
         File::open(&blob_dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
-pub fn gc_stale_publications(storage_root: &Path, active_id: Option<&str>) -> anyhow::Result<()> {
-    let dir = storage_root.join(PUBLICATIONS_DIR);
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let mut removed = false;
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if active_id == Some(name) {
-            continue;
-        }
-        if entry.path().is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-            removed = true;
-        }
-    }
-    if removed {
-        File::open(&dir)?.sync_all()?;
     }
     Ok(())
 }

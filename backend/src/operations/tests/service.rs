@@ -3,10 +3,7 @@ use super::super::{
     ingestor::IngestionChanges,
     types::{
         position::{MtaBusPositionData, PositionData},
-        trip::{
-            BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
-            SubwayStopStatus, TripData,
-        },
+        trip::{MtaBusData, MtaSubwayTripData, TripData},
     },
 };
 use super::*;
@@ -42,8 +39,7 @@ fn call(trip: &TripRun, stop_sequence: i32, stop_id: &str, offset: i64) -> StopV
         stop_id: stop_id.into(),
         arrival: at(offset),
         departure: at(offset + 30),
-        updated_at: at(0),
-        data: StopTimeData::MtaBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     }
 }
 
@@ -54,7 +50,7 @@ fn position(trip_id: Option<RunId>, vehicle_id: &str, stop_id: &str) -> VehicleO
         stop_id: Some(stop_id.into()),
         updated_at: at(-15),
         data: PositionData::MtaBus(MtaBusPositionData {
-            bearing: 0.,
+            bearing: Some(0.),
             passengers: Some(12),
             capacity: Some(60),
             status: Some("approaching".into()),
@@ -280,8 +276,7 @@ async fn historical_route_filter_includes_retired_routes() {
         stop_id: "S1".into(),
         arrival: t0,
         departure: t0,
-        updated_at: t0,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     initial.stops.push(crate::network::types::stop::Stop {
         id: "S1".into(),
@@ -339,6 +334,7 @@ async fn historical_route_filter_includes_retired_routes() {
         },
     );
     let pub_meta = crate::network::publication::NetworkPublication {
+        schema_version: crate::storage::format::NETWORK_SCHEMA_VERSION,
         id: "pub".into(),
         published_at: t0,
         sources: HashMap::new(),
@@ -373,7 +369,6 @@ fn calls_omit_zero_dwell_and_drop_unused_call_columns() {
     c0.departure = c0.arrival;
     let mut c1 = call(&retained, 1, "Y", 70);
     c1.departure = c1.arrival;
-    c1.updated_at = at(-30);
     let snapshot = ServiceSnapshot::new(
         Source::MtaBus,
         Some(1_780_000_000),
@@ -402,18 +397,15 @@ fn subway_platform_assignments_use_route_dictionary_and_follow_visit_order() {
         consist: None,
         consist_cars: vec![],
     });
-    let visit = |sequence, status: SubwayStopStatus, edges: Vec<&str>| {
+    let visit = |sequence, edges: Vec<&str>| {
         let mut visit = call(&train, sequence, "X", i64::from(sequence) * 60);
-        visit.data = StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-            status,
-            platform_edges: edges.into_iter().map(String::from).collect(),
-        });
+        visit.platform_edges = edges.into_iter().map(String::from).collect();
         visit
     };
     let visits = vec![
-        visit(2, SubwayStopStatus::Departed, vec!["south"]),
-        visit(0, SubwayStopStatus::AtStation, vec!["north", "south"]),
-        visit(1, SubwayStopStatus::EnRoute, vec![]),
+        visit(2, vec!["south"]),
+        visit(0, vec!["north", "south"]),
+        visit(1, vec![]),
     ];
     let snapshot = ServiceSnapshot::new(
         Source::MtaSubway,

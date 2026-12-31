@@ -40,15 +40,52 @@ async fn run() -> anyhow::Result<()> {
     let readiness = application.state.readiness.clone();
     tracing::info!(name: "trainstatus.listening", address = %listener.local_addr()?, "Listening");
 
-    axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!(name: "trainstatus.stopping", "Stopping Train Status API");
-            readiness.mark_shutting_down();
-        })
-        .await?;
+    let (drain, drained) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
+            .with_graceful_shutdown(async move {
+                let _ = drained.await;
+            }),
+    );
+    tokio::pin!(server);
+    let result = tokio::select! {
+        served = &mut server => {
+            served?;
+            application.shutdown().await;
+            return Ok(());
+        }
+        _ = shutdown_signal() => Ok(()),
+        error = application.fatal_error() => {
+            tracing::error!(
+                name: "trainstatus.fatal",
+                { error.message = %format_args!("{error:#}") },
+                "Unrecoverable failure; exiting so the process can be restarted"
+            );
+            Err(error)
+        }
+    };
+    tracing::info!(name: "trainstatus.stopping", "Stopping Train Status API");
+    readiness.mark_shutting_down();
+    let _ = drain.send(());
+    const NORMAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const FATAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let drain_timeout = if result.is_err() {
+        FATAL_DRAIN_TIMEOUT
+    } else {
+        NORMAL_DRAIN_TIMEOUT
+    };
+    match tokio::time::timeout(drain_timeout, server).await {
+        Ok(served) if result.is_ok() => served?,
+        Ok(_) => {}
+        Err(_) => {
+            tracing::warn!(
+                name: "trainstatus.drain_timeout",
+                "HTTP server drain timed out; continuing shutdown"
+            );
+        }
+    }
     application.shutdown().await;
-    Ok(())
+    result
 }
 
 async fn shutdown_signal() {

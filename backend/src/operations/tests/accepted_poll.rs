@@ -10,9 +10,7 @@ use crate::operations::native_poll::{
 use crate::operations::native_state::ActiveState;
 use crate::operations::samples::SampleStore;
 use crate::operations::types::position::{NjtBusPositionData, PositionData, VehicleObservation};
-use crate::operations::types::trip::{
-    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
-};
+use crate::operations::types::trip::{NjtBusData, StopVisit, TripData, TripRun};
 use crate::source::Source;
 
 #[test]
@@ -42,8 +40,7 @@ fn apply_accepted_replays_retained_run() {
         stop_sequence: 1,
         arrival: t,
         departure: t,
-        updated_at: t,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     let root = std::env::temp_dir().join(format!("ops-replay-{}", uuid::Uuid::new_v4()));
     let assets = ShapeAssets::open_root(&root, Source::NjtBus).unwrap();
@@ -315,148 +312,6 @@ fn unresolved_shape_aliases_survive_wal_without_stale_geometry() {
         ["known", "unknown"]
     );
     assert!(recovered.shapes_for(&run_id).unwrap().is_empty());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn omitted_visit_freezes_updated_at_without_rewriting_present_visits() {
-    let t1 = jiff::tz::TimeZone::UTC
-        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 0, 0, 0))
-        .unwrap();
-    let t2 = jiff::tz::TimeZone::UTC
-        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 1, 0, 0))
-        .unwrap();
-    let t3 = jiff::tz::TimeZone::UTC
-        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 2, 0, 0))
-        .unwrap();
-    let t4 = jiff::tz::TimeZone::UTC
-        .to_timestamp(jiff::civil::date(2026, 5, 1).at(10, 3, 0, 0))
-        .unwrap();
-    let run_id = RunId::scheduled_bus(
-        Source::NjtBus,
-        "omission-freeze",
-        t1.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
-    );
-    let mut trip = TripRun {
-        id: run_id,
-        original_id: "omission-freeze".into(),
-        vehicle_id: "bus-1".into(),
-        route_id: "1".into(),
-        shape_ids: vec![],
-        direction: 0,
-        created_at: t1,
-        updated_at: t1,
-        partition_date: t1.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
-        data: TripData::NjtBus(NjtBusData {
-            deviation: None,
-            headsign: "A".into(),
-        }),
-    };
-    let make_visit = |seq, stop_id: &str, updated_at| StopVisit {
-        trip_id: run_id,
-        stop_sequence: seq,
-        stop_id: stop_id.into(),
-        arrival: t1 + jiff::SignedDuration::from_mins(i64::from(seq) * 5),
-        departure: t1 + jiff::SignedDuration::from_mins(i64::from(seq) * 5),
-        updated_at,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
-    };
-    let root = std::env::temp_dir().join(format!("ops-freeze-{}", uuid::Uuid::new_v4()));
-    let assets = ShapeAssets::open_root(&root, Source::NjtBus).unwrap();
-    let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));
-    let sample_store = SampleStore::open(root.join("blocks")).unwrap();
-    let mut accepted = ActiveState::new(Source::NjtBus, sample_store.clone());
-    let mut recovered = ActiveState::new(Source::NjtBus, sample_store);
-
-    let step = |accepted: &mut ActiveState,
-                recovered: &mut ActiveState,
-                trip: &TripRun,
-                visits: Vec<StopVisit>| {
-        let PreparedPoll { frame, changes, .. } = prepare_poll(
-            accepted,
-            &[(trip.clone(), visits)],
-            vec![],
-            &revision,
-            &Default::default(),
-            &assets,
-            &crate::utils::clock::Clock::System,
-        )
-        .unwrap();
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&frame, &mut bytes).unwrap();
-        let decoded: AcceptedPoll = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        apply_prepared(accepted, frame);
-        apply_accepted(recovered, decoded.clone(), &[]).unwrap();
-        (decoded, changes)
-    };
-
-    // Poll 1 (t1): both visits 1 and 2 present.
-    step(
-        &mut accepted,
-        &mut recovered,
-        &trip,
-        vec![make_visit(1, "S1", t1), make_visit(2, "S2", t1)],
-    );
-
-    // Poll 2 (t2): trip.updated_at advances, both visits unchanged except timestamp -> 0 visit deltas!
-    trip.updated_at = t2;
-    let (frame2, changes2) = step(
-        &mut accepted,
-        &mut recovered,
-        &trip,
-        vec![make_visit(1, "S1", t2), make_visit(2, "S2", t2)],
-    );
-    assert_eq!(changes2.stop_times, 0);
-    let DeltaPayload::NjtBus(delta2) = &frame2.payload else {
-        panic!("expected NJT delta");
-    };
-    assert!(delta2.runs[0].visits.is_empty());
-    assert!(delta2.runs[0].frozen_visits.is_empty());
-    let visits2 = recovered.visits(&trip.id);
-    assert_eq!(visits2[0].updated_at, t2);
-    assert_eq!(visits2[1].updated_at, t2);
-
-    // Poll 3 (t3): visit 1 is omitted! Visit 1 freezes at t2; visit 2 advances to t3; stop_times change count is 0.
-    trip.updated_at = t3;
-    let (frame3, changes3) = step(
-        &mut accepted,
-        &mut recovered,
-        &trip,
-        vec![make_visit(2, "S2", t3)],
-    );
-    assert_eq!(changes3.stop_times, 0);
-    let DeltaPayload::NjtBus(delta3) = &frame3.payload else {
-        panic!("expected NJT delta");
-    };
-    assert!(delta3.runs[0].visits.is_empty());
-    assert_eq!(delta3.runs[0].frozen_visits.len(), 1);
-    assert_eq!(delta3.runs[0].frozen_visits[0].stop_sequence, 1);
-    assert_eq!(delta3.runs[0].frozen_visits[0].last_seen_at, t2);
-    let visits3 = recovered.visits(&trip.id);
-    assert_eq!(visits3[0].stop_sequence, 1);
-    assert_eq!(visits3[0].updated_at, t2);
-    assert_eq!(visits3[1].stop_sequence, 2);
-    assert_eq!(visits3[1].updated_at, t3);
-
-    // Poll 4 (t4): visit 1 reappears -> unfreezes to t4!
-    trip.updated_at = t4;
-    let (frame4, changes4) = step(
-        &mut accepted,
-        &mut recovered,
-        &trip,
-        vec![make_visit(1, "S1", t4), make_visit(2, "S2", t4)],
-    );
-    assert_eq!(changes4.stop_times, 1);
-    let DeltaPayload::NjtBus(delta4) = &frame4.payload else {
-        panic!("expected NJT delta");
-    };
-    assert_eq!(delta4.runs[0].visits.len(), 1);
-    assert_eq!(delta4.runs[0].visits[0].stop_sequence, 1);
-    assert_eq!(delta4.runs[0].visits[0].last_seen_at, None);
-    let visits4 = recovered.visits(&trip.id);
-    assert_eq!(visits4[0].updated_at, t4);
-    assert_eq!(visits4[1].updated_at, t4);
-
     std::fs::remove_dir_all(root).unwrap();
 }
 

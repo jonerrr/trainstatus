@@ -1,11 +1,11 @@
-use crate::network::dataset::NetworkDataset;
+use super::dataset::NetworkDataset;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use geo::{CoordsIter, Geometry};
 use tracing::{debug, info, warn};
 
-use crate::network::types::route::RouteData;
-use crate::network::types::stop::RouteStop;
+use super::types::route::RouteData;
+use super::types::stop::RouteStop;
 use crate::source::Source;
 
 #[derive(Debug, Clone)]

@@ -14,10 +14,7 @@ use crate::storage::format::frame_header_seal;
 use crate::storage::format::{
     FRAME_HEADER_LEN, FRAME_MAGIC, JOURNAL_FORMAT_VERSION, JOURNAL_HEADER_LEN, JOURNAL_MAGIC,
 };
-use crate::storage::journal::{
-    Journal, JournalOpenOptions, JournalPoisoned, JournalRecordId, JournalWatermark,
-    write_frame_header,
-};
+use crate::storage::journal::{Journal, JournalPoisoned, JournalRecordId, write_frame_header};
 use crate::storage::tests::support::TempDir;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +123,12 @@ fn journal_rejects_corruption_in_established_frame() {
                 text: "second".into(),
             })
             .unwrap();
+        journal
+            .append(&Event {
+                n: 3,
+                text: "third".into(),
+            })
+            .unwrap();
     }
 
     let bytes = std::fs::read(&path).unwrap();
@@ -133,6 +136,107 @@ fn journal_rejects_corruption_in_established_frame() {
     let mut bytes = bytes;
     let checksum_offset = second_frame_start + 24;
     bytes[checksum_offset] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(Journal::<Event>::open(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn journal_truncates_zero_filled_tail_on_open() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+
+    {
+        let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
+        journal
+            .append(&Event {
+                n: 1,
+                text: "ok".into(),
+            })
+            .unwrap();
+    }
+
+    let durable_end = std::fs::metadata(&path).unwrap().len();
+    let mut tail = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    tail.write_all(&[0u8; 128]).unwrap();
+    let _ = tail.sync_all();
+    drop(tail);
+
+    assert!(Journal::<Event>::replay_records(&path, |_, _| Ok(())).is_err());
+    let (_, replayed) = Journal::<Event>::open(&path).unwrap();
+    assert_eq!(
+        replayed,
+        vec![Event {
+            n: 1,
+            text: "ok".into(),
+        }]
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), durable_end);
+}
+
+#[test]
+fn journal_truncates_valid_header_with_zeroed_body_at_tail_on_open() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+
+    let durable_end = {
+        let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
+        journal
+            .append(&Event {
+                n: 1,
+                text: "first".into(),
+            })
+            .unwrap();
+        let end = std::fs::metadata(&path).unwrap().len();
+        journal
+            .append(&Event {
+                n: 2,
+                text: "torn".into(),
+            })
+            .unwrap();
+        end
+    };
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[durable_end as usize + FRAME_HEADER_LEN..].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(Journal::<Event>::replay_records(&path, |_, _| Ok(())).is_err());
+    let (_, replayed) = Journal::<Event>::open(&path).unwrap();
+    assert_eq!(
+        replayed,
+        vec![Event {
+            n: 1,
+            text: "first".into(),
+        }]
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), durable_end);
+}
+
+#[test]
+fn journal_rejects_corrupt_header_before_established_frame() {
+    let dir = TempDir::new();
+    let path = dir.path().join("events.tsjl");
+
+    {
+        let (mut journal, _) = Journal::<Event>::open(&path).unwrap();
+        for n in 1..=3u64 {
+            journal
+                .append(&Event {
+                    n,
+                    text: format!("e{n}"),
+                })
+                .unwrap();
+        }
+    }
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let second_frame_start = JOURNAL_HEADER_LEN + frame_len_at(&bytes, JOURNAL_HEADER_LEN);
+    bytes[second_frame_start..second_frame_start + FRAME_HEADER_LEN].fill(0);
     std::fs::write(&path, &bytes).unwrap();
 
     assert!(Journal::<Event>::open(&path).is_err());
@@ -503,14 +607,14 @@ fn journal_generation_zero_sequence_zero_is_replayed_unless_checkpointed() {
             ),
         ]
     );
-    let options = JournalOpenOptions::after_checkpoint(JournalWatermark {
+    let watermark = Some(JournalRecordId {
         generation: 0,
         sequence: 0,
     });
     let (mut journal, summary) =
-        Journal::<Event>::open_with_watermark_replay(&path, options, |_, _| Ok(())).unwrap();
+        Journal::<Event>::open_with_watermark_replay(&path, watermark, |_, _| Ok(())).unwrap();
     assert_eq!(summary.frames_replayed, 1);
-    let (_, records) = Journal::<Event>::open_with_watermark(&path, options).unwrap();
+    let (_, records) = Journal::<Event>::open_with_watermark(&path, watermark).unwrap();
     assert_eq!(records, vec![second.clone()]);
     let third = Event {
         n: 3,
@@ -518,7 +622,7 @@ fn journal_generation_zero_sequence_zero_is_replayed_unless_checkpointed() {
     };
     journal.append(&third).unwrap();
     drop(journal);
-    let (_, records) = Journal::<Event>::open_with_watermark(&path, options).unwrap();
+    let (_, records) = Journal::<Event>::open_with_watermark(&path, watermark).unwrap();
     assert_eq!(records, vec![second, third]);
 }
 
@@ -581,7 +685,7 @@ fn open_with_watermark_rejects_journal_generation_below_checkpoint() {
     assert!(
         Journal::<Event>::open_with_watermark(
             &path,
-            JournalOpenOptions::after_checkpoint(JournalWatermark {
+            Some(JournalRecordId {
                 generation: 5,
                 sequence: 0,
             }),
@@ -608,7 +712,7 @@ fn open_with_watermark_rejects_journal_behind_checkpoint_sequence() {
     assert!(
         Journal::<Event>::open_with_watermark(
             &path,
-            JournalOpenOptions::after_checkpoint(JournalWatermark {
+            Some(JournalRecordId {
                 generation: 0,
                 sequence: 1,
             }),

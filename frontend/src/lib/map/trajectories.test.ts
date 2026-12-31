@@ -46,6 +46,34 @@ test('a stalled trajectory request times out and refresh recovers', async () => 
 	}
 });
 
+test('a timeout while reading the trajectory body is not fatal', async () => {
+	vi.useFakeTimers();
+	let tracked: TrackedUpdate | undefined;
+	const stop = watchTrajectories(
+		{ sources: ['mta_bus'], at: undefined },
+		() => {},
+		async () =>
+			new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.error(new DOMException('Request timed out', 'TimeoutError'));
+					}
+				})
+			),
+		(update) => {
+			tracked = update;
+			return () => {};
+		}
+	);
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(tracked?.error?.name).toBe('TimeoutError');
+		expect(tracked?.fatal).toBe(false);
+	} finally {
+		stop.destroy();
+	}
+});
+
 test('a failed historical update waits for manual Retry', async () => {
 	vi.useFakeTimers();
 	const urls: string[] = [];
@@ -420,6 +448,56 @@ test('source changes retain unchanged tables and requests, while time changes di
 		await vi.waitFor(() =>
 			expect(latest!.tables.get('mta_subway')?.units[0].tripId).toBe('historical')
 		);
+	} finally {
+		watcher.destroy();
+	}
+});
+
+test('shape requests batch at 80 keys per request with independent signals', async () => {
+	const shapeUrls: string[] = [];
+	const shapeSignals: AbortSignal[] = [];
+	const keys = Array.from({ length: 170 }, (_, i) => `k${i}`);
+	let latest: import('./trajectories.svelte.js').TrajectorySnapshot | undefined;
+	const watcher = watchTrajectories(
+		{ sources: ['mta_bus'], at: 150 },
+		(snapshot) => {
+			latest = snapshot;
+		},
+		(input, init) => {
+			const url = new URL(String(input), 'http://localhost');
+			if (url.pathname.startsWith('/api/v1/trajectories/')) {
+				const fixture = trajectoryResponseFixture(200, {
+					source: 'mta_bus',
+					shapeKey: keys[0]
+				});
+				return Promise.resolve(
+					Response.json({
+						...fixture.trajectories,
+						shapes: keys
+					})
+				);
+			}
+			shapeUrls.push(url.searchParams.get('keys') ?? '');
+			shapeSignals.push(init!.signal!);
+			const requested = (url.searchParams.get('keys') ?? '').split(',').filter(Boolean);
+			return Promise.resolve(
+				Response.json({
+					source: 'mta_bus',
+					shapes: Object.fromEntries(
+						requested.map((key) => [
+							key,
+							{ coords_e7: [-740000000, 407000000, 1000, 1000], distances_mm: [0, 10000] }
+						])
+					)
+				})
+			);
+		}
+	);
+	try {
+		await vi.waitFor(() => expect(latest?.tables.get('mta_bus')?.units.length).toBe(1));
+		expect(shapeUrls.map((value) => value.split(',').length)).toEqual([80, 80, 10]);
+		expect(shapeSignals[0]).not.toBe(shapeSignals[1]);
+		expect(shapeSignals[1]).not.toBe(shapeSignals[2]);
 	} finally {
 		watcher.destroy();
 	}

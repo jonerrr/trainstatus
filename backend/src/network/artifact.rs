@@ -17,8 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub const MANIFEST_NAME: &str = "manifest.trst";
-
 #[derive(Debug, Clone)]
 pub struct ScheduledTripRecord {
     pub trip: ScheduledTrip,
@@ -399,6 +397,7 @@ pub fn revision_from_manifest(
 
 impl NetworkBundle {
     /// Read only the independently persisted schedule section of a source.
+    #[cfg(test)]
     pub fn load_schedules(
         storage: &crate::storage::store::Storage,
         source: Source,
@@ -410,6 +409,7 @@ impl NetworkBundle {
     }
 }
 
+#[cfg(test)]
 fn current_manifest(
     storage: &crate::storage::store::Storage,
     source: Source,
@@ -417,30 +417,17 @@ fn current_manifest(
     let Some(publication) = super::publication::load_current_publication(storage.root())? else {
         return Ok(None);
     };
-    let Some(source_ref) = publication.sources.get(&source) else {
-        return Ok(None);
-    };
-    let path = storage
-        .root()
-        .join(super::publication::PUBLICATIONS_DIR)
-        .join(&publication.id)
-        .join(&source_ref.relative_dir)
-        .join(MANIFEST_NAME);
-    let manifest: NetworkManifest = crate::storage::codec::read(&path)?;
-    anyhow::ensure!(
-        manifest.source == source,
-        "network source manifest mismatch"
-    );
-    Ok(Some(manifest))
+    Ok(publication.sources.get(&source).cloned())
 }
 
-pub fn write_source_tree(
+pub fn write_source_blobs(
     storage_root: &Path,
-    dir: &Path,
     bundle: &NetworkBundle,
     shape_assets: &super::assets::ShapeAssets,
-) -> anyhow::Result<HashMap<String, crate::storage::content::ContentId>> {
-    crate::storage::sync::create_dir_durable(dir).map_err(anyhow::Error::from)?;
+) -> anyhow::Result<(
+    NetworkManifest,
+    HashMap<String, crate::storage::content::ContentId>,
+)> {
     let routes = write_routes(storage_root, bundle.source, &bundle.routes)?;
     let route_stops = write_route_stops(storage_root, bundle.source, &bundle.route_stops)?;
     let stops = write_stops(storage_root, bundle.source, &bundle.stops)?;
@@ -486,6 +473,5 @@ pub fn write_source_tree(
         schedule_templates,
         schedules,
     };
-    crate::storage::codec::write_atomic(&dir.join(MANIFEST_NAME), &manifest)?;
-    Ok(shape_ids)
+    Ok((manifest, shape_ids))
 }

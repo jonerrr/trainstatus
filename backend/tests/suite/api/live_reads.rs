@@ -12,10 +12,7 @@ use backend::{
         source::CollectedSnapshot,
         types::{
             position::VehicleObservation,
-            trip::{
-                BusStopTimeData, MtaSubwayStopTimeData, StopTimeData, StopVisit, SubwayStopStatus,
-                TripRun,
-            },
+            trip::{StopVisit, TripRun},
         },
     },
     source::Source,
@@ -178,15 +175,7 @@ fn generation(source: Source, now: jiff::Timestamp) -> CollectedSnapshot {
                 stop_id: stop_id.into(),
                 arrival: now + SignedDuration::from_mins(10),
                 departure: now + SignedDuration::from_mins(11),
-                updated_at: now,
-                data: match source {
-                    Source::MtaSubway => StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                        status: SubwayStopStatus::EnRoute,
-                        platform_edges: vec![],
-                    }),
-                    Source::MtaBus => StopTimeData::MtaBus(BusStopTimeData::default()),
-                    Source::NjtBus => StopTimeData::NjtBus(BusStopTimeData::default()),
-                },
+                platform_edges: Vec::new(),
             })
             .collect();
         s.positions.push(VehicleObservation {

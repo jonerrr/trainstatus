@@ -6,9 +6,7 @@ use crate::network::dataset::NetworkDataset;
 use crate::network::index::NetworkRevision;
 use crate::operations::identity::RunId;
 use crate::operations::samples::SourceSampleSeries;
-use crate::operations::types::trip::{
-    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
-};
+use crate::operations::types::trip::{NjtBusData, StopVisit, TripData, TripRun};
 use crate::operations::{
     archive::ArchivedRun,
     native_poll::{PreparedPoll, apply_prepared, prepare_poll},
@@ -54,18 +52,15 @@ fn corrected_call_bounds_replace_the_old_interval_without_duplicating_runs() {
         stop_id: "STOP".into(),
         arrival: time,
         departure: time,
-        updated_at: at,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     for trip in &trips {
-        state.seed_run(&ArchivedRun {
-            trip: trip.clone(),
-            visits: vec![visit(trip, at)],
-            samples: SourceSampleSeries::empty(Source::NjtBus),
-            shapes: vec![],
-            min_call: at,
-            max_call: at,
-        });
+        state.seed_run(&ArchivedRun::for_test(
+            trip.clone(),
+            vec![visit(trip, at)],
+            vec![],
+            SourceSampleSeries::empty(Source::NjtBus),
+        ));
     }
 
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::NjtBus));

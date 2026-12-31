@@ -1,7 +1,6 @@
 use std::sync::OnceLock;
 
 use geo::{Coord, Distance, Euclidean, LineString, Point};
-use geozero::{GeomProcessor, GeozeroGeometry, error::Result};
 use proj4rs::{Proj, transform::transform};
 use serde::{Deserialize, Serialize};
 
@@ -139,20 +138,6 @@ pub fn projected_linestring_metrics(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Geom(pub geo::Geometry<f64>);
-
-// Implement GeozeroGeometry (delegate to inner)
-impl GeozeroGeometry for Geom {
-    fn process_geom<P: GeomProcessor>(&self, processor: &mut P) -> Result<()> {
-        self.0.process_geom(processor)
-    }
-    fn dims(&self) -> geozero::CoordDimensions {
-        self.0.dims()
-    }
-    fn srid(&self) -> Option<i32> {
-        // should always be 4326 for our use case
-        self.0.srid()
-    }
-}
 
 impl<T> From<T> for Geom
 where

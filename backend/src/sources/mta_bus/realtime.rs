@@ -3,12 +3,12 @@ use crate::feed::{FeedMessage, TripUpdate, VehiclePosition};
 use crate::integrations::provider::Inputs;
 use crate::integrations::{gtfs_realtime, http, oba};
 use crate::operations::{
-    identity::{RunId, RunRef},
+    identity::RunId,
     normalize::gtfs_start,
     source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{MtaBusPositionData, PositionData},
-        trip::{BusStopTimeData, MtaBusData, StopScheduleRelationship, StopTimeData, TripData},
+        trip::{MtaBusData, TripData},
     },
 };
 use crate::source::Source;
@@ -218,12 +218,7 @@ impl MtaBusRealtime {
                     stop_id,
                     arrival,
                     departure,
-                    updated_at: trip.updated_at,
-                    data: StopTimeData::MtaBus(BusStopTimeData {
-                        schedule_relationship: StopScheduleRelationship::from_provider(
-                            st.schedule_relationship,
-                        ),
-                    }),
+                    platform_edges: Vec::new(),
                 })
             })
             .collect();
@@ -257,7 +252,7 @@ impl MtaBusRealtime {
             updated_at,
             geom: Some(point.into()),
             data: PositionData::MtaBus(MtaBusPositionData {
-                bearing: position.bearing.unwrap_or(0.0),
+                bearing: position.bearing,
                 // These will be populated by OBA data
                 passengers: None,
                 capacity: None,
@@ -327,41 +322,12 @@ impl MtaBusRealtime {
                 }
             }
         }
-        let run_by_id: HashMap<_, _> = trips
-            .iter()
-            .map(|(trip, _)| (trip.id, (RunRef::from(trip), trip.vehicle_id.as_str())))
-            .collect();
-        let mut by_original_id: HashMap<&str, Vec<(RunRef, &str)>> = HashMap::new();
-        let vehicle_to_trip: HashMap<_, _> = trips
-            .iter()
-            .map(|(trip, _)| {
-                let run_ref = RunRef::from(trip);
-                by_original_id
-                    .entry(trip.original_id.as_str())
-                    .or_default()
-                    .push((run_ref, trip.vehicle_id.as_str()));
-                (trip.vehicle_id.as_str(), run_ref)
-            })
-            .collect();
-        for (position, hint) in positions.iter_mut().zip(position_trip_hints) {
-            let from_trip = hint.and_then(|(trip_id, start_date)| {
-                if let Some(date) = start_date {
-                    run_by_id
-                        .get(&RunId::scheduled_bus(Source::MtaBus, &trip_id, date))
-                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str())
-                        .map(|(run_ref, _)| *run_ref)
-                } else {
-                    let mut matching = by_original_id
-                        .get(trip_id.as_str())?
-                        .iter()
-                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str());
-                    let (only, _) = matching.next()?;
-                    matching.next().is_none().then_some(*only)
-                }
-            });
-            position.trip_id =
-                from_trip.or_else(|| vehicle_to_trip.get(position.vehicle_id.as_str()).copied());
-        }
+        gtfs_realtime::link_scheduled_bus_positions(
+            Source::MtaBus,
+            &trips,
+            &mut positions,
+            position_trip_hints,
+        );
         CollectedSnapshot {
             source: Source::MtaBus,
             network_revision: None,

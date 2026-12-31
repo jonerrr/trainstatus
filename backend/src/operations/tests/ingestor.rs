@@ -14,7 +14,7 @@ use crate::operations::{
     source::CollectedSnapshot,
     types::{
         position::{MtaSubwayPositionData, PositionData, VehicleObservation},
-        trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
+        trip::{NjtBusData, StopVisit, TripData, TripRun},
     },
 };
 use crate::source::Source;
@@ -117,8 +117,7 @@ fn snapshot_with(label: &str, route_id: &str, at: Timestamp) -> CollectedSnapsho
         stop_id: "S1".into(),
         arrival: at + SignedDuration::from_mins(5),
         departure: at + SignedDuration::from_mins(6),
-        updated_at: at,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     CollectedSnapshot {
         source: Source::NjtBus,

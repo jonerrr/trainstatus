@@ -1,5 +1,4 @@
 use crate::network::types::stop::{PlatformEdge, StopData};
-use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
 
 use super::super::builder::{
@@ -80,12 +79,10 @@ impl MtaSubwayBuilder {
         stop: &TrajectoryStop,
         stop_data: &[PlatformEdge],
     ) -> Vec<PlatformEdge> {
-        let hinted_ids = match &stop.stop_time_data {
-            StopTimeData::MtaSubway(data) if !data.platform_edges.is_empty() => {
-                &data.platform_edges
-            }
-            _ => return stop_data.to_vec(),
-        };
+        if stop.platform_edges.is_empty() {
+            return stop_data.to_vec();
+        }
+        let hinted_ids = &stop.platform_edges;
 
         let filtered: Vec<PlatformEdge> = stop_data
             .iter()

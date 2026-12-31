@@ -5,7 +5,7 @@ use opentelemetry::KeyValue;
 
 use super::{
     cache::TrajectoryCache,
-    calculator::{TrajectoryCalculator, compute_trajectory},
+    calculator::compute_trajectory,
     continuity::ContinuityStatsBatch,
     render_units::build_trip_render,
     snapshot::snapshot_from_persisted_trip,
@@ -21,16 +21,12 @@ use crate::telemetry::metrics;
 /// belong to the source engine, which supplies only committed snapshots.
 #[derive(Clone)]
 pub struct TrajectoryDeriver {
-    _engine: Arc<TrajectoryCalculator>,
     cache: Arc<TrajectoryCache>,
 }
 
 impl TrajectoryDeriver {
-    pub fn new(engine: Arc<TrajectoryCalculator>, cache: Arc<TrajectoryCache>) -> Self {
-        Self {
-            _engine: engine,
-            cache,
-        }
+    pub fn new(cache: Arc<TrajectoryCache>) -> Self {
+        Self { cache }
     }
 
     pub async fn derive(

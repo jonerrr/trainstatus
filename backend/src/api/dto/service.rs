@@ -1,10 +1,11 @@
+use super::OccupancyStatus;
 use crate::operations::{
     history::ObservationSample,
     identity::{RunId, partition_key},
     service::{RouteInputs, ServiceEncoder, ServiceInputs, StatusSource},
     types::{
-        position::{OccupancyStatus, PositionData, SampleData, VehicleObservation},
-        trip::{Consist, ConsistCar, StopTimeData, TripData},
+        position::{PositionData, SampleData, VehicleObservation},
+        trip::{self, TripData},
     },
 };
 use jiff::civil::Date;
@@ -71,6 +72,35 @@ pub struct ServiceCalls {
     /// Omitted when no visit on the route has a platform edge assignment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_edges: Option<Vec<Vec<u32>>>,
+}
+
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Consist {
+    pub car_count: i32,
+    pub car_length_feet: i32,
+}
+
+impl From<&trip::Consist> for Consist {
+    fn from(value: &trip::Consist) -> Self {
+        Self {
+            car_count: value.car_count,
+            car_length_feet: value.car_length_feet,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, ToSchema)]
+pub struct ConsistCar {
+    pub number: String,
+    #[serde(rename = "type")]
+    pub car_type: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConsistCarWire<'a> {
+    number: &'a str,
+    #[serde(rename = "type")]
+    car_type: Option<&'a str>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -163,9 +193,9 @@ struct ServiceTripWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     headsign: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    consist: Option<&'a Consist>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    consist_cars: &'a [ConsistCar],
+    consist: Option<Consist>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    consist_cars: Vec<ConsistCarWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<VehicleStatusWire<'a>>,
 }
@@ -208,11 +238,11 @@ fn status_from_observation(position: &VehicleObservation) -> VehicleStatusWire<'
         PositionData::NjtBus(data) => (
             None,
             None,
-            (data.occupancy_status != OccupancyStatus::NoDataAvailable).then_some(
-                VehicleOccupancy::Status {
-                    status: data.occupancy_status,
-                },
-            ),
+            (data.occupancy_status
+                != crate::operations::types::position::OccupancyStatus::NoDataAvailable)
+                .then_some(VehicleOccupancy::Status {
+                    status: data.occupancy_status.into(),
+                }),
         ),
     };
     VehicleStatusWire {
@@ -242,11 +272,11 @@ fn status_from_sample(sample: &ObservationSample) -> VehicleStatusWire<'_> {
         SampleData::NjtBus(data) => (
             None,
             None,
-            (data.occupancy_status != OccupancyStatus::NoDataAvailable).then_some(
-                VehicleOccupancy::Status {
-                    status: data.occupancy_status,
-                },
-            ),
+            (data.occupancy_status
+                != crate::operations::types::position::OccupancyStatus::NoDataAvailable)
+                .then_some(VehicleOccupancy::Status {
+                    status: data.occupancy_status.into(),
+                }),
         ),
     };
     VehicleStatusWire {
@@ -326,15 +356,21 @@ pub fn encode_route(input: RouteInputs<'_>) -> anyhow::Result<bytes::Bytes> {
             TripData::MtaSubway(data) => (
                 None,
                 None,
-                data.consist.as_ref(),
-                data.consist_cars.as_slice(),
+                data.consist.as_ref().map(Consist::from),
+                data.consist_cars
+                    .iter()
+                    .map(|car| ConsistCarWire {
+                        number: car.number.as_str(),
+                        car_type: car.car_type.as_deref(),
+                    })
+                    .collect(),
             ),
-            TripData::MtaBus(data) => (data.deviation, None, None, &[][..]),
+            TripData::MtaBus(data) => (data.deviation, None, None, Vec::new()),
             TripData::NjtBus(data) => (
                 data.deviation,
                 (!data.headsign.is_empty()).then_some(data.headsign.as_str()),
                 None,
-                &[][..],
+                Vec::new(),
             ),
         };
         service_trips.push(ServiceTripWire {
@@ -367,12 +403,10 @@ pub fn encode_route(input: RouteInputs<'_>) -> anyhow::Result<bytes::Bytes> {
             call_sequence.push(call.stop_sequence);
             call_arrival.push(arrival - base_time);
             dwells.push(dwell);
-            if let StopTimeData::MtaSubway(data) = &call.data
-                && !data.platform_edges.is_empty()
-            {
+            if !call.platform_edges.is_empty() {
                 any_edges = true;
-                let mut indices = Vec::with_capacity(data.platform_edges.len());
-                for edge in &data.platform_edges {
+                let mut indices = Vec::with_capacity(call.platform_edges.len());
+                for edge in &call.platform_edges {
                     let idx = *edge_indexes.entry(edge.as_str()).or_insert_with(|| {
                         let next = edge_dict.len() as u32;
                         edge_dict.push(edge.as_str());

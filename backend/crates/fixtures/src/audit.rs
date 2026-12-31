@@ -30,10 +30,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{
-    replay::{self, Options as ReplayOptions},
-    window::Window,
-};
+use super::{replay, window::Window};
 
 const TOP_EXAMPLES: usize = 10;
 const STALL_SAMPLE_STEP_S: f64 = 5.0;
@@ -1252,7 +1249,7 @@ pub async fn run(options: Options) -> Result<Report> {
     });
     let started = Instant::now();
     let (_, local) = replay::replay_with_trajectories(
-        ReplayOptions {
+        replay::Options {
             root: options.root,
             data_dir,
             sources: options.sources.clone(),

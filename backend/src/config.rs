@@ -240,6 +240,15 @@ fn parse_archive_config(
     lookup: &impl Fn(&str) -> Option<OsString>,
 ) -> anyhow::Result<Option<ArchiveConfig>> {
     let Some(root) = optional_path(lookup, "TRAINSTATUS_ARCHIVE_DIR") else {
+        for key in [
+            "TRAINSTATUS_HOT_RETENTION_DAYS",
+            "TRAINSTATUS_COLD_CACHE_OPEN",
+        ] {
+            ensure!(
+                optional_string(lookup, key)?.is_none(),
+                "TRAINSTATUS_ARCHIVE_DIR must be set when {key} is configured"
+            );
+        }
         return Ok(None);
     };
     let hot_retention_days = optional_parsed::<u32>(lookup, "TRAINSTATUS_HOT_RETENTION_DAYS")?
@@ -500,6 +509,29 @@ mod tests {
             assert!(
                 AppConfig::from_lookup(lookup_from(&bad)).is_err(),
                 "expected error for {key}={value}"
+            );
+        }
+
+        for key in [
+            "TRAINSTATUS_HOT_RETENTION_DAYS",
+            "TRAINSTATUS_COLD_CACHE_OPEN",
+        ] {
+            let mut without_dir = base_env();
+            without_dir.insert(key, OsString::from("4"));
+            let err = AppConfig::from_lookup(lookup_from(&without_dir)).unwrap_err();
+            assert!(
+                err.to_string().contains("TRAINSTATUS_ARCHIVE_DIR")
+                    && err.to_string().contains(key),
+                "expected error naming TRAINSTATUS_ARCHIVE_DIR and {key}, got: {err}"
+            );
+
+            without_dir.insert(key, OsString::from("   "));
+            assert!(
+                AppConfig::from_lookup(lookup_from(&without_dir))
+                    .unwrap()
+                    .archive
+                    .is_none(),
+                "blank {key} should be ignored when TRAINSTATUS_ARCHIVE_DIR is unset"
             );
         }
     }

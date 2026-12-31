@@ -32,60 +32,26 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
             serde_json::from_value::<SubwayStopStatus>(json).unwrap(),
             status
         );
-        let visit = MtaSubwayStopTimeData {
-            status,
-            platform_edges: vec![],
+        let sample = MtaSubwaySampleData {
+            assigned: true,
+            status: Some(status),
         };
         let encoded = serde_json::to_value(&Stored {
-            value: visit.clone(),
+            value: sample.clone(),
         })
         .unwrap();
         assert_eq!(encoded["value"]["status"], expected_compact);
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(
             &Stored {
-                value: visit.clone(),
+                value: sample.clone(),
             },
             &mut bytes,
         )
         .unwrap();
-        let decoded: Stored<MtaSubwayStopTimeData> =
+        let decoded: Stored<MtaSubwaySampleData> =
             ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.value, visit);
-    }
-    for (relationship, expected_wire, expected_compact) in [
-        (StopScheduleRelationship::Scheduled, "Scheduled", 0u8),
-        (StopScheduleRelationship::Skipped, "Skipped", 1),
-        (StopScheduleRelationship::NoData, "NoData", 2),
-        (StopScheduleRelationship::Unscheduled, "Unscheduled", 3),
-    ] {
-        let json = serde_json::to_value(relationship).unwrap();
-        assert_eq!(json, expected_wire);
-        assert_eq!(
-            serde_json::from_value::<StopScheduleRelationship>(json).unwrap(),
-            relationship
-        );
-        assert_eq!(
-            serde_json::to_value(&Stored {
-                value: BusStopTimeData {
-                    schedule_relationship: relationship
-                }
-            })
-            .unwrap()["value"],
-            expected_compact
-        );
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(
-            &Stored {
-                value: BusStopTimeData {
-                    schedule_relationship: relationship,
-                },
-            },
-            &mut bytes,
-        )
-        .unwrap();
-        let decoded: Stored<BusStopTimeData> = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.value.schedule_relationship, relationship);
+        assert_eq!(decoded.value, sample);
     }
     for (occupancy, expected_wire, expected_compact) in [
         (OccupancyStatus::Empty, "Empty", 0u8),
@@ -134,6 +100,8 @@ fn domain_statuses_use_strings_and_storage_retains_compact_codes() {
         assert_eq!(decoded.value, sample);
     }
     assert!(serde_json::from_str::<SubwayStopStatus>("0").is_err());
-    assert!(serde_json::from_str::<StopScheduleRelationship>("0").is_err());
-    assert!(serde_json::from_str::<Stored<BusStopTimeData>>("{\"value\":9}").is_err());
+    assert!(
+        serde_json::from_str::<Stored<NjtBusSampleData>>("{\"value\":{\"occupancy_status\":9}}")
+            .is_err()
+    );
 }

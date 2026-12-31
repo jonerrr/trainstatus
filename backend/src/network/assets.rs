@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -7,7 +7,8 @@ use std::{
     },
 };
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::Geom;
 use crate::source::Source;
@@ -15,10 +16,36 @@ use crate::storage::{
     blocks::{BlockStore, RecordRef},
     codec,
     content::ContentId,
+    format::SHAPE_ASSETS_SCHEMA_VERSION,
     store::Storage,
 };
 
 type Index = BTreeMap<ContentId, RecordRef>;
+
+#[derive(Serialize, Deserialize)]
+struct ShapeIndexFile {
+    schema_version: u32,
+    entries: Index,
+}
+
+impl ShapeIndexFile {
+    fn new(entries: Index) -> Self {
+        Self {
+            schema_version: SHAPE_ASSETS_SCHEMA_VERSION,
+            entries,
+        }
+    }
+
+    fn read(path: &Path) -> anyhow::Result<Index> {
+        let file: Self = codec::read(path)?;
+        ensure!(
+            file.schema_version == SHAPE_ASSETS_SCHEMA_VERSION,
+            "unsupported shape assets schema version {} (expected {SHAPE_ASSETS_SCHEMA_VERSION})",
+            file.schema_version
+        );
+        Ok(file.entries)
+    }
+}
 
 pub fn shape_dir(root: &Path, source: Source) -> PathBuf {
     root.join("network").join("shapes").join(source.as_str())
@@ -28,7 +55,6 @@ pub fn shape_dir(root: &Path, source: Source) -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct ShapeAssets {
     primary: Arc<Packs>,
-    fallback: Option<Arc<Packs>>,
 }
 
 struct Packs {
@@ -58,9 +84,9 @@ impl Packs {
                     dir.display()
                 );
             }
-            codec::write_atomic(&path, &Index::new())?;
+            codec::write_atomic(&path, &ShapeIndexFile::new(Index::new()))?;
         }
-        let index: Index = codec::read(&path)?;
+        let index = ShapeIndexFile::read(&path)?;
         let live: HashSet<ContentId> = index.values().map(|r| r.block).collect();
         blocks.collect_garbage(&live)?;
         Ok(Self {
@@ -80,7 +106,7 @@ impl Packs {
         if self.index_uncertain.load(Ordering::Acquire) {
             // A prior rename may have succeeded before fsync_parent failed; reload disk state
             // before merging so we never overwrite previously committed shape entries.
-            let disk_index: Index = codec::read(&index_path)?;
+            let disk_index = ShapeIndexFile::read(&index_path)?;
             crate::storage::sync::fsync_file(&index_path)?;
             crate::storage::sync::fsync_parent(&index_path)?;
             *self.index.write().unwrap() = disk_index;
@@ -94,7 +120,7 @@ impl Packs {
         let (ids, bytes): (Vec<_>, Vec<_>) = records.into_iter().unzip();
         let locations = self.blocks.write_raw(bytes)?;
         index.extend(ids.into_iter().zip(locations));
-        if let Err(error) = codec::write_atomic(&index_path, &index) {
+        if let Err(error) = codec::write_atomic(&index_path, &ShapeIndexFile::new(index.clone())) {
             self.index_uncertain.store(true, Ordering::Release);
             return Err(error);
         }
@@ -102,25 +128,15 @@ impl Packs {
         Ok(())
     }
 
-    fn read(&self, id: ContentId) -> anyhow::Result<Option<Vec<u8>>> {
+    fn read_geom(&self, id: ContentId) -> anyhow::Result<Option<Geom>> {
         let Some(location) = self.index.read().unwrap().get(&id).cloned() else {
             return Ok(None);
         };
-        read_verified(&self.blocks, id, &location).map(Some)
+        let bytes = self.blocks.read_raw(&location)?;
+        let (geom, digest) = codec::decode_file_bytes_with_digest::<Geom>(&bytes)?;
+        ensure!(digest == id, "shape asset identity mismatch: {id}");
+        Ok(Some(geom))
     }
-}
-
-fn read_verified(
-    blocks: &BlockStore,
-    id: ContentId,
-    location: &RecordRef,
-) -> anyhow::Result<Vec<u8>> {
-    let bytes = blocks.read_raw(location)?;
-    ensure!(
-        ContentId::hash(&bytes) == id,
-        "shape asset identity mismatch: {id}"
-    );
-    Ok(bytes)
 }
 
 impl ShapeAssets {
@@ -135,51 +151,11 @@ impl ShapeAssets {
     pub fn open_dir(directory: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             primary: Arc::new(Packs::open(directory)?),
-            fallback: None,
         })
     }
 
     pub fn primary_root(&self) -> &Path {
         self.primary.blocks.root()
-    }
-
-    pub fn with_fallback(mut self, fallback: ShapeAssets) -> Self {
-        self.fallback = Some(fallback.primary);
-        self
-    }
-
-    pub fn copy_to(&self, ids: &BTreeSet<ContentId>, dest: &ShapeAssets) -> anyhow::Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut pending = BTreeMap::new();
-        {
-            let index = dest.primary.index.read().unwrap();
-            for &id in ids {
-                if !index.contains_key(&id) {
-                    pending.insert(id, self.encoded(id)?);
-                }
-            }
-        }
-        dest.primary.append(pending)?;
-        let dir = dest.primary.blocks.root();
-        let index: Index = codec::read(&dir.join("index.trst"))?;
-        let mut verify: Vec<_> = ids
-            .iter()
-            .map(|&id| {
-                let location = index
-                    .get(&id)
-                    .cloned()
-                    .with_context(|| format!("missing exported shape {id}"))?;
-                Ok((location, id))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        verify.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let blocks = BlockStore::open(dir)?;
-        for (location, id) in verify {
-            read_verified(&blocks, id, &location)?;
-        }
-        Ok(())
     }
 
     pub fn put_all<'a>(
@@ -190,8 +166,8 @@ impl ShapeAssets {
         let mut encoded = Vec::new();
         let mut ids = Vec::new();
         for geometry in geometries {
+            let id = codec::record_digest(geometry)?;
             let bytes = codec::encode_with_compressor(geometry, &mut compressor)?;
-            let id = ContentId::hash(&bytes);
             ids.push(id);
             encoded.push((id, bytes));
         }
@@ -210,24 +186,15 @@ impl ShapeAssets {
         Ok(self.put_all([geometry])?[0])
     }
 
-    fn encoded(&self, id: ContentId) -> anyhow::Result<Vec<u8>> {
-        if let Some(bytes) = self.primary.read(id)? {
-            return Ok(bytes);
-        }
-        if let Some(cold) = &self.fallback
-            && let Some(bytes) = cold.read(id)?
-        {
-            return Ok(bytes);
-        }
-        anyhow::bail!("missing shape asset {id}")
-    }
-
     pub fn get(&self, id: ContentId) -> anyhow::Result<Geom> {
         Ok(self.get_weighted(id)?.0)
     }
 
     pub fn get_weighted(&self, id: ContentId) -> anyhow::Result<(Geom, usize)> {
-        let geom: Geom = codec::decode_file_bytes(&self.encoded(id)?)?;
+        let geom = self
+            .primary
+            .read_geom(id)?
+            .ok_or_else(|| anyhow::anyhow!("missing shape asset {id}"))?;
         let weight = geom.allocated_bytes().saturating_add(256);
         Ok((geom, weight))
     }

@@ -25,6 +25,7 @@ import { Entry, toError, type Read, type Resource } from './resource.svelte.js';
 export type { Resource, Read } from './resource.svelte.js';
 
 const MAX_BATCH_ROUTES = 40;
+const CATALOG_CACHE_VERSION = 4;
 const FIRST_RETRY_MS = 5_000;
 const TICK_MS = 1_000;
 
@@ -593,8 +594,11 @@ export class TransitData {
 	}
 
 	#loadCatalog(entry: Entry<CatalogData>) {
-		return this.#load(entry, `/api/v1/catalog/${entry.source}`, {}, (body: Catalog) =>
-			decodeCatalog(body)
+		return this.#load(
+			entry,
+			`/api/v1/catalog/${entry.source}?v=${CATALOG_CACHE_VERSION}`,
+			{},
+			(body: Catalog) => decodeCatalog(body)
 		);
 	}
 

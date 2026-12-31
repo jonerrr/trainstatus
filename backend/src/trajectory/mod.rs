@@ -11,7 +11,7 @@ pub mod interpolation;
 pub mod platform;
 pub mod render_units;
 pub mod service;
-mod shape_store;
+pub mod shape_store;
 pub mod snapshot;
 pub mod types;
 

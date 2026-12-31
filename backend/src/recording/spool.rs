@@ -690,15 +690,26 @@ fn stage_blob_at(
         }
     };
     let final_path = dir.join(format!("{id}.cbor.zst"));
-    if final_path.try_exists()? {
-        let _ = fs::remove_file(&temp);
-        budget.used.fetch_sub(reserved, Ordering::Relaxed);
-    } else if let Err(error) =
-        fs::rename(&temp, &final_path).and_then(|()| fsync_parent(&final_path))
-    {
+    let prior_len = match fs::metadata(&final_path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            budget.used.fetch_sub(reserved, Ordering::Relaxed);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = fs::rename(&temp, &final_path).and_then(|()| fsync_parent(&final_path)) {
         let _ = fs::remove_file(&temp);
         budget.used.fetch_sub(reserved, Ordering::Relaxed);
         return Err(error.into());
+    }
+    if prior_len > 0 {
+        let _ = budget
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used.saturating_sub(prior_len))
+            });
     }
     Ok(id)
 }
@@ -985,6 +996,44 @@ enum ActiveRecovery {
     Recovered(SegmentBounds),
 }
 
+fn capture_frame_header_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < HEADER_BYTES || &bytes[..4] != MAGIC {
+        return false;
+    }
+    let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let header_checksum = blake3::hash(&bytes[..8]);
+    len <= MAX_RECORD_BYTES && bytes[8..16] == header_checksum.as_bytes()[..8]
+}
+
+fn has_sealed_capture_header_after(path: &Path, start: u64) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len.saturating_sub(start) < HEADER_BYTES as u64 {
+        return Ok(false);
+    }
+    const CHUNK_LEN: usize = 64 * 1024;
+    let overlap = HEADER_BYTES - 1;
+    let mut buf = vec![0u8; CHUNK_LEN + overlap];
+    let mut carry = 0usize;
+    let mut remaining = file_len - start;
+    file.seek(io::SeekFrom::Start(start))?;
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK_LEN as u64) as usize;
+        file.read_exact(&mut buf[carry..carry + to_read])?;
+        let total = carry + to_read;
+        if buf[..total]
+            .windows(HEADER_BYTES)
+            .any(capture_frame_header_valid)
+        {
+            return Ok(true);
+        }
+        remaining -= to_read as u64;
+        carry = total.min(overlap);
+        buf.copy_within(total - carry..total, 0);
+    }
+    Ok(false)
+}
+
 fn recover_active(path: &Path) -> Result<ActiveRecovery> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -995,9 +1044,13 @@ fn recover_active(path: &Path) -> Result<ActiveRecovery> {
     let mut recovered = None;
     loop {
         let offset = reader.stream_position()?;
-        match read_frame(&mut reader) {
-            Ok(Some(payload)) => {
-                let record: Record = decode(&payload)?;
+        let frame_result: Result<Option<Record>> = match read_frame(&mut reader) {
+            Ok(Some(payload)) => decode(&payload).map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        match frame_result {
+            Ok(Some(record)) => {
                 let at = record.event_at();
                 if let Record::Attempt(attempt) = record
                     && let Some(binding) = &attempt.static_binding
@@ -1021,11 +1074,13 @@ fn recover_active(path: &Path) -> Result<ActiveRecovery> {
                 }
             }
             Ok(None) => break,
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof) =>
-            {
+            Err(error) if !has_sealed_capture_header_after(path, offset + 1)? => {
+                tracing::warn!(
+                    path = %path.display(),
+                    offset,
+                    error = %format_args!("{error:#}"),
+                    "truncating torn active capture tail with no following sealed header"
+                );
                 truncate_durable(path, offset)?;
                 break;
             }

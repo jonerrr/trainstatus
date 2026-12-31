@@ -1,5 +1,5 @@
+use super::types::stop::StopData;
 use crate::geometry::Geom;
-use crate::network::types::stop::StopData;
 use crate::source::Source;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

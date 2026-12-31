@@ -48,7 +48,7 @@ pub fn http_service(
     let openapi_path = crate::config::prefixed_path(api_prefix, "openapi.json");
     let map_assets = state.map_assets.clone();
     let (router, api) = OpenApiRouter::with_openapi(crate::api::ApiDoc::openapi())
-        .nest(&api_v1_prefix, crate::api::router(state))
+        .nest(&api_v1_prefix, crate::api::router(state.clone()))
         .split_for_parts();
     let openapi_json = Bytes::from(serde_json::to_vec(&api).expect("serialize OpenAPI spec"));
     let app = router
@@ -74,17 +74,16 @@ pub fn http_service(
         .nest(&map_prefix, crate::api::map::router(&map_assets))
         .fallback(handler_404)
         .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::SERVICE_UNAVAILABLE,
             Duration::from_secs(30),
         ))
         .layer(axum::middleware::from_fn(crate::telemetry::http::observe));
-    let normalized = NormalizePathLayer::trim_trailing_slash().layer(app);
     // Apply buffer and rate limit outside the router so one global bucket covers every route and 404.
     let limited = ServiceBuilder::new()
         .layer(BufferLayer::new(1024))
         .layer(RateLimitLayer::new(750, Duration::from_secs(1)))
-        .service(normalized);
-    HandleError::new(limited, |err: BoxError| async move {
+        .service(app);
+    let limited = HandleError::new(limited, |err: BoxError| async move {
         tracing::warn!(error = %err, "HTTP middleware error");
         if err.is::<tower::buffer::error::Closed>()
             || err.is::<tower::buffer::error::ServiceError>()
@@ -96,7 +95,21 @@ pub fn http_service(
         } else {
             (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong :(")
         }
-    })
+    });
+    let live_path = crate::config::prefixed_path(&api_v1_prefix, "health/live");
+    let ready_path = crate::config::prefixed_path(&api_v1_prefix, "health/ready");
+    // Serve health probes outside the global rate limiter so queued traffic cannot trip probe timeouts.
+    let health = axum::Router::new()
+        .route(&live_path, get(crate::api::health::liveness_handler))
+        .route(&ready_path, get(crate::api::health::readiness_handler))
+        .with_state(state)
+        .route_layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Duration::from_secs(5),
+        ))
+        .route_layer(axum::middleware::from_fn(crate::telemetry::http::observe))
+        .fallback_service(limited);
+    NormalizePathLayer::trim_trailing_slash().layer(health)
 }
 
 async fn handler_404() -> impl IntoResponse {
@@ -111,6 +124,7 @@ pub struct Readiness {
     network_uncertain: Arc<AtomicBool>,
     alerts_uncertain: Arc<AtomicBool>,
     operations_unhealthy: Arc<[AtomicBool; crate::source::Source::ALL.len()]>,
+    operations_fenced: Arc<[AtomicBool; crate::source::Source::ALL.len()]>,
     shutting_down: Arc<AtomicBool>,
 }
 impl Readiness {
@@ -125,6 +139,7 @@ impl Readiness {
             network_uncertain: network.publication_uncertain(),
             alerts_uncertain: alerts.publication_uncertain(),
             operations_unhealthy: ingestor.unhealthy_flags(),
+            operations_fenced: ingestor.fenced_flags(),
             shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -140,6 +155,17 @@ impl Readiness {
             .await
             .is_ok_and(|meta| meta.is_dir());
         anyhow::ensure!(root_ok, "Storage directory is unavailable");
+        self.check_unfenced()?;
+        anyhow::ensure!(
+            self.operations_unhealthy
+                .iter()
+                .all(|flag| !flag.load(Ordering::Acquire)),
+            "Operations storage is unhealthy"
+        );
+        Ok(())
+    }
+    /// Fails only for states that need a reopen. Blocked maintenance retries in place.
+    fn check_unfenced(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.network_uncertain.load(Ordering::Acquire),
             "Network storage publication is uncertain"
@@ -148,12 +174,12 @@ impl Readiness {
             !self.alerts_uncertain.load(Ordering::Acquire),
             "Alerts storage publication is uncertain"
         );
-        anyhow::ensure!(
-            self.operations_unhealthy
-                .iter()
-                .all(|flag| !flag.load(Ordering::Acquire)),
-            "Operations storage is unhealthy"
-        );
+        for source in crate::source::Source::ALL {
+            anyhow::ensure!(
+                !self.operations_fenced[source.index()].load(Ordering::Acquire),
+                "Operations writer for {source} is fenced"
+            );
+        }
         Ok(())
     }
 }
@@ -164,38 +190,95 @@ pub struct Application {
     network: network::controller::NetworkController,
     capture: CaptureRuntime,
     stop: tokio::sync::watch::Sender<bool>,
-    workers: Vec<tokio::task::JoinHandle<()>>,
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    /// One-shot tasks, kept apart because their exit is expected.
+    capture_refreshes: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Application {
     pub fn begin_shutdown(&self) {
         self.state.readiness.mark_shutting_down();
     }
+    /// Resolves when only a process restart can restore ingestion.
+    pub async fn fatal_error(&self) -> anyhow::Error {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = self.state.readiness.check_unfenced() {
+                return error;
+            }
+            if let Some(source) = self.network.exited_worker() {
+                return anyhow::anyhow!("Static network worker for {source} exited unexpectedly");
+            }
+            if let Some((name, _)) = self.workers.iter().find(|(_, worker)| worker.is_finished()) {
+                return anyhow::anyhow!("Background worker '{name}' exited unexpectedly");
+            }
+        }
+    }
     pub async fn shutdown(mut self) {
         self.begin_shutdown();
         let _ = self.stop.send(true);
-        let timeout = Duration::from_secs(5);
-        let deadline = tokio::time::Instant::now() + timeout;
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let workers_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(8));
         let join = async {
-            for worker in &mut self.workers {
+            for worker in self
+                .workers
+                .iter_mut()
+                .map(|(_, worker)| worker)
+                .chain(&mut self.capture_refreshes)
+            {
                 let _ = worker.await;
             }
         };
-        if tokio::time::timeout_at(deadline, join).await.is_err() {
-            for worker in &self.workers {
+        if tokio::time::timeout_at(workers_deadline, join)
+            .await
+            .is_err()
+        {
+            for worker in self
+                .workers
+                .iter()
+                .map(|(_, worker)| worker)
+                .chain(&self.capture_refreshes)
+            {
                 worker.abort();
             }
         }
         self.workers.clear();
-        self.network.join(timeout).await;
-        self.capture.shutdown(timeout).await;
+        self.capture_refreshes.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.network
+            .join(remaining.min(Duration::from_secs(5)))
+            .await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.capture
+            .shutdown(remaining.min(Duration::from_secs(5)))
+            .await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let drop_budget = remaining
+            .max(Duration::from_secs(2))
+            .min(Duration::from_secs(5));
         // Dropping OperationsOwner joins OS writer threads; keep that off Tokio workers.
-        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+        if tokio::time::timeout(drop_budget, tokio::task::spawn_blocking(move || drop(self)))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                name: "trainstatus.shutdown_timeout",
+                "dropping application owners timed out"
+            );
+        }
     }
 }
 impl Drop for Application {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
-        for worker in &self.workers {
+        for worker in self
+            .workers
+            .iter()
+            .map(|(_, worker)| worker)
+            .chain(&self.capture_refreshes)
+        {
             worker.abort();
         }
         self.network.shutdown();
@@ -288,6 +371,7 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
     )
     .await;
     let mut workers = Vec::new();
+    let mut capture_refreshes = Vec::new();
     if capture.is_active() {
         for source in crate::source::Source::ALL {
             if let Some(revision) = network_index.get(source)
@@ -297,7 +381,7 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
             {
                 let controller = static_controller.clone();
                 let mut stop = stop_rx.clone();
-                workers.push(tokio::spawn(async move {
+                capture_refreshes.push(tokio::spawn(async move {
                     tokio::select! {
                         biased;
                         _ = stop.wait_for(|v| *v) => {},
@@ -321,44 +405,51 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
     if has_archive {
         let ingestor = local.ingestor.clone();
         let mut stop = stop_rx.clone();
-        workers.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3600));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.wait_for(|v| *v) => break,
-                    _ = interval.tick() => {}
-                }
-                let ingestor = ingestor.clone();
-                match tokio::task::spawn_blocking(move || ingestor.run_archive_maintenance()).await
-                {
-                    Ok(Ok(moved)) => {
-                        if moved > 0 {
-                            tracing::info!(
-                                name: "trainstatus.archive.maintenance",
-                                moved,
-                                "cold archive maintenance finished"
+        workers.push((
+            "archive_maintenance",
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|v| *v) => break,
+                        _ = interval.tick() => {}
+                    }
+                    let ingestor = ingestor.clone();
+                    let stop_check = stop.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        ingestor.run_archive_maintenance_until(|| *stop_check.borrow())
+                    })
+                    .await
+                    {
+                        Ok(Ok(moved)) => {
+                            if moved > 0 {
+                                tracing::info!(
+                                    name: "trainstatus.archive.maintenance",
+                                    moved,
+                                    "cold archive maintenance finished"
+                                );
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                name: "trainstatus.archive.maintenance_failed",
+                                error = %format_args!("{error:#}"),
+                                "cold archive maintenance failed"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                name: "trainstatus.archive.maintenance_failed",
+                                error = %error,
+                                "cold archive maintenance task failed"
                             );
                         }
                     }
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            name: "trainstatus.archive.maintenance_failed",
-                            error = %format_args!("{error:#}"),
-                            "cold archive maintenance failed"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            name: "trainstatus.archive.maintenance_failed",
-                            error = %error,
-                            "cold archive maintenance task failed"
-                        );
-                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
     workers.extend(
         RealtimeEngine::new(
@@ -369,7 +460,9 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
             providers.clone(),
         )
         .run(stop_rx.clone())
-        .await,
+        .await
+        .into_iter()
+        .map(|worker| ("realtime", worker)),
     );
     workers.extend(
         alerts::worker::run(
@@ -380,13 +473,20 @@ pub async fn build(config: crate::config::AppConfig) -> anyhow::Result<Applicati
             providers,
             stop_rx,
         )
-        .await,
+        .await
+        .into_iter()
+        .map(|worker| ("alerts", worker)),
     );
     Ok(Application {
         network: static_controller,
         capture,
         stop,
         workers,
+        capture_refreshes,
         state: local.state,
     })
 }
+
+#[cfg(test)]
+#[path = "tests/supervision.rs"]
+mod tests;

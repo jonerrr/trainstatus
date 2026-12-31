@@ -72,18 +72,9 @@ impl<S: SourceSpec> State<S> {
     }
 
     pub fn archive_run(&self, run: &Run<S>) -> ArchivedRun {
-        let (min_call, max_call) = run
-            .bounds
-            .map_or((Timestamp::MIN, Timestamp::MIN), |bounds| {
-                (bounds.min_call, bounds.max_call)
-            });
         ArchivedRun {
-            trip: run.to_trip(),
-            visits: run.stop_times().collect(),
+            passenger: S::run_into_passenger(run.clone()),
             samples: S::series_into_edge(self.samples.get(&run.id).cloned().unwrap_or_default()),
-            shapes: run.geometry.bindings().to_vec(),
-            min_call,
-            max_call,
         }
     }
 
@@ -178,6 +169,13 @@ impl ActiveState {
             .runs
             .get(id)
             .map(|run| run.metadata.partition_date))
+    }
+
+    pub fn vehicle_id(&self, id: &RunId) -> Option<&str> {
+        with_source!(ActiveState, self, |state| state
+            .runs
+            .get(id)
+            .map(|run| run.metadata.vehicle_id.as_str()))
     }
 
     pub fn active_dates(&self) -> HashSet<Date> {

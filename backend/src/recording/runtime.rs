@@ -539,7 +539,11 @@ impl CaptureRuntime {
         if !sent {
             return !self.telemetry.is_active();
         }
-        rx.await.unwrap_or(true)
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true)
     }
 
     pub async fn shutdown(&self, timeout: Duration) {
@@ -552,8 +556,15 @@ impl CaptureRuntime {
             active.inbox.wake.notify_all();
             queue.done.take()
         };
-        if let Some(done) = done {
-            let _ = tokio::time::timeout(timeout, done).await;
+        if let Some(done) = done
+            && tokio::time::timeout(timeout, done).await.is_err()
+        {
+            tracing::warn!(
+                name: "trainstatus.capture.shutdown_timeout",
+                "capture writer did not finish within shutdown timeout; detaching thread"
+            );
+            // Dropping the JoinHandle detaches so ActiveRuntime::drop cannot block unboundedly.
+            let _ = active.writer_handle.lock().unwrap().take();
         }
     }
 }

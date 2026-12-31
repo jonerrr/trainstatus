@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::geometry::Geom;
 use crate::source::Source;
@@ -31,7 +30,7 @@ pub struct NearbyStop {
     pub distance_m: f64,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EgressType {
     Staircase,
@@ -44,7 +43,7 @@ pub enum EgressType {
     Unknown,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VerticalDirection {
     Up,
@@ -53,7 +52,7 @@ pub enum VerticalDirection {
 }
 
 // TODO: this should match the trip direction (and maybe add east and west)
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PlatformDirection {
     North,
@@ -64,7 +63,7 @@ pub enum PlatformDirection {
 /// Represents a marker on the platform that indicates where a consist will stop.
 /// For example if we have "marked_as: "S", direction: North, position_ft: 13",
 /// That means this marker is for northbound trains which will arrive from the south and stop 13 feet from the north end of the platform.
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CarMarker {
     /// The label on the platform. Usually is a number representing the amount of cars in the consist.
     /// Sometimes its "S" or "OPTO S", which seems to be short for the motorman's stop board.
@@ -80,7 +79,7 @@ pub struct CarMarker {
     pub direction: PlatformDirection,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct EgressPoint {
     pub id: i32,
     pub egress_type: EgressType,
@@ -96,14 +95,14 @@ pub struct EgressPoint {
     pub transfer_paths: Vec<PlatformTransfer>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PlatformTransfer {
     pub to_platform_edge: String,
     /// Provider-declared path accessibility, not current elevator availability.
     pub accessible: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct StreetExit {
     pub id: i32,
     pub intersection: Vec<String>,
@@ -111,7 +110,7 @@ pub struct StreetExit {
     pub accessible: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PlatformEdge {
     pub id: String,
     // #[serde(rename = "sectionId")]
@@ -193,7 +192,7 @@ pub struct NjtBusStopDirection {
     pub headsign: String,
 }
 
-#[derive(Clone, Deserialize, Serialize, Debug, ToSchema)]
+#[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum StopType {
     FullTime,
@@ -236,7 +235,7 @@ impl Borough {
 
 /// Direction a bus travels through the stop, bucketed into eight compass sectors.
 /// Currently only for bus stops.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, ToSchema)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 // lowercase, not snake_case — the latter renders `NW` as `n_w`.
 #[serde(rename_all = "lowercase")]
 pub enum CompassDirection {

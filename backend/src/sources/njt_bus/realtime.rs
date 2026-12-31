@@ -8,12 +8,12 @@ use crate::integrations::gtfs_realtime;
 use crate::integrations::provider::Inputs;
 use crate::network::index::NetworkRevision;
 use crate::operations::{
-    identity::{RunId, RunRef},
+    identity::RunId,
     normalize::{gtfs_start, visit_sequence},
     source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::{BusStopTimeData, NjtBusData, StopScheduleRelationship, StopTimeData, TripData},
+        trip::{NjtBusData, TripData},
     },
 };
 use crate::source::Source;
@@ -93,42 +93,12 @@ impl NjtBusRealtime {
             }
         }
         gtfs_realtime::remap_realtime_stop_ids(&revision, &mut trips, &mut positions);
-        let run_by_id: std::collections::HashMap<_, _> = trips
-            .iter()
-            .map(|(trip, _)| (trip.id, (RunRef::from(trip), trip.vehicle_id.as_str())))
-            .collect();
-        let mut by_original_id: std::collections::HashMap<&str, Vec<(RunRef, &str)>> =
-            std::collections::HashMap::new();
-        let vehicle_to_trip: std::collections::HashMap<_, _> = trips
-            .iter()
-            .map(|(trip, _)| {
-                let run_ref = RunRef::from(trip);
-                by_original_id
-                    .entry(trip.original_id.as_str())
-                    .or_default()
-                    .push((run_ref, trip.vehicle_id.as_str()));
-                (trip.vehicle_id.as_str(), run_ref)
-            })
-            .collect();
-        for (position, hint) in positions.iter_mut().zip(position_trip_hints) {
-            let from_trip = hint.and_then(|(trip_id, start_date)| {
-                if let Some(date) = start_date {
-                    run_by_id
-                        .get(&RunId::scheduled_bus(Source::NjtBus, &trip_id, date))
-                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str())
-                        .map(|(run_ref, _)| *run_ref)
-                } else {
-                    let mut matching = by_original_id
-                        .get(trip_id.as_str())?
-                        .iter()
-                        .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str());
-                    let (only, _) = matching.next()?;
-                    matching.next().is_none().then_some(*only)
-                }
-            });
-            position.trip_id =
-                from_trip.or_else(|| vehicle_to_trip.get(position.vehicle_id.as_str()).copied());
-        }
+        gtfs_realtime::link_scheduled_bus_positions(
+            Source::NjtBus,
+            &trips,
+            &mut positions,
+            position_trip_hints,
+        );
         Ok(CollectedSnapshot {
             source: Source::NjtBus,
             network_revision: Some(revision),
@@ -278,12 +248,7 @@ impl NjtBusRealtime {
                     stop_id,
                     arrival,
                     departure,
-                    updated_at: trip.updated_at,
-                    data: StopTimeData::NjtBus(BusStopTimeData {
-                        schedule_relationship: StopScheduleRelationship::from_provider(
-                            st.schedule_relationship,
-                        ),
-                    }),
+                    platform_edges: Vec::new(),
                 })
             })
             .collect();

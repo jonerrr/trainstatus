@@ -52,6 +52,7 @@ pub struct Metrics {
     archive_sealed_bytes: Counter<u64>,
     archive_pruned_partitions: Counter<u64>,
     archive_cold_reads: Counter<u64>,
+    gc_failures: Counter<u64>,
     source_attrs: [[KeyValue; 1]; 3],
     alerts: Arc<SourceSnapshot<AlertSummary>>,
     trajectories: Arc<SourceSnapshot<TrajectorySummary>>,
@@ -209,6 +210,10 @@ impl Metrics {
                 .u64_counter("trainstatus.archive.cold_reads")
                 .with_unit("{read}")
                 .build(),
+            gc_failures: meter
+                .u64_counter("trainstatus.operations.gc.failures")
+                .with_unit("{failure}")
+                .build(),
             meter,
             source_attrs: source_attrs(),
             alerts,
@@ -277,6 +282,9 @@ impl Metrics {
                 KeyValue::new("trainstatus.outcome", outcome),
             ],
         );
+    }
+    pub fn record_operations_gc_failure(&self, source: Source) {
+        self.gc_failures.add(1, self.attrs(source));
     }
     pub fn attrs(&self, source: Source) -> &[KeyValue; 1] {
         &self.source_attrs[source.index()]

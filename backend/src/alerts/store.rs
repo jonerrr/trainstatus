@@ -10,6 +10,8 @@ use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
 use crate::storage::codec;
 use crate::storage::content::ContentId;
+use crate::storage::format::ALERTS_SCHEMA_VERSION;
+use crate::storage::pins::PinRegistry;
 use crate::storage::store::Storage;
 use crate::storage::sync::create_dir_durable;
 use crate::utils::clock::Clock;
@@ -18,7 +20,6 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -78,33 +79,15 @@ pub struct AlertKey {
 
 struct NormalizedAlert {
     key: AlertKey,
-    id: AlertId,
-    source: Source,
+    content: AlertContent,
     updated_at: Timestamp,
     recorded_at: Timestamp,
-    data: AlertData,
-    translations: Vec<AlertTranslation>,
-    active_periods: Vec<ActivePeriod>,
-    entities: Vec<AffectedEntity>,
     content_hash: ContentId,
 }
 
 impl NormalizedAlert {
-    fn content_ref(&self) -> AlertContentRef<'_> {
-        AlertContentRef {
-            id: self.id,
-            source: self.source,
-            original_id: &self.key.original_id,
-            created_at: self.key.created_at,
-            data: &self.data,
-            translations: &self.translations,
-            active_periods: &self.active_periods,
-            entities: &self.entities,
-        }
-    }
-
     fn clone_id(&self) -> Option<&str> {
-        match &self.data {
+        match &self.content.data {
             AlertData::MtaSubway(data) | AlertData::MtaBus(data) => data.clone_id.as_deref(),
             AlertData::NjtBus => None,
         }
@@ -113,16 +96,16 @@ impl NormalizedAlert {
     fn to_alert(&self, updated_at: Timestamp, recorded_at: Timestamp) -> Alert {
         Alert {
             details: AlertDetails {
-                id: self.id,
-                original_id: self.key.original_id.clone(),
-                created_at: self.key.created_at,
+                id: self.content.id,
+                original_id: self.content.original_id.clone(),
+                created_at: self.content.created_at,
                 updated_at,
                 recorded_at,
-                translations: self.translations.clone(),
-                active_periods: self.active_periods.clone(),
-                entities: self.entities.clone(),
+                translations: self.content.translations.clone(),
+                active_periods: self.content.active_periods.clone(),
+                entities: self.content.entities.clone(),
             },
-            data: self.data.clone(),
+            data: self.content.data.clone(),
         }
     }
 }
@@ -137,18 +120,6 @@ struct AlertContent {
     translations: Vec<AlertTranslation>,
     active_periods: Vec<ActivePeriod>,
     entities: Vec<AffectedEntity>,
-}
-
-#[derive(Serialize)]
-struct AlertContentRef<'a> {
-    id: AlertId,
-    source: Source,
-    original_id: &'a str,
-    created_at: Timestamp,
-    data: &'a AlertData,
-    translations: &'a [AlertTranslation],
-    active_periods: &'a [ActivePeriod],
-    entities: &'a [AffectedEntity],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,6 +216,7 @@ struct PageDescriptor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SourceManifest {
+    schema_version: u32,
     source: Source,
     generation: u64,
     current: BTreeMap<AlertKey, AlertHead>,
@@ -255,6 +227,7 @@ struct SourceManifest {
 impl SourceManifest {
     fn empty(source: Source) -> Self {
         Self {
+            schema_version: ALERTS_SCHEMA_VERSION,
             source,
             generation: 0,
             current: BTreeMap::new(),
@@ -280,43 +253,6 @@ impl BucketId {
     }
 }
 
-/// Tracks in-flight manifest pins so GC retains blocks reachable from active readers.
-struct ManifestPinRegistry {
-    pins: StdMutex<Vec<Arc<SourceManifest>>>,
-}
-
-impl ManifestPinRegistry {
-    fn pin(self: &Arc<Self>, manifest: Arc<SourceManifest>) -> ManifestPin {
-        self.pins.lock().unwrap().push(manifest.clone());
-        ManifestPin {
-            manifest,
-            registry: Arc::clone(self),
-        }
-    }
-
-    fn active_manifests(&self) -> Vec<Arc<SourceManifest>> {
-        self.pins.lock().unwrap().clone()
-    }
-}
-
-struct ManifestPin {
-    manifest: Arc<SourceManifest>,
-    registry: Arc<ManifestPinRegistry>,
-}
-
-impl Drop for ManifestPin {
-    fn drop(&mut self) {
-        let pinned = Arc::as_ptr(&self.manifest);
-        let mut pins = self.registry.pins.lock().unwrap();
-        if let Some(position) = pins
-            .iter()
-            .position(|manifest| Arc::as_ptr(manifest) == pinned)
-        {
-            pins.swap_remove(position);
-        }
-    }
-}
-
 struct CachedLiveAlerts {
     alerts: Vec<Alert>,
     encoded: OnceLock<(Bytes, String)>,
@@ -328,7 +264,7 @@ struct SourceAlerts {
     blocks: BlockStore,
     manifest_path: PathBuf,
     manifest: RwLock<Arc<SourceManifest>>,
-    pin_registry: Arc<ManifestPinRegistry>,
+    pin_registry: PinRegistry<SourceManifest>,
     mutation: Mutex<()>,
     live_cache: LiveCacheSlot,
     fill_lock: Mutex<()>,
@@ -348,9 +284,7 @@ impl SourceAlerts {
             blocks,
             manifest_path,
             manifest: RwLock::new(Arc::new(manifest)),
-            pin_registry: Arc::new(ManifestPinRegistry {
-                pins: StdMutex::new(Vec::new()),
-            }),
+            pin_registry: PinRegistry::new(),
             mutation: Mutex::new(()),
             live_cache: StdMutex::new(None),
             fill_lock: Mutex::new(()),
@@ -429,7 +363,7 @@ impl Alerts {
         if let Some(at) = at {
             let state = &self.sources[source.index()];
             let manifest = state.manifest.read().await.clone();
-            let _pin = state.pin_registry.pin(manifest.clone());
+            state.pin_registry.register(&manifest);
             return self.query_historical(&manifest, source, at).await;
         }
         let cached = self.load_live_cached(source).await?;
@@ -464,7 +398,7 @@ impl Alerts {
         }
 
         let manifest = state.manifest.read().await.clone();
-        let _pin = state.pin_registry.pin(manifest.clone());
+        state.pin_registry.register(&manifest);
         let alerts = self.query_current(&manifest, source, now).await?;
         let cached = Arc::new(CachedLiveAlerts {
             alerts,
@@ -636,10 +570,8 @@ impl Alerts {
             );
         }
 
-        let gc_manifests = dedup_manifests_for_gc(
-            state.pin_registry.active_manifests(),
-            Arc::clone(&new_manifest),
-        );
+        let gc_manifests =
+            dedup_manifests_for_gc(state.pin_registry.live(), Arc::clone(&new_manifest));
         let blocks = state.blocks.clone();
         let previous = pinned;
         let current = Arc::clone(&new_manifest);
@@ -711,6 +643,11 @@ fn load_record_sync(
 fn load_manifest(path: &Path, source: Source) -> anyhow::Result<SourceManifest> {
     if path.exists() {
         let manifest: SourceManifest = codec::read(path)?;
+        anyhow::ensure!(
+            manifest.schema_version == ALERTS_SCHEMA_VERSION,
+            "unsupported alerts manifest schema version {} (expected {ALERTS_SCHEMA_VERSION})",
+            manifest.schema_version
+        );
         anyhow::ensure!(manifest.source == source, "alerts manifest source mismatch");
         Ok(manifest)
     } else {
@@ -860,10 +797,10 @@ fn publish_source_manifest(
                 Ok(current.record.clone())
             } else {
                 let slot = new_contents.len();
-                new_contents.push(alert.content_ref());
+                new_contents.push(&alert.content);
                 Err(slot)
             };
-            let inferred_presence = if alert.active_periods.is_empty() {
+            let inferred_presence = if alert.content.active_periods.is_empty() {
                 if unchanged {
                     current.inferred_presence.clone()
                 } else {
@@ -905,11 +842,11 @@ fn publish_source_manifest(
             Some((_, entry)) => Ok(entry.record.clone()),
             None => {
                 let slot = new_contents.len();
-                new_contents.push(alert.content_ref());
+                new_contents.push(&alert.content);
                 Err(slot)
             }
         };
-        let inferred_presence = if alert.active_periods.is_empty() {
+        let inferred_presence = if alert.content.active_periods.is_empty() {
             match prior {
                 Some((_, entry)) => {
                     extend_inferred_presence(&entry.inferred_presence, alert.recorded_at)
@@ -946,7 +883,7 @@ fn publish_source_manifest(
                 content_hash: alert.content_hash,
                 updated_at,
                 recorded_at,
-                periods: alert.active_periods.clone(),
+                periods: alert.content.active_periods.clone(),
                 inferred_presence,
             },
         );
@@ -1114,6 +1051,7 @@ fn publish_source_manifest(
     }
 
     Ok(SourceManifest {
+        schema_version: ALERTS_SCHEMA_VERSION,
         source,
         generation: previous.generation.saturating_add(1),
         current: next_current,
@@ -1133,7 +1071,7 @@ fn pack_bucket_pages(
     };
     let mut bytes = 0usize;
     for (key, head) in entries {
-        let entry_bytes = cbor_encoded_len(&(&key, &head))?;
+        let entry_bytes = codec::cbor_encoded_len(&(&key, &head))?;
         if !current.entries.is_empty()
             && (current.entries.len() >= MAX_PAGE_ENTRIES || bytes + entry_bytes > MAX_PAGE_BYTES)
         {
@@ -1181,24 +1119,6 @@ fn descriptor_for(page: &AlertPage, page_ref: RecordRef) -> anyhow::Result<PageD
         max_created_at: max_created_at.expect("non-empty alert page"),
         content_blocks: content_blocks.into_iter().collect(),
     })
-}
-
-struct CountingWriter(usize);
-
-impl Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn cbor_encoded_len<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<usize> {
-    let mut counter = CountingWriter(0);
-    ciborium::ser::into_writer(value, &mut counter)?;
-    Ok(counter.0)
 }
 
 fn dedup_manifests_for_gc(
@@ -1288,30 +1208,25 @@ fn normalize_alert(
         .active_periods
         .retain(|p| seen_period_keys.insert((p.start_time, p.end_time)));
 
-    let content_ref = AlertContentRef {
+    let content = AlertContent {
         id,
         source,
-        original_id: &details.original_id,
+        original_id: details.original_id.clone(),
         created_at: details.created_at,
-        data: &alert.data,
-        translations: &details.translations,
-        active_periods: &details.active_periods,
-        entities: &entities,
+        data: alert.data,
+        translations: details.translations,
+        active_periods: details.active_periods,
+        entities,
     };
-    let content_hash = codec::record_digest(&content_ref)?;
+    let content_hash = codec::record_digest(&content)?;
     Ok(NormalizedAlert {
         key: AlertKey {
             created_at: details.created_at,
             original_id: details.original_id,
         },
-        id,
-        source,
+        content,
         updated_at: details.updated_at,
         recorded_at: details.recorded_at,
-        data: alert.data,
-        translations: details.translations,
-        active_periods: details.active_periods,
-        entities,
         content_hash,
     })
 }

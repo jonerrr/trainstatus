@@ -3,3 +3,4 @@ tests/
 Dockerfile
 mise.toml
 debug_data/
+data/

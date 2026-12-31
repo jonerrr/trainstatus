@@ -11,20 +11,14 @@ use backend::{
         ingestor::{IngestionChanges, SourceSnapshot},
         types::{
             position::{MtaBusPositionData, PositionData, VehicleObservation},
-            trip::{
-                BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
-                StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
-            },
+            trip::{Consist, MtaBusData, MtaSubwayTripData, StopVisit, TripData, TripRun},
         },
     },
     source::Source,
     sources::mta_subway::realtime::build_realtime_from_fixture,
     trajectory::{
-        cache::TrajectoryCache,
-        calculator::{TrajectoryCalculator, compute_trajectory},
-        derive::TrajectoryDeriver,
-        snapshot::snapshot_from_persisted_trip,
-        types::TrajectoryConfig,
+        cache::TrajectoryCache, calculator::compute_trajectory, derive::TrajectoryDeriver,
+        snapshot::snapshot_from_persisted_trip, types::TrajectoryConfig,
     },
 };
 use fixtures::{FixtureKind, load_manifest_for, read_json_payload};
@@ -68,8 +62,7 @@ fn fixture() -> SourceSnapshot {
                 stop_id: (*stop).into(),
                 arrival: now + SignedDuration::from_secs(i as i64 * 180),
                 departure: now + SignedDuration::from_secs(i as i64 * 180),
-                updated_at: now,
-                data: StopTimeData::MtaBus(BusStopTimeData::default()),
+                platform_edges: Vec::new(),
             })
             .collect(),
         positions: vec![VehicleObservation {
@@ -79,7 +72,7 @@ fn fixture() -> SourceSnapshot {
             updated_at: now,
             geom: Some(Geom::from(geo::Point::new(-74.0, 40.7))),
             data: PositionData::MtaBus(MtaBusPositionData {
-                bearing: 0.0,
+                bearing: Some(0.0),
                 passengers: Some(12),
                 capacity: None,
                 status: None,
@@ -95,10 +88,7 @@ fn fixture() -> SourceSnapshot {
 async fn trajectory_from_persisted_snapshot() {
     let snapshot = fixture();
     let id = snapshot.trips[0].id;
-    let deriver = TrajectoryDeriver::new(
-        Arc::new(TrajectoryCalculator::new()),
-        Arc::new(TrajectoryCache::new()),
-    );
+    let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCache::new()));
     let hot = deriver
         .derive(snapshot)
         .await
@@ -175,7 +165,7 @@ async fn trajectory_bad_trip_isolated_and_empty_snapshot_clears_source() {
     snapshot.network_revision = Arc::new(revision);
     snapshot.trips.push(malformed);
     let cache = Arc::new(TrajectoryCache::new());
-    let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
+    let deriver = TrajectoryDeriver::new(cache.clone());
     let hot = deriver.derive(snapshot).await.unwrap();
     assert_eq!(hot.trips.len(), 1);
     assert!(hot.plans.contains_key(&valid_id));
@@ -199,7 +189,7 @@ async fn gps_reconciles_reachable_previous_state_and_discards_unreachable_backwa
     }
     let id = snapshot.trips[0].id;
     let cache = Arc::new(TrajectoryCache::new());
-    let deriver = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache.clone());
+    let deriver = TrajectoryDeriver::new(cache.clone());
     let first = deriver.derive(&snapshot).await.unwrap();
     let fix = first.plans[&id].gps_fix.as_ref().unwrap();
     let expected = fix.distance_m;
@@ -287,11 +277,7 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
             stop_id: (*id).into(),
             arrival: now + SignedDuration::from_secs(i as i64 * 180),
             departure: now + SignedDuration::from_secs(i as i64 * 180 + 30),
-            updated_at: now,
-            data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                status: SubwayStopStatus::EnRoute,
-                platform_edges: vec!["pinned-edge".into()],
-            }),
+            platform_edges: vec!["pinned-edge".into()],
         })
         .collect::<Vec<_>>();
     let cache = Arc::new(TrajectoryCache::new());
@@ -309,10 +295,7 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
     };
     assert_eq!(stop.platform_edges.len(), indexed_stop.platform_edges.len());
     assert_eq!(stop.platform_edges[0].id, "pinned-edge");
-    let StopTimeData::MtaSubway(data) = &input.stops[0].stop_time_data else {
-        unreachable!()
-    };
-    assert_eq!(data.platform_edges, ["pinned-edge"]);
+    assert_eq!(input.stops[0].platform_edges, ["pinned-edge"]);
     let snapshot = SourceSnapshot {
         source: Source::MtaSubway,
         committed_at: jiff::Timestamp::now(),
@@ -322,7 +305,7 @@ async fn trajectory_subway_connected_segments_preserve_consist_and_platform_data
         changes: IngestionChanges::default(),
         network_revision: Arc::new(revision),
     };
-    let hot = TrajectoryDeriver::new(Arc::new(TrajectoryCalculator::new()), cache)
+    let hot = TrajectoryDeriver::new(cache)
         .derive(snapshot)
         .await
         .unwrap();
@@ -389,13 +372,10 @@ async fn trajectory_nonfinite_position_does_not_hide_other_trips() {
     position.geom = Some(Geom::from(geo::Point::new(f64::INFINITY, 40.7)));
     snapshot.trips.push(broken);
     snapshot.positions.push(position);
-    let hot = TrajectoryDeriver::new(
-        Arc::new(TrajectoryCalculator::new()),
-        Arc::new(TrajectoryCache::new()),
-    )
-    .derive(snapshot)
-    .await
-    .unwrap();
+    let hot = TrajectoryDeriver::new(Arc::new(TrajectoryCache::new()))
+        .derive(snapshot)
+        .await
+        .unwrap();
     assert_eq!(hot.plans.len(), 1);
     assert!(hot.plans.contains_key(&id));
 }

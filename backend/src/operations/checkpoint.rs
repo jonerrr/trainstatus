@@ -1,12 +1,7 @@
 //! Immutable checkpoint roots reuse unchanged passenger and GPS blocks.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use anyhow::Context;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -22,23 +17,22 @@ use crate::{
         blocks::RecordRef,
         codec::{read, record_digest, write_atomic},
         content::ContentId,
-        journal::{JournalRecordId, JournalWatermark},
-        sync::{create_dir_durable, fsync_parent},
+        format::OPERATIONS_SCHEMA_VERSION,
+        journal::JournalRecordId,
     },
 };
 
 pub const MANIFEST_NAME: &str = "manifest.trst";
-const GENERATIONS: &str = "generations";
-const GLOBAL: &str = "global.trst";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SourceCheckpointMeta {
+    pub schema_version: u32,
     pub source: Source,
-    pub generation: u64,
-    pub journal_watermark: JournalWatermark,
+    pub journal_watermark: JournalRecordId,
     pub archive_manifest_seq: u64,
     #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
     pub checkpointed_at: Timestamp,
+    pub positions: RecordRef,
     pub runs: Vec<RunRecords>,
     pub samples: HashMap<RunId, Arc<SampleRoot>>,
 }
@@ -67,10 +61,6 @@ struct GlobalPageRef<'a, S: SourceSpec> {
     positions: &'a HashMap<String, Observation<S>>,
 }
 
-fn generation_dir(root: &Path, generation: u64) -> PathBuf {
-    root.join(GENERATIONS).join(generation.to_string())
-}
-
 pub struct LoadedCheckpoint {
     pub active: ActiveState,
     pub head: Option<CheckpointHead>,
@@ -94,8 +84,12 @@ pub fn load_active(
         return Ok(LoadedCheckpoint { active, head: None });
     }
     let meta: SourceCheckpointMeta = read(&manifest_path)?;
+    anyhow::ensure!(
+        meta.schema_version == OPERATIONS_SCHEMA_VERSION,
+        "unsupported checkpoint schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+        meta.schema_version
+    );
     anyhow::ensure!(meta.source == source, "checkpoint source mismatch");
-    let global = generation_dir(checkpoint_dir, meta.generation).join(GLOBAL);
     for root in meta.samples.values() {
         active.sample_store().validate_root(root)?;
     }
@@ -103,12 +97,12 @@ pub fn load_active(
         state,
         meta.runs,
         meta.samples,
-        &global
+        &meta.positions,
     ))?;
     Ok(LoadedCheckpoint {
         active,
         head: Some(CheckpointHead {
-            watermark: meta.journal_watermark.into(),
+            watermark: meta.journal_watermark,
             archive_manifest_seq: meta.archive_manifest_seq,
             checkpointed_at: meta.checkpointed_at,
         }),
@@ -148,50 +142,47 @@ pub fn write_active_readonly(
 ) -> anyhow::Result<CheckpointSwap> {
     let manifest_path = checkpoint_dir.join(MANIFEST_NAME);
     let previous: Option<SourceCheckpointMeta> = if manifest_path.exists() {
-        Some(read(&manifest_path)?)
+        let meta: SourceCheckpointMeta = read(&manifest_path)?;
+        anyhow::ensure!(
+            meta.schema_version == OPERATIONS_SCHEMA_VERSION,
+            "unsupported checkpoint schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+            meta.schema_version
+        );
+        Some(meta)
     } else {
         None
     };
-    let generation = previous.as_ref().map_or(Ok(0), |meta| {
-        meta.generation
-            .checked_add(1)
-            .context("checkpoint generation overflow")
-    })?;
-    let directory = generation_dir(checkpoint_dir, generation);
-    if directory.exists() {
-        std::fs::remove_dir_all(&directory)?;
-    }
-    create_dir_durable(&directory)?;
 
     let previous_runs: HashMap<_, _> = previous
         .as_ref()
         .map(|meta| meta.runs.iter().map(|run| (run.id, run)).collect())
         .unwrap_or_default();
+    let placeholder = RecordRef {
+        block: ContentId::from_bytes([0u8; 32]),
+        slot: 0,
+    };
     let mut meta = SourceCheckpointMeta {
+        schema_version: OPERATIONS_SCHEMA_VERSION,
         source: active.source(),
-        generation,
-        journal_watermark: watermark.into(),
+        journal_watermark: watermark,
         archive_manifest_seq,
         checkpointed_at,
+        positions: placeholder,
         runs: Vec::new(),
         samples: HashMap::new(),
     };
-    let global = directory.join(GLOBAL);
     let swap = match active {
         ActiveState::MtaBus(state) => {
-            CheckpointSwap::MtaBus(write_source(state, &previous_runs, &global, &mut meta)?)
+            CheckpointSwap::MtaBus(write_source(state, &previous_runs, &mut meta)?)
         }
         ActiveState::MtaSubway(state) => {
-            CheckpointSwap::MtaSubway(write_source(state, &previous_runs, &global, &mut meta)?)
+            CheckpointSwap::MtaSubway(write_source(state, &previous_runs, &mut meta)?)
         }
         ActiveState::NjtBus(state) => {
-            CheckpointSwap::NjtBus(write_source(state, &previous_runs, &global, &mut meta)?)
+            CheckpointSwap::NjtBus(write_source(state, &previous_runs, &mut meta)?)
         }
     };
     write_atomic(&manifest_path, &meta)?;
-    if let Err(error) = prune_generations(checkpoint_dir, generation) {
-        tracing::warn!(%error, "checkpoint generation cleanup failed");
-    }
     Ok(swap)
 }
 
@@ -210,7 +201,7 @@ fn load_source<S: SourceSpec>(
     state: &mut State<S>,
     records: Vec<RunRecords>,
     samples: HashMap<RunId, Arc<SampleRoot>>,
-    global_path: &Path,
+    positions: &RecordRef,
 ) -> anyhow::Result<()> {
     for (id, root) in samples {
         state
@@ -235,7 +226,7 @@ fn load_source<S: SourceSpec>(
             "duplicate checkpoint run"
         );
     }
-    let global: GlobalPage<S> = read(global_path)?;
+    let global: GlobalPage<S> = state.sample_store.blocks().read(positions)?;
     anyhow::ensure!(
         global
             .positions
@@ -250,7 +241,6 @@ fn load_source<S: SourceSpec>(
 fn write_source<S: SamplePageCodec>(
     state: &State<S>,
     previous: &HashMap<RunId, &RunRecords>,
-    global_path: &Path,
     meta: &mut SourceCheckpointMeta,
 ) -> anyhow::Result<HashMap<RunId, Arc<SampleSeries<S>>>> {
     let mut series = state.samples.clone();
@@ -272,6 +262,10 @@ fn write_source<S: SamplePageCodec>(
         records.push((run.id, digest, old.map(|old| old.passenger.clone()), index));
     }
     let locations = blocks.write(&changed)?;
+    meta.positions = blocks.write(&[GlobalPageRef {
+        positions: &state.positions,
+    }])?[0]
+        .clone();
     meta.runs = records
         .into_iter()
         .map(|(id, digest, old, index)| RunRecords {
@@ -282,24 +276,5 @@ fn write_source<S: SamplePageCodec>(
             }),
         })
         .collect();
-    write_atomic(
-        global_path,
-        &GlobalPageRef {
-            positions: &state.positions,
-        },
-    )?;
     Ok(series)
-}
-
-fn prune_generations(root: &Path, current: u64) -> anyhow::Result<()> {
-    let directory = root.join(GENERATIONS);
-    let current = current.to_string();
-    for entry in std::fs::read_dir(&directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.file_name() != current.as_str() {
-            std::fs::remove_dir_all(entry.path())?;
-        }
-    }
-    fsync_parent(&directory.join("removed"))?;
-    Ok(())
 }

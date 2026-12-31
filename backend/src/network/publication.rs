@@ -1,14 +1,12 @@
-use super::artifact::{
-    MANIFEST_NAME, NetworkBundle, NetworkManifest, revision_from_bundle, write_source_tree,
-};
+use super::artifact::{NetworkBundle, NetworkManifest, revision_from_bundle, write_source_blobs};
 use super::chunks::{
-    flatten_retired_stops, gc_stale_publications, gc_unreferenced_blobs, unflatten_retired_stops,
-    write_retired_stops,
+    flatten_retired_stops, gc_unreferenced_blobs, unflatten_retired_stops, write_retired_stops,
 };
 use super::index::{NetworkIndex, NetworkRevision};
 use super::retired::{RetiredNetworkIndex, RetiredRoute, RetiredStop};
-use crate::network::types::stop::Stop;
+use super::types::stop::Stop;
 use crate::source::Source;
+use crate::storage::format::NETWORK_SCHEMA_VERSION;
 use crate::storage::store::Storage;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -18,26 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 pub const CURRENT_POINTER_FILE: &str = "network/current.trst";
-pub const PUBLICATIONS_DIR: &str = "network/publications";
-pub const PUBLICATION_MANIFEST: &str = "publication.trst";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetworkCurrentPointer {
-    pub publication_id: String,
-    pub published_at: Timestamp,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourcePublicationRef {
-    pub relative_dir: String,
-    pub updated_at: Timestamp,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkPublication {
+    pub schema_version: u32,
     pub id: String,
     pub published_at: Timestamp,
-    pub sources: HashMap<Source, SourcePublicationRef>,
+    pub sources: HashMap<Source, NetworkManifest>,
     pub retired_routes: HashMap<Source, HashMap<String, RetiredRoute>>,
     pub retired_stop_chunks: Vec<String>,
 }
@@ -88,59 +73,24 @@ impl PublicationDraft {
     }
 }
 
-pub fn publication_manifest(
-    root: &Path,
-    publication: &NetworkPublication,
-    source: Source,
-) -> anyhow::Result<Option<NetworkManifest>> {
-    let Some(source_ref) = publication.sources.get(&source) else {
-        return Ok(None);
-    };
-    let path = root
-        .join(PUBLICATIONS_DIR)
-        .join(&publication.id)
-        .join(&source_ref.relative_dir)
-        .join(MANIFEST_NAME);
-    let manifest: NetworkManifest = crate::storage::codec::read(&path)?;
-    anyhow::ensure!(
-        manifest.source == source,
-        "network manifest source mismatch"
-    );
-    Ok(Some(manifest))
-}
-
-pub fn load_current_pointer(root: &Path) -> anyhow::Result<Option<NetworkCurrentPointer>> {
+pub fn load_current_publication(root: &Path) -> anyhow::Result<Option<NetworkPublication>> {
     let path = root.join(CURRENT_POINTER_FILE);
     if !path.is_file() {
         return Ok(None);
     }
-    Ok(Some(crate::storage::codec::read(&path)?))
-}
-
-pub fn load_current_publication(root: &Path) -> anyhow::Result<Option<NetworkPublication>> {
-    let Some(pointer) = load_current_pointer(root)? else {
-        return Ok(None);
-    };
-    Ok(Some(load_publication_required(
-        root,
-        &pointer.publication_id,
-    )?))
-}
-
-pub fn load_publication_required(
-    root: &Path,
-    publication_id: &str,
-) -> anyhow::Result<NetworkPublication> {
-    let path = root
-        .join(PUBLICATIONS_DIR)
-        .join(publication_id)
-        .join(PUBLICATION_MANIFEST);
+    let publication: NetworkPublication = crate::storage::codec::read(&path)?;
     anyhow::ensure!(
-        path.is_file(),
-        "network current pointer references missing publication {}",
-        publication_id
+        publication.schema_version == NETWORK_SCHEMA_VERSION,
+        "unsupported network publication schema version {} (expected {NETWORK_SCHEMA_VERSION})",
+        publication.schema_version
     );
-    crate::storage::codec::read(&path)
+    for (source, manifest) in &publication.sources {
+        anyhow::ensure!(
+            manifest.source == *source,
+            "network manifest source mismatch for {source}"
+        );
+    }
+    Ok(Some(publication))
 }
 
 pub fn commit_publication(
@@ -155,39 +105,54 @@ pub fn commit_publication(
 )> {
     // Construct revisions from durable assets before exposing the publication.
     storage.directory("network")?;
-    let publications_root = storage.root().join(PUBLICATIONS_DIR);
-    crate::storage::sync::create_dir_durable(&publications_root).map_err(anyhow::Error::from)?;
-    let pub_dir = publications_root.join(&draft.id);
-    let build_dir = publications_root.join(format!(".{}.build", draft.id));
-    if build_dir.exists() {
-        std::fs::remove_dir_all(&build_dir)?;
-    }
-    if pub_dir.exists() {
-        std::fs::remove_dir_all(&pub_dir)?;
+    let storage_root = storage.root();
+    let mut manifests = draft.reused;
+    let mut revisions = Vec::with_capacity(draft.sources.len());
+    for (source, bundle) in draft.sources {
+        let shape_assets = index.shape_assets(storage_root, source)?;
+        let (manifest, shape_ids) = write_source_blobs(storage_root, &bundle, &shape_assets)?;
+        manifests.insert(source, manifest);
+        revisions.push(revision_from_bundle(
+            bundle,
+            shape_assets,
+            shape_ids,
+            index.shape_cache(source),
+        )?);
     }
     let retired = draft.retired;
-    let (publication, revisions) = write_publication_tree(
-        storage.root(),
-        &build_dir,
-        draft.id,
-        draft.published_at,
-        draft.sources,
-        draft.reused,
-        &retired,
-        draft.retired_stops_changed,
-        draft.previous_retired_stop_chunks,
-        index,
-    )?;
-    std::fs::rename(&build_dir, &pub_dir).map_err(anyhow::Error::from)?;
-    crate::storage::sync::fsync_parent(&pub_dir).map_err(anyhow::Error::from)?;
-    select_current_pointer(storage.root(), &publication, publication_uncertain)?;
+    let retired_stop_chunks = if draft.retired_stops_changed {
+        write_retired_stops(storage_root, &flatten_retired_stops(&retired.stops))?
+    } else {
+        draft.previous_retired_stop_chunks
+    };
+    let publication = NetworkPublication {
+        schema_version: NETWORK_SCHEMA_VERSION,
+        id: draft.id,
+        published_at: draft.published_at,
+        sources: manifests,
+        retired_routes: retired.routes.clone(),
+        retired_stop_chunks,
+    };
+    if let Err(err) =
+        crate::storage::codec::write_atomic(&storage_root.join(CURRENT_POINTER_FILE), &publication)
+    {
+        publication_uncertain.store(true, Ordering::Release);
+        return Err(err);
+    }
+    if let Err(err) = gc_unreferenced_blobs(storage_root, Some(&publication)) {
+        warn!(
+            error = %err,
+            publication_id = %publication.id,
+            "unreferenced blob GC failed after publication install"
+        );
+    }
     Ok((publication, revisions, retired))
 }
 
 pub fn retire_removed_sections(
     mut retired: RetiredNetworkIndex,
     source: Source,
-    previous_routes: &[crate::network::types::route::Route],
+    previous_routes: &[super::types::route::Route],
     previous_stops: &[Stop],
     current: &NetworkBundle,
 ) -> (RetiredNetworkIndex, bool) {
@@ -256,117 +221,15 @@ pub fn merge_publication_revisions(
 ) -> anyhow::Result<Vec<NetworkRevision>> {
     publication
         .sources
-        .keys()
-        .map(|source| {
-            let manifest = publication_manifest(root, publication, *source)?
-                .ok_or_else(|| anyhow::anyhow!("missing source {source}"))?;
+        .iter()
+        .map(|(source, manifest)| {
             super::artifact::revision_from_manifest(
                 root,
-                &manifest,
+                manifest,
                 index.shape_assets(root, *source)?,
                 index.shape_cache(*source),
                 catalog_encoder,
             )
         })
         .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_publication_tree(
-    storage_root: &Path,
-    pub_dir: &Path,
-    draft_id: String,
-    published_at: Timestamp,
-    sources: HashMap<Source, NetworkBundle>,
-    reused: HashMap<Source, NetworkManifest>,
-    retired: &RetiredNetworkIndex,
-    retired_stops_changed: bool,
-    previous_retired_stop_chunks: Vec<String>,
-    index: &NetworkIndex,
-) -> anyhow::Result<(NetworkPublication, Vec<NetworkRevision>)> {
-    crate::storage::sync::create_dir_durable(pub_dir).map_err(anyhow::Error::from)?;
-    let mut refs = HashMap::new();
-    let mut revisions = Vec::with_capacity(sources.len());
-    for (source, bundle) in sources {
-        let relative_dir = format!("sources/{}", source.as_str());
-        let dir = pub_dir.join(&relative_dir);
-        let shape_assets = index.shape_assets(storage_root, source)?;
-        let shape_ids = write_source_tree(storage_root, &dir, &bundle, &shape_assets)?;
-        refs.insert(
-            source,
-            SourcePublicationRef {
-                relative_dir,
-                updated_at: bundle.updated_at,
-            },
-        );
-        revisions.push(revision_from_bundle(
-            bundle,
-            shape_assets,
-            shape_ids,
-            index.shape_cache(source),
-        )?);
-    }
-    for (source, manifest) in &reused {
-        let relative_dir = format!("sources/{}", source.as_str());
-        let dir = pub_dir.join(&relative_dir);
-        crate::storage::sync::create_dir_durable(&dir)?;
-        crate::storage::codec::write_atomic(&dir.join(MANIFEST_NAME), manifest)?;
-        refs.insert(
-            *source,
-            SourcePublicationRef {
-                relative_dir,
-                updated_at: manifest.updated_at,
-            },
-        );
-    }
-    let retired_stop_chunks = if retired_stops_changed {
-        write_retired_stops(storage_root, &flatten_retired_stops(&retired.stops))?
-    } else {
-        previous_retired_stop_chunks
-    };
-    let publication = NetworkPublication {
-        id: draft_id,
-        published_at,
-        sources: refs,
-        retired_routes: retired.routes.clone(),
-        retired_stop_chunks,
-    };
-    let manifest_path = pub_dir.join(PUBLICATION_MANIFEST);
-    crate::storage::codec::write_atomic(&manifest_path, &publication)?;
-    Ok((publication, revisions))
-}
-
-fn select_current_pointer(
-    root: &Path,
-    publication: &NetworkPublication,
-    publication_uncertain: &AtomicBool,
-) -> anyhow::Result<()> {
-    let result = install_current_pointer(root, publication);
-    if result.is_err() {
-        publication_uncertain.store(true, Ordering::Release);
-    }
-    result
-}
-
-fn install_current_pointer(root: &Path, publication: &NetworkPublication) -> anyhow::Result<()> {
-    let pointer = NetworkCurrentPointer {
-        publication_id: publication.id.clone(),
-        published_at: publication.published_at,
-    };
-    crate::storage::codec::write_atomic(&root.join(CURRENT_POINTER_FILE), &pointer)?;
-    if let Err(err) = gc_stale_publications(root, Some(&publication.id)) {
-        warn!(
-            error = %err,
-            publication_id = %publication.id,
-            "stale publication GC failed after current pointer install"
-        );
-    }
-    if let Err(err) = gc_unreferenced_blobs(root, Some(&publication.id)) {
-        warn!(
-            error = %err,
-            publication_id = %publication.id,
-            "unreferenced blob GC failed after current pointer install"
-        );
-    }
-    Ok(())
 }

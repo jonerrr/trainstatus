@@ -45,7 +45,6 @@ dev.configmap.yml
 # science
 /science/datasets/
 /geo/artifacts/
-pgadmin.yaml
 .venv/
 
 # agent scratch plans

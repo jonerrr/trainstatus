@@ -3,12 +3,9 @@ use crate::operations::archive::ArchivedRun;
 use crate::operations::history::HistoryProjection;
 use crate::operations::identity::RunId;
 use crate::operations::samples::SourceSampleSeries;
-use crate::operations::types::trip::{
-    BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun,
-};
+use crate::operations::types::trip::{NjtBusData, StopVisit, TripData, TripRun};
 use crate::source::Source;
 use jiff::civil::Date;
-use std::collections::HashMap;
 
 fn archived_trip(id: RunId, partition: Date, call: jiff::Timestamp) -> ArchivedRun {
     let trip = TripRun {
@@ -32,17 +29,14 @@ fn archived_trip(id: RunId, partition: Date, call: jiff::Timestamp) -> ArchivedR
         stop_sequence: 1,
         arrival: call,
         departure: call + jiff::SignedDuration::from_hours(2),
-        updated_at: call,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
-    ArchivedRun {
-        trip: trip.clone(),
-        visits: vec![visit],
-        samples: SourceSampleSeries::empty(Source::NjtBus),
-        shapes: vec![],
-        min_call: call,
-        max_call: call + jiff::SignedDuration::from_hours(2),
-    }
+    ArchivedRun::for_test(
+        trip,
+        vec![visit],
+        vec![],
+        SourceSampleSeries::empty(Source::NjtBus),
+    )
 }
 
 #[test]
@@ -85,10 +79,6 @@ fn archived_gps_uses_its_own_window_even_when_all_calls_are_in_the_future() {
         .append_batch(crate::operations::archive::ArchiveBatch {
             source: Source::NjtBus,
             runs: vec![run],
-            dictionary: crate::operations::archive::RetainedDictionary {
-                routes: HashMap::new(),
-                stops: HashMap::new(),
-            },
         })
         .unwrap();
     let anchors = store

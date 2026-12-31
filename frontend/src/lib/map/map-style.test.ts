@@ -1,8 +1,15 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { parse } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { buildMapStyle } from './map-style';
+import { buildMapStyle, registerPmtilesProtocol } from './map-style';
+
+const maplibreMocks = vi.hoisted(() => ({
+	addProtocol: vi.fn(),
+	removeProtocol: vi.fn()
+}));
+
+vi.mock('maplibre-gl', () => maplibreMocks);
 
 interface StyleLayer {
 	id: string;
@@ -67,5 +74,25 @@ describe('transit-first basemap style', () => {
 			url: 'pmtiles://https://trainstat.us/api/map/basemap.pmtiles',
 			attribution: expect.stringMatching(/OpenMapTiles.*OpenStreetMap contributors/)
 		});
+	});
+
+	it('registers a fresh PMTiles protocol per mount and ignores stale cleanups', () => {
+		maplibreMocks.addProtocol.mockClear();
+		maplibreMocks.removeProtocol.mockClear();
+
+		const unregisterFirst = registerPmtilesProtocol();
+		const firstHandler = maplibreMocks.addProtocol.mock.calls[0]?.[1];
+		const unregisterSecond = registerPmtilesProtocol();
+		const secondHandler = maplibreMocks.addProtocol.mock.calls[1]?.[1];
+
+		expect(maplibreMocks.addProtocol).toHaveBeenCalledTimes(2);
+		expect(firstHandler).not.toBe(secondHandler);
+
+		unregisterFirst();
+		expect(maplibreMocks.removeProtocol).not.toHaveBeenCalled();
+
+		unregisterSecond();
+		expect(maplibreMocks.removeProtocol).toHaveBeenCalledOnce();
+		expect(maplibreMocks.removeProtocol).toHaveBeenCalledWith('pmtiles');
 	});
 });

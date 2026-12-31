@@ -5,8 +5,6 @@ use jiff::{
     tz::{AmbiguousOffset, TimeZone},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tracing::warn;
-use utoipa::ToSchema;
 
 use crate::operations::identity::RunId;
 
@@ -29,13 +27,13 @@ pub struct TripRun<I = RunId> {
     pub data: TripData,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Consist {
     pub car_count: i32,
     pub car_length_feet: i32,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct ConsistCar {
     pub number: String,
     #[serde(rename = "type")]
@@ -78,15 +76,9 @@ impl<I> TripRun<I> {
     pub fn created_at(start_date: Date, start_time: Time, tz: &TimeZone) -> Option<Timestamp> {
         let local_time = start_date.to_datetime(start_time);
         match tz.to_ambiguous_timestamp(local_time).offset() {
-            AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(local_time).ok(),
-            AmbiguousOffset::Fold { before, .. } => before.to_timestamp(local_time).ok(),
-            AmbiguousOffset::Gap { .. } => {
-                warn!(
-                    "Failed to convert local time to datetime: {} {}",
-                    start_date, start_time
-                );
-                None
-            }
+            AmbiguousOffset::Unambiguous { offset }
+            | AmbiguousOffset::Fold { before: offset, .. }
+            | AmbiguousOffset::Gap { before: offset, .. } => offset.to_timestamp(local_time).ok(),
         }
     }
 }
@@ -101,9 +93,8 @@ pub struct StopVisit<I = RunId> {
     pub stop_id: String,
     pub arrival: Timestamp,
     pub departure: Timestamp,
-    /// Feed timestamp when this stop visit was last seen in the provider update.
-    pub updated_at: Timestamp,
-    pub data: StopTimeData,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_edges: Vec<String>,
 }
 
 /// Stop-level status reported by MTA Helium subway feeds.
@@ -179,67 +170,6 @@ impl<'de> Deserialize<'de> for SubwayStopStatus {
     }
 }
 
-/// GTFS-Realtime `StopTimeUpdate.ScheduleRelationship`.
-#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum StopScheduleRelationship {
-    #[default]
-    Scheduled = 0,
-    Skipped = 1,
-    NoData = 2,
-    Unscheduled = 3,
-}
-
-impl StopScheduleRelationship {
-    /// Normalizes a GTFS-RT `StopTimeUpdate.schedule_relationship` integer.
-    pub fn from_provider(value: Option<i32>) -> Self {
-        match value {
-            Some(1) => Self::Skipped,
-            Some(2) => Self::NoData,
-            Some(3) => Self::Unscheduled,
-            _ => Self::Scheduled,
-        }
-    }
-
-    /// Returns the compact discriminant byte (`0..=3`).
-    pub fn to_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Decodes a compact discriminant byte (`0..=3`).
-    pub fn from_u8(value: u8) -> anyhow::Result<Self> {
-        match value {
-            0 => Ok(Self::Scheduled),
-            1 => Ok(Self::Skipped),
-            2 => Ok(Self::NoData),
-            3 => Ok(Self::Unscheduled),
-            other => bail!("invalid stop schedule relationship code {other}"),
-        }
-    }
-}
-
-/// Bus stop-time metadata represented by its schedule relationship.
-#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BusStopTimeData {
-    pub schedule_relationship: StopScheduleRelationship,
-}
-
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Hash, Eq)]
-pub struct MtaSubwayStopTimeData {
-    pub status: SubwayStopStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub platform_edges: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Hash, Eq)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum StopTimeData {
-    MtaSubway(MtaSubwayStopTimeData),
-    MtaBus(BusStopTimeData),
-    NjtBus(BusStopTimeData),
-}
-
 impl<I> StopVisit<I> {
     pub fn with_trip_id<J>(self, trip_id: J) -> StopVisit<J> {
         StopVisit {
@@ -248,23 +178,12 @@ impl<I> StopVisit<I> {
             stop_id: self.stop_id,
             arrival: self.arrival,
             departure: self.departure,
-            updated_at: self.updated_at,
-            data: self.data,
+            platform_edges: self.platform_edges,
         }
     }
 }
 
 impl TripData {
-    pub fn source(&self) -> crate::source::Source {
-        match self {
-            Self::MtaSubway(_) => crate::source::Source::MtaSubway,
-            Self::MtaBus(_) => crate::source::Source::MtaBus,
-            Self::NjtBus(_) => crate::source::Source::NjtBus,
-        }
-    }
-}
-
-impl StopTimeData {
     pub fn source(&self) -> crate::source::Source {
         match self {
             Self::MtaSubway(_) => crate::source::Source::MtaSubway,

@@ -9,13 +9,13 @@ use crate::{
         },
     },
     operations::{
-        archive::{ArchiveBatch, ArchivedRun, RetainedDictionary},
+        archive::{ArchiveBatch, ArchivedRun},
         history::GpsSample,
         identity::RunRef,
         native_poll::DeltaPayload,
         types::{
             position::{NjtBusPositionData, PositionData, VehicleObservation},
-            trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData},
+            trip::{NjtBusData, StopVisit, TripData},
         },
     },
     utils::clock::Clock,
@@ -73,8 +73,7 @@ fn poll(at: Timestamp) -> CollectedSnapshot {
             stop_sequence: index as i32 + 1,
             arrival: at,
             departure: at,
-            updated_at: at,
-            data: StopTimeData::NjtBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         })
         .collect();
     CollectedSnapshot {
@@ -122,18 +121,7 @@ fn archived_baseline_is_journalled_once_and_omitted_visits_remain_historical() {
                 .archive
                 .append_batch(ArchiveBatch {
                     source,
-                    runs: vec![ArchivedRun {
-                        trip,
-                        visits,
-                        samples,
-                        shapes: vec![],
-                        min_call: at,
-                        max_call: at,
-                    }],
-                    dictionary: RetainedDictionary {
-                        routes: HashMap::new(),
-                        stops: HashMap::new(),
-                    },
+                    runs: vec![ArchivedRun::for_test(trip, visits, vec![], samples)],
                 })
                 .unwrap();
         });
@@ -261,18 +249,7 @@ fn gps_only_link_reopens_archived_run_by_partition_date() {
                 .archive
                 .append_batch(ArchiveBatch {
                     source,
-                    runs: vec![ArchivedRun {
-                        trip,
-                        visits,
-                        samples,
-                        shapes: vec![],
-                        min_call: at,
-                        max_call: observed_at,
-                    }],
-                    dictionary: RetainedDictionary {
-                        routes: HashMap::new(),
-                        stops: HashMap::new(),
-                    },
+                    runs: vec![ArchivedRun::for_test(trip, visits, vec![], samples)],
                 })
                 .unwrap();
         });
@@ -350,7 +327,7 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
     let source = Source::NjtBus;
     let at = Timestamp::from_second(1_600_000_000).unwrap();
     let mut input = poll(at);
-    let revision = input.network_revision.clone().unwrap();
+    let _revision = input.network_revision.clone().unwrap();
     let id = input.trips[0].0.id;
     let owner = OperationsOwner::open(
         Storage::open(&root).unwrap(),
@@ -388,11 +365,10 @@ fn recovery_replays_reopens_when_hot_evictions_were_not_checkpointed() {
             ))),
         }];
         owner.commit(input.clone()).unwrap();
-        let rev = Arc::clone(&revision);
         owner
             .with_writer(source, move |writer, hot| {
                 let now = writer.clock.now();
-                maybe_archive(writer, hot, &rev, now)
+                maybe_archive(writer, hot, now)
             })
             .unwrap();
     }

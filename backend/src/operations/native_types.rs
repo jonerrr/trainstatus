@@ -8,7 +8,6 @@ use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::archive::ArchivedRun;
 use super::identity::{RunId, RunRef};
 use super::native_poll::{Delta, DeltaPayload};
 use super::samples::{PointE7, SampleSeries, SourceSampleSeries};
@@ -18,8 +17,7 @@ use super::types::position::{
     NjtBusPositionData, NjtBusSampleData, PositionData, SampleData, VehicleObservation,
 };
 use super::types::trip::{
-    BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData, NjtBusData,
-    StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
+    MtaBusData, MtaSubwayTripData, NjtBusData, StopVisit, SubwayStopStatus, TripData, TripRun,
 };
 use crate::geometry::Geom;
 use crate::source::Source;
@@ -41,15 +39,12 @@ impl ShapeBinding {
 pub trait SourceSpec: Clone + Debug + PartialEq {
     const SOURCE: Source;
     type Trip: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
-    type Visit: Clone + Debug + PartialEq + Serialize + DeserializeOwned + super::compact::Compact;
     type Position: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
     type Sample: Clone + Debug + PartialEq + Serialize + DeserializeOwned + super::compact::Compact;
 
     fn delta_payload(delta: Delta<Self>) -> DeltaPayload;
     fn trip_from_edge(data: TripData) -> Result<Self::Trip>;
     fn trip_into_edge(data: Self::Trip) -> TripData;
-    fn visit_from_edge(data: StopTimeData) -> Result<Self::Visit>;
-    fn visit_into_edge(data: Self::Visit) -> StopTimeData;
     fn position_from_edge(data: PositionData) -> Result<Self::Position>;
     fn position_into_edge(data: Self::Position) -> PositionData;
     fn sample_from_observation(
@@ -60,6 +55,8 @@ pub trait SourceSpec: Clone + Debug + PartialEq {
     fn sample_into_edge(data: Self::Sample) -> SampleData;
     fn series_from_edge(series: SourceSampleSeries) -> Result<Arc<SampleSeries<Self>>>;
     fn series_into_edge(series: Arc<SampleSeries<Self>>) -> SourceSampleSeries;
+    fn run_into_passenger(run: Run<Self>) -> PassengerRecord;
+    fn run_from_passenger(record: &PassengerRecord) -> Result<Run<Self>>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,11 +105,10 @@ fn njt_bus_sample(
 }
 
 macro_rules! source_spec {
-    ($marker:ident, $source:ident, $trip:ty, $visit:ty, $position:ty, $sample:ty, $sample_fn:ident) => {
+    ($marker:ident, $source:ident, $trip:ty, $position:ty, $sample:ty, $sample_fn:ident) => {
         impl SourceSpec for $marker {
             const SOURCE: Source = Source::$source;
             type Trip = $trip;
-            type Visit = $visit;
             type Position = $position;
             type Sample = $sample;
 
@@ -131,19 +127,6 @@ macro_rules! source_spec {
             }
             fn trip_into_edge(data: Self::Trip) -> TripData {
                 TripData::$source(data)
-            }
-            fn visit_from_edge(data: StopTimeData) -> Result<Self::Visit> {
-                match data {
-                    StopTimeData::$source(value) => Ok(value),
-                    other => bail!(
-                        "expected {} visit data, got {}",
-                        Self::SOURCE,
-                        other.source()
-                    ),
-                }
-            }
-            fn visit_into_edge(data: Self::Visit) -> StopTimeData {
-                StopTimeData::$source(data)
             }
             fn position_from_edge(data: PositionData) -> Result<Self::Position> {
                 match data {
@@ -190,6 +173,19 @@ macro_rules! source_spec {
             fn series_into_edge(series: Arc<SampleSeries<Self>>) -> SourceSampleSeries {
                 SourceSampleSeries::$source(series)
             }
+            fn run_into_passenger(run: Run<Self>) -> PassengerRecord {
+                PassengerRecord::$source(run)
+            }
+            fn run_from_passenger(record: &PassengerRecord) -> Result<Run<Self>> {
+                match record {
+                    PassengerRecord::$source(run) => Ok(run.clone()),
+                    other => bail!(
+                        "expected {} passenger record, got {}",
+                        Self::SOURCE,
+                        other.source()
+                    ),
+                }
+            }
         }
     };
 }
@@ -198,7 +194,6 @@ source_spec!(
     MtaBus,
     MtaBus,
     MtaBusData,
-    BusStopTimeData,
     MtaBusPositionData,
     MtaBusSampleData,
     mta_bus_sample
@@ -207,7 +202,6 @@ source_spec!(
     MtaSubway,
     MtaSubway,
     MtaSubwayTripData,
-    MtaSubwayStopTimeData,
     MtaSubwayPositionData,
     MtaSubwaySampleData,
     mta_subway_sample
@@ -216,7 +210,6 @@ source_spec!(
     NjtBus,
     NjtBus,
     NjtBusData,
-    BusStopTimeData,
     NjtBusPositionData,
     NjtBusSampleData,
     njt_bus_sample
@@ -320,13 +313,13 @@ pub struct RunBounds {
 /// One typed aggregate owns its calls and accepted geometry, not relational rows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound(
-    serialize = "S::Trip: Serialize, S::Visit: Serialize",
-    deserialize = "S::Trip: DeserializeOwned, S::Visit: DeserializeOwned"
+    serialize = "S::Trip: Serialize",
+    deserialize = "S::Trip: DeserializeOwned"
 ))]
 pub struct Run<S: SourceSpec> {
     pub id: RunId,
     pub metadata: RunMetadata<S>,
-    pub visits: BTreeMap<i32, Visit<S>>,
+    pub visits: BTreeMap<i32, Visit>,
     pub geometry: RunGeometry,
     #[serde(skip)]
     pub bounds: Option<RunBounds>,
@@ -350,21 +343,6 @@ impl<S: SourceSpec> Run<S> {
             geometry: RunGeometry::Unresolved(trip.shape_ids),
             bounds: None,
         })
-    }
-
-    pub fn from_archived(archived: &ArchivedRun) -> Result<Self> {
-        let mut run = Self::from_trip(archived.trip.clone())?;
-        for visit in &archived.visits {
-            let visit = Visit::<S>::from_edge(visit.clone(), run.id, archived.trip.updated_at)?;
-            ensure!(
-                run.visits.insert(visit.stop_sequence, visit).is_none(),
-                "duplicate visit sequence"
-            );
-        }
-        run.geometry =
-            RunGeometry::from_bindings(archived.trip.shape_ids.clone(), archived.shapes.clone())?;
-        run.refresh_bounds();
-        Ok(run)
     }
 
     pub fn refresh_bounds(&mut self) {
@@ -394,7 +372,7 @@ impl<S: SourceSpec> Run<S> {
         self.visits
             .values()
             .cloned()
-            .map(|visit| visit.into_edge(self.id, self.metadata.updated_at))
+            .map(|visit| visit.into_edge(self.id))
     }
 
     pub fn to_trip(&self) -> TripRun {
@@ -430,56 +408,132 @@ pub enum PassengerRecord {
 }
 
 impl PassengerRecord {
-    pub fn from_archived(archived: &ArchivedRun) -> Result<Self> {
-        match archived.trip.data.source() {
-            Source::MtaBus => Ok(Self::MtaBus(Run::from_archived(archived)?)),
-            Source::MtaSubway => Ok(Self::MtaSubway(Run::from_archived(archived)?)),
-            Source::NjtBus => Ok(Self::NjtBus(Run::from_archived(archived)?)),
+    pub fn id(&self) -> RunId {
+        with_source!(Self, self, |run| run.id)
+    }
+
+    pub fn source(&self) -> Source {
+        match self {
+            Self::MtaBus(_) => Source::MtaBus,
+            Self::MtaSubway(_) => Source::MtaSubway,
+            Self::NjtBus(_) => Source::NjtBus,
         }
     }
 
-    pub fn into_archived(self, samples: SourceSampleSeries) -> ArchivedRun {
-        with_source!(Self, self, |run| passenger_into_archived(run, samples))
+    pub fn route_id(&self) -> &str {
+        with_source!(Self, self, |run| run.metadata.route_id.as_str())
     }
-}
 
-fn passenger_into_archived<S: SourceSpec>(
-    mut run: Run<S>,
-    samples: SourceSampleSeries,
-) -> ArchivedRun {
-    run.refresh_bounds();
-    let (min_call, max_call) = run
-        .bounds
-        .map_or((Timestamp::MIN, Timestamp::MIN), |bounds| {
-            (bounds.min_call, bounds.max_call)
+    pub fn partition_date(&self) -> Date {
+        with_source!(Self, self, |run| run.metadata.partition_date)
+    }
+
+    pub fn call_bounds(&mut self) -> (Timestamp, Timestamp) {
+        with_source!(Self, self, |run| {
+            run.refresh_bounds();
+            run.bounds
+                .map_or((Timestamp::MIN, Timestamp::MIN), |bounds| {
+                    (bounds.min_call, bounds.max_call)
+                })
+        })
+    }
+
+    pub fn has_call_in(&self, start: Timestamp, end: Timestamp) -> bool {
+        with_source!(Self, self, |run| run.visits.values().any(|visit| {
+            (start..=end).contains(&visit.arrival) || (start..=end).contains(&visit.departure)
+        }))
+    }
+
+    pub fn passenger_trip(&self) -> TripRun {
+        with_source!(Self, self, |run| run.passenger_trip())
+    }
+
+    pub fn stop_times(&self) -> Vec<StopVisit> {
+        with_source!(Self, self, |run| run.stop_times().collect())
+    }
+
+    #[cfg(test)]
+    pub fn from_test_parts(
+        trip: TripRun,
+        visits: Vec<StopVisit>,
+        shapes: Vec<ShapeBinding>,
+    ) -> Result<Self> {
+        fn build<S: SourceSpec>(
+            trip: TripRun,
+            visits: Vec<StopVisit>,
+            shapes: Vec<ShapeBinding>,
+        ) -> Result<PassengerRecord> {
+            let shape_ids = trip.shape_ids.clone();
+            let mut run = Run::<S>::from_trip(trip)?;
+            for visit in visits {
+                let visit = Visit::from_edge(visit, run.id)?;
+                ensure!(
+                    run.visits.insert(visit.stop_sequence, visit).is_none(),
+                    "duplicate visit sequence"
+                );
+            }
+            run.geometry = RunGeometry::from_bindings(shape_ids, shapes)?;
+            run.refresh_bounds();
+            Ok(S::run_into_passenger(run))
+        }
+        match trip.data.source() {
+            Source::MtaBus => build::<MtaBus>(trip, visits, shapes),
+            Source::MtaSubway => build::<MtaSubway>(trip, visits, shapes),
+            Source::NjtBus => build::<NjtBus>(trip, visits, shapes),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shapes(&self) -> &[ShapeBinding] {
+        with_source!(Self, self, |run| run.geometry.bindings())
+    }
+
+    #[cfg(test)]
+    pub fn original_id(&self) -> &str {
+        with_source!(Self, self, |run| run.metadata.original_id.as_str())
+    }
+
+    #[cfg(test)]
+    pub fn updated_at(&self) -> Timestamp {
+        with_source!(Self, self, |run| run.metadata.updated_at)
+    }
+
+    #[cfg(test)]
+    pub fn set_original_id(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        with_source!(Self, self, |run| run.metadata.original_id = value);
+    }
+
+    #[cfg(test)]
+    pub fn set_route_id(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        with_source!(Self, self, |run| run.metadata.route_id = value);
+    }
+
+    #[cfg(test)]
+    pub fn set_updated_at(&mut self, value: Timestamp) {
+        with_source!(Self, self, |run| run.metadata.updated_at = value);
+    }
+
+    #[cfg(test)]
+    pub fn set_visit_times(
+        &mut self,
+        stop_sequence: i32,
+        arrival: Timestamp,
+        departure: Timestamp,
+    ) {
+        with_source!(Self, self, |run| {
+            let visit = run.visits.get_mut(&stop_sequence).expect("visit exists");
+            visit.arrival = arrival;
+            visit.departure = departure;
+            run.refresh_bounds();
         });
-    let id = run.id;
-    let run_updated_at = run.metadata.updated_at;
-    let visits = std::mem::take(&mut run.visits)
-        .into_values()
-        .map(|visit| visit.into_edge(id, run_updated_at))
-        .collect();
-    let ids = run.geometry.provider_ids().map(str::to_owned).collect();
-    let shapes = match run.geometry {
-        RunGeometry::Accepted(bindings) => bindings,
-        RunGeometry::Unresolved(_) => Vec::new(),
-    };
-    ArchivedRun {
-        trip: run.metadata.into_trip(id, ids),
-        visits,
-        samples,
-        shapes,
-        min_call,
-        max_call,
     }
-}
 
-/// Freezes `last_seen_at` on a visit omitted from the current poll without rewriting the visit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrozenVisit {
-    pub stop_sequence: i32,
-    #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
-    pub last_seen_at: Timestamp,
+    #[cfg(test)]
+    pub fn to_trip(&self) -> TripRun {
+        with_source!(Self, self, |run| run.to_trip())
+    }
 }
 
 /// Historical vehicle telemetry and GPS sample linked to one run.
@@ -500,30 +554,20 @@ pub struct RunSample<S: SourceSpec> {
     pub data: S::Sample,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::Visit: Serialize",
-    deserialize = "S::Visit: DeserializeOwned"
-))]
-pub struct Visit<S: SourceSpec> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Visit {
     pub stop_sequence: i32,
     pub stop_id: String,
     #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
     pub arrival: Timestamp,
     #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
     pub departure: Timestamp,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "jiff::fmt::serde::timestamp::microsecond::optional"
-    )]
-    pub last_seen_at: Option<Timestamp>,
-    #[serde(with = "super::compact")]
-    pub data: S::Visit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_edges: Vec<String>,
 }
 
-impl<S: SourceSpec> Visit<S> {
-    pub fn from_edge(visit: StopVisit, parent: RunId, run_updated_at: Timestamp) -> Result<Self> {
+impl Visit {
+    pub fn from_edge(visit: StopVisit, parent: RunId) -> Result<Self> {
         if visit.trip_id != parent {
             bail!("visit belongs to a different run");
         }
@@ -532,20 +576,18 @@ impl<S: SourceSpec> Visit<S> {
             stop_id: visit.stop_id,
             arrival: visit.arrival,
             departure: visit.departure,
-            last_seen_at: (visit.updated_at != run_updated_at).then_some(visit.updated_at),
-            data: S::visit_from_edge(visit.data)?,
+            platform_edges: visit.platform_edges,
         })
     }
 
-    pub fn into_edge(self, parent: RunId, run_updated_at: Timestamp) -> StopVisit {
+    pub fn into_edge(self, parent: RunId) -> StopVisit {
         StopVisit {
             trip_id: parent,
             stop_sequence: self.stop_sequence,
             stop_id: self.stop_id,
             arrival: self.arrival,
             departure: self.departure,
-            updated_at: self.last_seen_at.unwrap_or(run_updated_at),
-            data: S::visit_into_edge(self.data),
+            platform_edges: self.platform_edges,
         }
     }
 }

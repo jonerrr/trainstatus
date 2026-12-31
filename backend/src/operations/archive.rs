@@ -2,44 +2,52 @@
 
 use super::history::{HistoryProjection, HistoryWindow, ObservationSample};
 use super::identity::{RunId, partition_key};
+use super::native_types::PassengerRecord;
+#[cfg(test)]
 use super::native_types::ShapeBinding;
 use super::samples::{SampleRoot, SampleStore, SourceSampleSeries};
+#[cfg(test)]
 use super::types::trip::{StopVisit, TripRun};
-use crate::geometry::Geom;
-use crate::network::{
-    assets::ShapeAssets,
-    types::stop::{MtaBusStopData, MtaSubwayStopData, NjtBusStopData, StopData},
-};
 use crate::source::Source;
 use crate::storage::blocks::{BlockStore, RecordRef};
-use crate::storage::codec::{read, record_digest, write_atomic};
+use crate::storage::codec::{fits_cbor_budget, read, record_digest, write_atomic};
 use crate::storage::content::ContentId;
+use crate::storage::format::OPERATIONS_SCHEMA_VERSION;
+use crate::storage::pins::PinRegistry;
+use crate::storage::sync::create_dir_durable;
 use jiff::{Timestamp, civil::Date};
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
-/// Archive/API boundary representation; not the active store or WAL layout.
-#[derive(Clone, Serialize, Deserialize)]
+/// Retired passenger state paired with its sealed sample root.
+#[derive(Clone, Debug)]
 pub struct ArchivedRun {
-    pub trip: TripRun,
-    pub visits: Vec<StopVisit>,
+    pub passenger: PassengerRecord,
     pub samples: SourceSampleSeries,
-    pub shapes: Vec<ShapeBinding>,
-    pub min_call: Timestamp,
-    pub max_call: Timestamp,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct RetainedDictionary {
-    pub routes: HashMap<String, String>,
-    pub stops: HashMap<String, (Geom, StopData)>,
+#[cfg(test)]
+impl ArchivedRun {
+    pub fn for_test(
+        trip: TripRun,
+        visits: Vec<StopVisit>,
+        shapes: Vec<ShapeBinding>,
+        samples: SourceSampleSeries,
+    ) -> Self {
+        Self {
+            passenger: PassengerRecord::from_test_parts(trip, visits, shapes)
+                .expect("valid test archived run"),
+            samples,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchiveManifest {
+    pub schema_version: u32,
     pub source: Source,
     pub sequence: u64,
     pub partitions: HashMap<String, PartitionBounds>,
@@ -84,13 +92,10 @@ type HeadCache = Cache<RecordRef, Arc<HeadNode>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunHeadEntry {
     pub run_id: RunId,
-    pub version: u64,
     pub min_call: Timestamp,
     pub max_call: Timestamp,
-    pub updated_at: Timestamp,
     route_id: String,
     passenger: HashedRecord,
-    dictionary: RecordRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     samples: Option<Arc<SampleRoot>>,
 }
@@ -102,11 +107,10 @@ pub struct ArchiveRunRef {
     head: RunHeadEntry,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct ArchiveBatch {
     pub source: Source,
     pub runs: Vec<ArchivedRun>,
-    pub dictionary: RetainedDictionary,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,13 +135,6 @@ impl StagedRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct PassengerRecord {
-    run: super::native_types::PassengerRecord,
-    min_call: Timestamp,
-    max_call: Timestamp,
-}
-
 #[derive(Clone)]
 pub struct ArchiveStore {
     source: Source,
@@ -145,7 +142,7 @@ pub struct ArchiveStore {
     pub sample_store: SampleStore,
     manifest_path: PathBuf,
     manifest: Arc<ArchiveManifest>,
-    roots: Arc<Mutex<Vec<Weak<ArchiveManifest>>>>,
+    roots: PinRegistry<ArchiveManifest>,
     service_heads: HeadCache,
     publication_uncertain: bool,
 }
@@ -163,6 +160,11 @@ impl ArchiveStore {
         if self.manifest_path.exists() {
             let published: ArchiveManifest = read(&self.manifest_path)?;
             anyhow::ensure!(
+                published.schema_version == OPERATIONS_SCHEMA_VERSION,
+                "unsupported archive manifest schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+                published.schema_version
+            );
+            anyhow::ensure!(
                 published.source == self.source,
                 "archive manifest source mismatch"
             );
@@ -174,10 +176,7 @@ impl ArchiveStore {
             crate::storage::sync::fsync_file(&self.manifest_path)?;
             crate::storage::sync::fsync_parent(&self.manifest_path)?;
             self.manifest = Arc::new(published);
-            self.roots
-                .lock()
-                .unwrap()
-                .push(Arc::downgrade(&self.manifest));
+            self.roots.register(&self.manifest);
         } else {
             anyhow::ensure!(
                 self.manifest.sequence == 0 && self.manifest.partitions.is_empty(),
@@ -206,18 +205,19 @@ impl ArchiveStore {
         let checkpoint = checkpoint_dir.join(super::checkpoint::MANIFEST_NAME);
         if checkpoint.exists() {
             let meta: super::checkpoint::SourceCheckpointMeta = read(&checkpoint)?;
+            anyhow::ensure!(
+                meta.schema_version == OPERATIONS_SCHEMA_VERSION,
+                "unsupported checkpoint schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+                meta.schema_version
+            );
             anyhow::ensure!(meta.source == self.source, "checkpoint source mismatch");
+            live.insert(meta.positions.block);
             live.extend(meta.runs.iter().map(|run| run.passenger.location.block));
             for root in meta.samples.values() {
                 self.sample_store.live_blocks_root(Some(root), &mut live)?;
             }
         }
-        let roots = {
-            let mut registry = self.roots.lock().unwrap();
-            let roots: Vec<_> = registry.iter().filter_map(Weak::upgrade).collect();
-            registry.retain(|root| root.strong_count() != 0);
-            roots
-        };
+        let roots = self.roots.live();
         let mut marked = HashSet::new();
         for root in &roots {
             for partition in root.partitions.values() {
@@ -280,12 +280,19 @@ impl ArchiveStore {
         sample_store: SampleStore,
         service_heads: HeadCache,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&archive_dir)?;
+        create_dir_durable(&archive_dir)?;
         let manifest_path = archive_dir.join("manifest.trst");
         let manifest: ArchiveManifest = if manifest_path.exists() {
-            read(&manifest_path)?
+            let manifest: ArchiveManifest = read(&manifest_path)?;
+            anyhow::ensure!(
+                manifest.schema_version == OPERATIONS_SCHEMA_VERSION,
+                "unsupported archive manifest schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+                manifest.schema_version
+            );
+            manifest
         } else {
             ArchiveManifest {
+                schema_version: OPERATIONS_SCHEMA_VERSION,
                 source,
                 sequence: 0,
                 partitions: HashMap::new(),
@@ -297,7 +304,8 @@ impl ArchiveStore {
             "archive manifest source mismatch"
         );
         let manifest = Arc::new(manifest);
-        let roots = Arc::new(Mutex::new(vec![Arc::downgrade(&manifest)]));
+        let roots = PinRegistry::new();
+        roots.register(&manifest);
         let blocks = sample_store.blocks().clone();
         Ok(Self {
             source,
@@ -312,6 +320,7 @@ impl ArchiveStore {
     }
 
     /// Latest sealed records for explicit `(service_date, run_id)` locators only.
+    #[cfg(test)]
     pub fn shadow_runs(
         &self,
         locators: &HashMap<String, Vec<RunId>>,
@@ -338,14 +347,8 @@ impl ArchiveStore {
                 continue;
             };
             for (run_id, entry) in page {
-                if !wanted.contains(&run_id) {
-                    continue;
-                }
-                match latest.get(&run_id) {
-                    Some(current) if current.version >= entry.version => {}
-                    _ => {
-                        latest.insert(run_id, entry);
-                    }
+                if wanted.contains(&run_id) {
+                    latest.insert(run_id, entry);
                 }
             }
         }
@@ -408,30 +411,18 @@ impl ArchiveStore {
                 if !matches(entry) {
                     return Ok(());
                 }
-                if candidates
-                    .get(&entry.run_id)
-                    .is_none_or(|head| head.version < entry.version)
-                {
-                    candidates.insert(entry.run_id, entry.clone());
-                }
+                candidates.insert(entry.run_id, entry.clone());
                 Ok(())
             })?;
         }
         let mut window = HistoryWindow::default();
-        let mut seen_dictionaries = HashSet::new();
         for entry in candidates.values() {
-            let run = self.read_passenger(entry)?;
-            let eligible = run.visits.iter().any(|v| {
-                (v.arrival >= at && v.arrival <= end) || (v.departure >= at && v.departure <= end)
-            });
-            if !eligible {
+            let passenger = self.read_passenger(entry)?;
+            if !passenger.has_call_in(at, end) {
                 continue;
             }
-            let aliases: Vec<String> = run.shapes.iter().map(ShapeBinding::alias).collect();
-            let mut trip = run.trip;
-            trip.shape_ids = aliases;
-            window.service.trips.push(trip);
-            window.service.stop_times.extend(run.visits);
+            window.service.trips.push(passenger.passenger_trip());
+            window.service.stop_times.extend(passenger.stop_times());
             let samples = entry.samples.as_deref();
             match projection {
                 HistoryProjection::Passenger => {
@@ -445,11 +436,6 @@ impl ArchiveStore {
                 HistoryProjection::Trajectory => {
                     if let Some(sample) = self.sample_store.latest_anchor_sealed(samples, at)? {
                         window.gps.insert(entry.run_id, sample);
-                    }
-                    if seen_dictionaries.insert(&entry.dictionary) {
-                        let retained = self.read_dictionary(&entry.dictionary)?;
-                        window.dictionary.routes.extend(retained.routes);
-                        window.dictionary.stops.extend(retained.stops);
                     }
                 }
             }
@@ -486,6 +472,10 @@ impl ArchiveStore {
         !self.manifest.cold.is_empty()
     }
 
+    pub fn newest_cold_date(&self) -> Option<Date> {
+        self.manifest.cold.keys().next_back().copied()
+    }
+
     pub fn is_cold(&self, date: Date) -> bool {
         self.manifest.cold.contains_key(&date)
     }
@@ -515,6 +505,29 @@ impl ArchiveStore {
         Ok(())
     }
 
+    pub fn verify_cold_manifest(&self, date: Date, manifest_path: &Path) -> anyhow::Result<()> {
+        let published: ArchiveManifest = read(manifest_path)?;
+        anyhow::ensure!(
+            published.schema_version == OPERATIONS_SCHEMA_VERSION,
+            "unsupported cold archive manifest schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+            published.schema_version
+        );
+        anyhow::ensure!(
+            published.source == self.source,
+            "cold archive manifest source mismatch"
+        );
+        let expected = &self.manifest.cold[&date].root.record;
+        let actual = published
+            .partitions
+            .get(&partition_key(date))
+            .ok_or_else(|| anyhow::anyhow!("missing exported partition {date}"))?;
+        anyhow::ensure!(
+            expected == &actual.root.record,
+            "cold archive root mismatch for {date}"
+        );
+        Ok(())
+    }
+
     pub fn collect_export_garbage(&self) -> anyhow::Result<()> {
         let mut live = HashSet::new();
         let mut visited = HashSet::new();
@@ -532,63 +545,16 @@ impl ArchiveStore {
             page.len() == expected,
             "incomplete exported partition {date}"
         );
-        let mut dictionaries = HashSet::new();
         for entry in page.values() {
             self.read_passenger(entry)?;
-            if dictionaries.insert(&entry.dictionary) {
-                self.read_dictionary(&entry.dictionary)?;
-            }
             self.sample_store
                 .all_sealed(self.source, entry.samples.as_deref())?;
         }
         Ok(())
     }
 
-    fn copy_dictionaries(
-        &self,
-        entries: &[RunHeadEntry],
-        dest: &BlockStore,
-    ) -> anyhow::Result<HashMap<RecordRef, RecordRef>> {
-        let mut records: Vec<_> = entries.iter().map(|entry| &entry.dictionary).collect();
-        records.sort_unstable();
-        records.dedup();
-
-        // Separate batches can contain the same IDs with different historical values.
-        // Compare complete encoded records, keeping only one chunk of bytes in memory.
-        let mut by_content = HashMap::new();
-        let mut locations = Vec::new();
-        let mut remapped = HashMap::with_capacity(records.len());
-        for chunk in records.chunks(1024) {
-            let mut pending = Vec::new();
-            let mut slots = Vec::with_capacity(chunk.len());
-            for record in chunk {
-                let bytes = self.blocks.read_raw(record)?;
-                let slot = by_content
-                    .entry(ContentId::hash(&bytes))
-                    .or_insert_with(|| {
-                        let slot = locations.len() + pending.len();
-                        pending.push(bytes);
-                        slot
-                    });
-                slots.push(*slot);
-            }
-            locations.extend(dest.write_raw(pending)?);
-            for (&record, slot) in chunk.iter().zip(slots) {
-                remapped.insert(record.clone(), locations[slot].clone());
-            }
-        }
-        Ok(remapped)
-    }
-
-    /// Repacks one sealed service-date partition into a standalone `ArchiveStore` at `dest_dir`
-    /// and copies referenced shape assets into `cold_shapes`.
-    pub fn export_partition(
-        &self,
-        date: Date,
-        dest_dir: &Path,
-        shapes: &ShapeAssets,
-        cold_shapes: &ShapeAssets,
-    ) -> anyhow::Result<usize> {
+    /// Repacks one sealed service-date partition into a standalone `ArchiveStore` at `dest_dir`.
+    pub fn export_partition(&self, date: Date, dest_dir: &Path) -> anyhow::Result<usize> {
         let date_key = partition_key(date);
         let Some(page) = self.load_selected_heads(&date_key, |_| true)? else {
             return Ok(0);
@@ -602,8 +568,6 @@ impl ArchiveStore {
 
         let dest_samples = SampleStore::open(dest_dir.join("blocks"))?;
         let mut dest = ArchiveStore::open(dest_dir.to_path_buf(), self.source, dest_samples)?;
-        let dictionaries = self.copy_dictionaries(&entries, &dest.blocks)?;
-        let mut shape_ids = BTreeSet::new();
         let mut remapped = Vec::with_capacity(run_count);
         for chunk in entries.chunks(1024) {
             let sample_roots: Vec<Option<&SampleRoot>> =
@@ -614,15 +578,7 @@ impl ArchiveStore {
 
             let mut raw_passengers = Vec::with_capacity(chunk.len());
             for entry in chunk {
-                let raw = self.blocks.read_raw(&entry.passenger.record)?;
-                let decoded: PassengerRecord = crate::storage::codec::decode_file_bytes(&raw)?;
-                let archived = decoded
-                    .run
-                    .into_archived(SourceSampleSeries::empty(self.source));
-                for binding in &archived.shapes {
-                    shape_ids.insert(binding.asset_id);
-                }
-                raw_passengers.push(raw);
+                raw_passengers.push(self.blocks.read_raw(&entry.passenger.record)?);
             }
             let new_passenger_refs = dest.blocks.write_raw(raw_passengers)?;
 
@@ -631,27 +587,24 @@ impl ArchiveStore {
             {
                 remapped.push(RunHeadEntry {
                     run_id: entry.run_id,
-                    version: 1,
                     min_call: entry.min_call,
                     max_call: entry.max_call,
-                    updated_at: entry.updated_at,
                     route_id: entry.route_id.clone(),
                     passenger: HashedRecord {
                         hash: entry.passenger.hash,
                         record: passenger_ref,
                     },
-                    dictionary: dictionaries[&entry.dictionary].clone(),
                     samples,
                 });
             }
         }
-        shapes.copy_to(&shape_ids, cold_shapes)?;
         let root = dest.insert_heads(
             None,
             remapped,
             crate::storage::format::MAX_CODEC_UNCOMPRESSED,
         )?;
         let manifest = ArchiveManifest {
+            schema_version: OPERATIONS_SCHEMA_VERSION,
             source: self.source,
             sequence: 1,
             cold: BTreeMap::new(),
@@ -715,7 +668,11 @@ impl ArchiveStore {
         self.append_batch_bounded(batch, crate::storage::format::MAX_CODEC_UNCOMPRESSED)
     }
 
-    fn append_batch_bounded(&mut self, batch: ArchiveBatch, budget: usize) -> anyhow::Result<()> {
+    fn append_batch_bounded(
+        &mut self,
+        mut batch: ArchiveBatch,
+        budget: usize,
+    ) -> anyhow::Result<()> {
         self.reconcile_publication()?;
         if batch.runs.is_empty() {
             return Ok(());
@@ -724,7 +681,7 @@ impl ArchiveStore {
         let sample_runs = batch
             .runs
             .iter()
-            .map(|run| (run.trip.id, run.samples.clone()));
+            .map(|run| (run.passenger.id(), run.samples.clone()));
         let mut sample_roots = self
             .sample_store
             .flush_source_tails(self.source, sample_runs)?;
@@ -733,30 +690,20 @@ impl ArchiveStore {
             .sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("archive publication sequence exhausted"))?;
-        let passengers: Vec<_> = batch
-            .runs
-            .iter()
-            .map(|run| {
-                anyhow::ensure!(
-                    run.trip.data.source() == self.source,
-                    "archive run source mismatch"
-                );
-                Ok(PassengerRecord {
-                    run: super::native_types::PassengerRecord::from_archived(run)?,
-                    min_call: run.min_call,
-                    max_call: run.max_call,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
-        let dictionary_refs = self.write_dictionaries(&batch.runs, &batch.dictionary)?;
-        let mut new_passengers = Vec::new();
-        let mut staged = Vec::with_capacity(batch.runs.len());
+        let mut bounds_per_run = Vec::with_capacity(batch.runs.len());
         let mut wanted: HashMap<String, BTreeSet<RunId>> = HashMap::new();
-        for run in &batch.runs {
+        for run in &mut batch.runs {
+            anyhow::ensure!(
+                run.passenger.source() == self.source,
+                "archive run source mismatch"
+            );
+            let bounds = run.passenger.call_bounds();
+            let date = partition_key(run.passenger.partition_date());
             wanted
-                .entry(partition_key(run.trip.partition_date))
+                .entry(date.clone())
                 .or_default()
-                .insert(run.trip.id);
+                .insert(run.passenger.id());
+            bounds_per_run.push((date, bounds));
         }
         let mut previous_heads = HashMap::new();
         for (date, ids) in &wanted {
@@ -766,32 +713,29 @@ impl ArchiveStore {
                 previous_heads.extend(page.into_iter().filter(|(id, _)| ids.contains(id)));
             }
         }
-        for (run, passenger) in batch.runs.iter().zip(&passengers) {
-            let date = partition_key(run.trip.partition_date);
-            let previous = previous_heads.get(&run.trip.id);
+        let mut new_passengers = Vec::new();
+        let mut staged = Vec::with_capacity(batch.runs.len());
+        for (run, (date, bounds)) in batch.runs.iter().zip(bounds_per_run) {
+            let previous = previous_heads.get(&run.passenger.id());
             let passenger = stage_record(
-                passenger,
+                &run.passenger,
                 previous.map(|p| &p.passenger),
                 &mut new_passengers,
             )?;
-            staged.push((date, passenger));
+            staged.push((date, bounds, passenger));
         }
         let passenger_refs = self.blocks.write(&new_passengers)?;
 
         let mut updates: HashMap<String, Vec<RunHeadEntry>> = HashMap::new();
-        for ((run, (date, passenger)), dictionary) in
-            batch.runs.iter().zip(staged).zip(dictionary_refs)
-        {
+        for (run, (date, (min_call, max_call), passenger)) in batch.runs.iter().zip(staged) {
+            let run_id = run.passenger.id();
             let entry = RunHeadEntry {
-                run_id: run.trip.id,
-                version,
-                min_call: run.min_call,
-                max_call: run.max_call,
-                updated_at: run.trip.updated_at,
-                route_id: run.trip.route_id.clone(),
+                run_id,
+                min_call,
+                max_call,
+                route_id: run.passenger.route_id().to_owned(),
                 passenger: passenger.finish(&passenger_refs),
-                dictionary,
-                samples: sample_roots.remove(&run.trip.id),
+                samples: sample_roots.remove(&run_id),
             };
             updates.entry(date).or_default().push(entry);
         }
@@ -824,104 +768,8 @@ impl ArchiveStore {
             return Err(error);
         }
         self.manifest = Arc::new(manifest_draft);
-        self.roots
-            .lock()
-            .unwrap()
-            .push(Arc::downgrade(&self.manifest));
+        self.roots.register(&self.manifest);
         Ok(())
-    }
-
-    fn write_dictionaries(
-        &self,
-        runs: &[ArchivedRun],
-        dictionary: &RetainedDictionary,
-    ) -> anyhow::Result<Vec<RecordRef>> {
-        match self.source {
-            Source::MtaBus => self.write_typed_dictionaries(runs, dictionary, |data| match data {
-                StopData::MtaBus(value) => Some(value),
-                _ => None,
-            }),
-            Source::MtaSubway => {
-                self.write_typed_dictionaries(runs, dictionary, |data| match data {
-                    StopData::MtaSubway(value) => Some(value),
-                    _ => None,
-                })
-            }
-            Source::NjtBus => self.write_typed_dictionaries(runs, dictionary, |data| match data {
-                StopData::NjtBus(value) => Some(value),
-                _ => None,
-            }),
-        }
-    }
-
-    fn write_typed_dictionaries<'a, T: Serialize + 'a>(
-        &self,
-        runs: &[ArchivedRun],
-        dictionary: &'a RetainedDictionary,
-        select: impl Fn(&'a crate::network::types::stop::StopData) -> Option<&'a T>,
-    ) -> anyhow::Result<Vec<RecordRef>> {
-        // Within one batch each ID resolves to exactly one value. Visit order
-        // and repeated stops do not change the retained dictionary.
-        let mut indices = HashMap::new();
-        let mut slots = Vec::with_capacity(runs.len());
-        let mut records = Vec::new();
-        for run in runs {
-            let mut stop_ids: Vec<_> = run.visits.iter().map(|v| &v.stop_id).collect();
-            stop_ids.sort_unstable();
-            stop_ids.dedup();
-            match indices.entry((&run.trip.route_id, stop_ids)) {
-                Entry::Occupied(entry) => {
-                    slots.push(*entry.get());
-                    continue;
-                }
-                Entry::Vacant(entry) => slots.push(*entry.insert(records.len())),
-            }
-            let mut routes = BTreeMap::new();
-            let mut stops = BTreeMap::new();
-            if let Some((key, value)) = dictionary.routes.get_key_value(&run.trip.route_id) {
-                routes.insert(key, value);
-            }
-            for visit in &run.visits {
-                if let Some((key, (geom, data))) = dictionary.stops.get_key_value(&visit.stop_id) {
-                    let data = select(data).ok_or_else(|| {
-                        anyhow::anyhow!("archive dictionary stop source mismatch")
-                    })?;
-                    stops.insert(key, (geom, data));
-                }
-            }
-            records.push(DictionaryRecord { routes, stops });
-        }
-        let locations = self.blocks.write(&records)?;
-        Ok(slots
-            .into_iter()
-            .map(|slot| locations[slot].clone())
-            .collect())
-    }
-
-    fn read_dictionary(&self, record: &RecordRef) -> anyhow::Result<RetainedDictionary> {
-        fn decode<T: serde::de::DeserializeOwned>(
-            blocks: &BlockStore,
-            record: &RecordRef,
-            wrap: impl Fn(T) -> StopData,
-        ) -> anyhow::Result<RetainedDictionary> {
-            let record: DictionaryRecord<String, String, crate::geometry::Geom, T> =
-                blocks.read(record)?;
-            Ok(RetainedDictionary {
-                routes: record.routes.into_iter().collect(),
-                stops: record
-                    .stops
-                    .into_iter()
-                    .map(|(id, (geom, data))| (id, (geom, wrap(data))))
-                    .collect(),
-            })
-        }
-        match self.source {
-            Source::MtaBus => decode::<MtaBusStopData>(&self.blocks, record, StopData::MtaBus),
-            Source::MtaSubway => {
-                decode::<MtaSubwayStopData>(&self.blocks, record, StopData::MtaSubway)
-            }
-            Source::NjtBus => decode::<NjtBusStopData>(&self.blocks, record, StopData::NjtBus),
-        }
     }
 
     fn visit_query_heads(
@@ -1009,7 +857,6 @@ impl ArchiveStore {
             HeadNode::Leaf(entries) => {
                 for entry in entries {
                     live.insert(entry.passenger.record.block);
-                    live.insert(entry.dictionary.block);
                     self.sample_store
                         .live_blocks_root(entry.samples.as_deref(), live)?;
                 }
@@ -1157,35 +1004,22 @@ impl ArchiveStore {
         }
     }
 
-    fn read_passenger(&self, entry: &RunHeadEntry) -> anyhow::Result<ArchivedRun> {
-        let record: PassengerRecord = self.blocks.read(&entry.passenger.record)?;
-        let mut run = record
-            .run
-            .into_archived(SourceSampleSeries::empty(self.source));
-        run.min_call = record.min_call;
-        run.max_call = record.max_call;
+    fn read_passenger(&self, entry: &RunHeadEntry) -> anyhow::Result<PassengerRecord> {
+        let mut passenger: PassengerRecord = self.blocks.read(&entry.passenger.record)?;
+        let (min_call, max_call) = passenger.call_bounds();
         anyhow::ensure!(
-            run.trip.id == entry.run_id,
+            passenger.id() == entry.run_id,
             "archive passenger run ID mismatch"
         );
         anyhow::ensure!(
-            run.trip.data.source() == self.source,
+            passenger.source() == self.source,
             "archive passenger source mismatch"
         );
         anyhow::ensure!(
-            run.min_call == entry.min_call && run.max_call == entry.max_call,
+            min_call == entry.min_call && max_call == entry.max_call,
             "archive passenger bounds mismatch"
         );
-        Ok(run)
-    }
-
-    /// Read just the passenger record of a pinned baseline.
-    pub fn read_passenger_ref(&self, reference: &ArchiveRunRef) -> anyhow::Result<ArchivedRun> {
-        anyhow::ensure!(
-            reference.source == self.source,
-            "archive baseline source mismatch"
-        );
-        self.read_passenger(&reference.head)
+        Ok(passenger)
     }
 
     /// Read baseline samples in an inclusive window without fetching unrelated chunks.
@@ -1205,12 +1039,14 @@ impl ArchiveStore {
     }
 
     fn load_run(&self, entry: &RunHeadEntry) -> anyhow::Result<ArchivedRun> {
-        let mut run = self.read_passenger(entry)?;
+        let passenger = self.read_passenger(entry)?;
         if let Some(root) = &entry.samples {
             self.sample_store.validate_root(root)?;
         }
-        run.samples = SourceSampleSeries::from_root(self.source, entry.samples.clone());
-        Ok(run)
+        Ok(ArchivedRun {
+            passenger,
+            samples: SourceSampleSeries::from_root(self.source, entry.samples.clone()),
+        })
     }
 }
 
@@ -1228,76 +1064,12 @@ fn stage_record<'a, T: Serialize + ?Sized>(
     Ok(StagedRecord::New { hash, index })
 }
 
-pub fn build_dictionary(
-    runs: &[ArchivedRun],
-    revision: &crate::network::index::NetworkRevision,
-) -> RetainedDictionary {
-    let mut dictionary = RetainedDictionary {
-        routes: HashMap::new(),
-        stops: HashMap::new(),
-    };
-    for run in runs {
-        let route_id = &run.trip.route_id;
-        if !dictionary.routes.contains_key(route_id)
-            && let Some(route) = revision.routes.get(route_id)
-        {
-            dictionary
-                .routes
-                .insert(route_id.clone(), route.color.clone());
-        }
-        for visit in &run.visits {
-            if !dictionary.stops.contains_key(&visit.stop_id)
-                && let Some(stop) = revision.stops.get(&visit.stop_id)
-            {
-                dictionary.stops.insert(
-                    visit.stop_id.clone(),
-                    (stop.geom.clone(), stop.data.clone()),
-                );
-            }
-        }
-    }
-    dictionary
-}
-
 pub fn archived_path(base: &Path, source: Source) -> PathBuf {
     base.join(source.as_str()).join("archive")
 }
 
-#[derive(Serialize, Deserialize)]
-struct DictionaryRecord<K: Ord, V, G, T> {
-    routes: BTreeMap<K, V>,
-    stops: BTreeMap<K, (G, T)>,
-}
-
-/// Measure CBOR bytes without allocating an oversized buffer.
 fn fits_codec_budget(value: &impl Serialize, budget: usize) -> anyhow::Result<bool> {
-    struct Counter {
-        remaining: usize,
-        exceeded: bool,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.remaining {
-                self.exceeded = true;
-                return Err(std::io::Error::other("archive codec budget exceeded"));
-            }
-            self.remaining -= bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter {
-        remaining: budget,
-        exceeded: false,
-    };
-    let result = ciborium::ser::into_writer(value, &mut counter);
-    if counter.exceeded {
-        return Ok(false);
-    }
-    result?;
-    Ok(true)
+    fits_cbor_budget(value, budget)
 }
 
 #[cfg(test)]

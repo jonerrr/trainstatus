@@ -42,7 +42,7 @@ Live requests use a 15-second network deadline; historical (`at`) service, alert
 
 Persisted preferences use camelCase keys and cached `LocalStorage.current` snapshots: replace the value to mutate and persist, and let the wrapper handle cross-tab updates. Source selection uses `selectedSources` in both localStorage and its server-readable cookie; modal time formatting uses `timeFormat`. List tab keys derive from their camelCase titles, such as `pinnedTripsTab`. Old key spellings are not read or migrated.
 
-The service worker caches the shell per deployment and catalogs in a stable `catalogs` cache. Saved catalogs are served immediately and revalidated with `If-None-Match`; replacements are posted to the open app (`replaceCatalog`). Service, alerts and trajectories are never persisted. Offline navigations fall back to the prerendered `/offline` shell, which boots the real route from saved catalogs.
+The service worker caches the shell per deployment and catalogs in a versioned `catalogs-v4` cache (matched by the `?v=4` catalog query string so older service workers miss stale entries). Saved catalogs are served immediately and revalidated with `If-None-Match`; replacements are posted to the open app (`replaceCatalog`). Service, alerts and trajectories are never persisted. Offline navigations fall back to the prerendered `/offline` shell, which boots the real route from saved catalogs.
 
 ## Components and routing
 

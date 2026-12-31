@@ -7,10 +7,7 @@ use crate::operations::{
     source::{CollectedObservation, CollectedSnapshot, CollectedTrip, CollectedVisit},
     types::{
         position::{MtaSubwayPositionData, PositionData},
-        trip::{
-            Consist, ConsistCar, MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData,
-            SubwayStopStatus, TripData,
-        },
+        trip::{Consist, ConsistCar, MtaSubwayTripData, SubwayStopStatus, TripData},
     },
 };
 use crate::source::Source;
@@ -195,11 +192,7 @@ fn build_realtime_from_response(response: HeliumTripsResponse) -> CollectedSnaps
                     stop_id: stop.station_id.to_string(),
                     arrival,
                     departure: arrival,
-                    updated_at,
-                    data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                        status: SubwayStopStatus::from_provider(&stop.stop_status),
-                        platform_edges: stop.platform_edges.clone(),
-                    }),
+                    platform_edges: stop.platform_edges.clone(),
                 })
             })
             .collect::<Vec<_>>();
@@ -299,8 +292,8 @@ fn parse_created_at_from_trip_id(trip_id: &str, now: Timestamp) -> Option<Timest
     let origin_time = jiff::civil::Time::new(hh as i8, mm as i8, ss as i8, 0).ok()?;
 
     // Determine the service date in the agency-local timezone. Evaluate yesterday,
-    // today, and tomorrow independently so a DST spring-forward gap on one date
-    // does not abort selection of a valid adjacent date.
+    // today, and tomorrow independently; DST spring-forward gap times resolve with
+    // the pre-transition offset.
     let tz = Source::MtaSubway.timezone();
     let today_et = now.to_zoned_datetime(tz.clone()).date();
     let min_diff = jiff::SignedDuration::from_hours(-18);

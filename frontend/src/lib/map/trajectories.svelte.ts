@@ -15,7 +15,8 @@ import {
 } from './trajectory';
 
 const FIRST_RETRY_MS = 5_000;
-const SHAPE_BATCH_SIZE = 200;
+const SHAPE_BATCH_SIZE = 80;
+const MAX_CACHED_SHAPES = 2_000;
 
 export interface TrajectoryQuery {
 	sources: readonly Source[];
@@ -116,12 +117,13 @@ function watchSource(
 		}
 	};
 
-	async function ensureShapes(keys: readonly string[], signal: AbortSignal) {
+	async function ensureShapes(keys: readonly string[], timeoutMs: number) {
 		const missing = keys.filter((key) => !shapeCache.has(key));
 		for (let i = 0; i < missing.length; i += SHAPE_BATCH_SIZE) {
 			const chunk = missing.slice(i, i + SHAPE_BATCH_SIZE);
 			const params = new URLSearchParams({ keys: chunk.join(',') });
-			const res = await fetcher(`/api/v1/shapes/${source}?${params}`, { signal });
+			const batchSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+			const res = await fetcher(`/api/v1/shapes/${source}?${params}`, { signal: batchSignal });
 			if (!res.ok) throw new Error(`Shape service returned ${res.status}`);
 			const body = (await res.json()) as ShapesResponse;
 			for (const [key, shape] of Object.entries(body.shapes)) {
@@ -132,15 +134,20 @@ function watchSource(
 				throw new Error(`Shape service omitted ${unresolved.length} requested shapes`);
 			}
 		}
+		if (shapeCache.size > MAX_CACHED_SHAPES) {
+			const active = new Set(keys);
+			for (const key of shapeCache.keys()) {
+				if (shapeCache.size <= MAX_CACHED_SHAPES) break;
+				if (!active.has(key)) shapeCache.delete(key);
+			}
+		}
 	}
 
 	async function request() {
 		let decoding = false;
+		const timeoutMs = at === undefined ? 15_000 : 60_000;
 		try {
-			const signal = AbortSignal.any([
-				controller.signal,
-				AbortSignal.timeout(at === undefined ? 15_000 : 60_000)
-			]);
+			const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
 			const headers = at === undefined && etag ? { 'if-none-match': etag } : undefined;
 			const response = await fetcher(url, {
 				signal,
@@ -158,13 +165,14 @@ function watchSource(
 			}
 			if (!response.ok) throw new Error(`Trajectory service returned ${response.status}`);
 			const nextEtag = response.headers.get('etag');
-			decoding = true;
+			// Reading the body can still time out or drop, so only later failures are fatal.
 			const body = (await response.json()) as Trajectories;
+			decoding = true;
 			if (controller.signal.aborted) return;
 			const missingBefore = body.shapes.some((key) => !shapeCache.has(key));
 			if (missingBefore) {
 				decoding = false;
-				await ensureShapes(body.shapes, signal);
+				await ensureShapes(body.shapes, timeoutMs);
 				if (controller.signal.aborted) return;
 				decoding = true;
 			}

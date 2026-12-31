@@ -1,9 +1,8 @@
+use super::index::TripPattern;
 use super::schedule::ScheduledTrip;
-use crate::network::index::TripPattern;
-use crate::network::types::route::Route;
-use crate::network::types::shape::Shape;
-use crate::network::types::stop::RouteStop;
-use crate::network::types::stop::Stop;
+use super::types::route::Route;
+use super::types::shape::Shape;
+use super::types::stop::{RouteStop, Stop};
 use crate::source::Source;
 use std::collections::HashMap;
 

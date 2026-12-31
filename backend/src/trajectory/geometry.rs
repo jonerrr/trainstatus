@@ -13,6 +13,20 @@ pub struct ShapeGeometry {
     pub path: std::sync::Arc<super::types::TrajectoryShape>,
 }
 
+impl ShapeGeometry {
+    pub fn approx_bytes(&self) -> u32 {
+        let bytes = size_of::<Self>()
+            .saturating_add(self.wgs84_line.0.capacity() * size_of::<geo::Coord<f64>>())
+            .saturating_add(self.projected_line.0.capacity() * size_of::<geo::Coord<f64>>())
+            .saturating_add(self.cum_dist.capacity() * size_of::<f64>())
+            .saturating_add(size_of::<super::types::TrajectoryShape>())
+            .saturating_add(self.path.key.capacity())
+            .saturating_add(self.path.positions.capacity() * size_of::<[f64; 2]>())
+            .saturating_add(self.path.distances_m.capacity() * size_of::<f64>());
+        bytes.clamp(1, u32::MAX as usize) as u32
+    }
+}
+
 pub fn shape_key_from_line(line: &LineString<f64>) -> String {
     let mut hasher = blake3::Hasher::new();
     for c in &line.0 {

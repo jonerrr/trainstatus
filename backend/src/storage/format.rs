@@ -1,16 +1,23 @@
-//! On-disk magic values, format epoch, and size bounds shared by codec and journal files.
-// TODO: reset versions before merge
-/// Bump on incompatible codec envelope or native payload-schema changes.
-pub const FORMAT_EPOCH: u32 = 5;
+//! On-disk magic values, format versions, and size bounds shared by codec and journal files.
+
+/// Bump on incompatible codec/block envelope changes.
+pub const CODEC_FORMAT_VERSION: u32 = 1;
 
 pub const CODEC_MAGIC: [u8; 4] = *b"TSCB";
 pub const JOURNAL_MAGIC: [u8; 4] = *b"TSJL";
 pub const FRAME_MAGIC: [u8; 4] = *b"TSFR";
 
 pub const LOCK_FILE_NAME: &str = ".storage.lock";
+pub const TEMP_FILE_SUFFIX: &str = ".trst-part";
 
-/// Bump on incompatible journal envelope or accepted-record schema changes.
-pub const JOURNAL_FORMAT_VERSION: u32 = 6;
+/// Bump on incompatible journal envelope changes.
+pub const JOURNAL_FORMAT_VERSION: u32 = 1;
+
+/// Per-owner payload schema versions (checked on owner roots and journal frames).
+pub const NETWORK_SCHEMA_VERSION: u32 = 1;
+pub const SHAPE_ASSETS_SCHEMA_VERSION: u32 = 1;
+pub const OPERATIONS_SCHEMA_VERSION: u32 = 1;
+pub const ALERTS_SCHEMA_VERSION: u32 = 1;
 
 /// `TSJL` + `JOURNAL_FORMAT_VERSION` + monotonic `generation` (`u64`).
 pub const JOURNAL_HEADER_LEN: usize = 16;
@@ -25,7 +32,7 @@ pub const FRAME_HEADER_LEN: usize = 32;
 pub const MAX_CODEC_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// Upper bound on a single journal record's uncompressed CBOR and compressed on-disk payload.
-pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 
 /// Truncated BLAKE3 digest (first four bytes, little-endian) of `payload`.
 pub fn payload_checksum(payload: &[u8]) -> u32 {

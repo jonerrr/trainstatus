@@ -5,9 +5,8 @@ use super::super::super::{
 };
 use super::*;
 use crate::network::types::stop::{NjtBusStopData, StopData};
-use crate::operations::types::{
-    position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
-    trip::{BusStopTimeData, StopTimeData},
+use crate::operations::types::position::{
+    NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation,
 };
 use geo::Point;
 fn trip() -> (TripSnapshot, ShapeGeometry) {
@@ -21,7 +20,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
             arrival_unix: 1000.0 + i as f64 * 120.0,
             departure_unix: 1020.0 + i as f64 * 120.0,
             stop_distance_m: geometry.length_m * f,
-            stop_time_data: StopTimeData::NjtBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
             stop_data: StopData::NjtBus(NjtBusStopData {
                 stop_code: i.to_string(),
             }),

@@ -179,6 +179,19 @@ async fn http_service_health_openapi_weak_etag_and_shapes_validation() {
     assert_eq!(live.status(), StatusCode::OK);
     assert_eq!(live.headers()[header::CACHE_CONTROL], "no-store");
 
+    let live_trailing = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/live/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_trailing.status(), StatusCode::OK);
+    assert_eq!(live_trailing.headers()[header::CACHE_CONTROL], "no-store");
+
     let ready = service
         .clone()
         .oneshot(
@@ -221,6 +234,8 @@ async fn http_service_health_openapi_weak_etag_and_shapes_validation() {
     let openapi_bytes = to_bytes(openapi.into_body(), usize::MAX).await.unwrap();
     let spec: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
     assert!(spec.get("openapi").is_some());
+    assert!(spec["paths"]["/api/v1/health/live"].is_object());
+    assert!(spec["paths"]["/api/v1/health/ready"].is_object());
 
     let bad_hex = service
         .clone()

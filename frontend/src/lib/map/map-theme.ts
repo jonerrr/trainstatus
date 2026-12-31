@@ -23,9 +23,9 @@ export const BUS_STOP_FILL = '#aeb8c4';
 export const FALLBACK_ROUTE_COLOR = '#8b95a1';
 
 /**
- * Route line color. colors are normalized to canonical `#RRGGBB` at ingest
- * (backend `RouteStore::save_all`), so the tile `color` property is used as-is;
- * the coalesce only guards the rare route that carries no color at all.
+ * Route line color. Colors are normalized to canonical `#RRGGBB` during static
+ * catalog publication and emitted on route GeoJSON features; empty colors are
+ * omitted so the coalesce falls back cleanly.
  */
 export const ROUTE_COLOR: maplibregl.ExpressionSpecification = [
 	'coalesce',

@@ -30,6 +30,8 @@ export function buildStopsGeoJSON(
 			if (stop.ext?.source === 'mta_subway') {
 				properties.north_headsign = stop.ext.north_headsign;
 				properties.south_headsign = stop.ext.south_headsign;
+			} else if (source === 'mta_bus') {
+				properties.direction = stop.direction ?? 'unknown';
 			} else if (stop.direction) {
 				properties.direction = stop.direction;
 			}

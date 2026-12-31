@@ -16,10 +16,7 @@ use backend::{
                 NjtBusPositionData, NjtBusSampleData, OccupancyStatus, PositionData, SampleData,
                 VehicleObservation,
             },
-            trip::{
-                BusStopTimeData, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
-                StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
-            },
+            trip::{MtaBusData, MtaSubwayTripData, StopVisit, SubwayStopStatus, TripData, TripRun},
         },
     },
     source::Source,
@@ -39,7 +36,7 @@ async fn ingestor() -> (TestContext, OperationsIngestor, LiveSnapshots) {
 
 fn snapshot_now() -> jiff::Timestamp {
     static NOW: std::sync::LazyLock<jiff::Timestamp> =
-        std::sync::LazyLock::new(|| backend::utils::clock::trunc_secs(Timestamp::now()));
+        std::sync::LazyLock::new(|| Timestamp::from_second(Timestamp::now().as_second()).unwrap());
     *NOW
 }
 
@@ -74,11 +71,7 @@ fn snapshot() -> CollectedSnapshot {
             stop_id: stop_id.into(),
             arrival: now + SignedDuration::from_mins(5),
             departure: now + SignedDuration::from_mins(6),
-            updated_at: now,
-            data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                status: SubwayStopStatus::EnRoute,
-                platform_edges: vec![],
-            }),
+            platform_edges: Vec::new(),
         })
         .collect();
     let position = VehicleObservation {
@@ -460,11 +453,10 @@ async fn equal_time_oba_recovery_updates_status_without_replacing_gps() {
     input.trips[0].0.data = TripData::MtaBus(MtaBusData { deviation: None });
     input.trips[0].1.truncate(1);
     input.trips[0].1[0].stop_id = stop_id;
-    input.trips[0].1[0].data = StopTimeData::MtaBus(BusStopTimeData::default());
     input.positions[0].stop_id = None;
     input.positions[0].geom = Some(Geom::from(geo::Point::new(-73.99, 40.75)));
     input.positions[0].data = PositionData::MtaBus(MtaBusPositionData {
-        bearing: 0.0,
+        bearing: Some(0.0),
         passengers: None,
         capacity: None,
         status: None,
@@ -473,7 +465,7 @@ async fn equal_time_oba_recovery_updates_status_without_replacing_gps() {
     let first = owners.ingestor.ingest(input.clone()).await.unwrap();
     let at = first.positions[0].updated_at;
     input.positions[0].data = PositionData::MtaBus(MtaBusPositionData {
-        bearing: 0.0,
+        bearing: Some(0.0),
         passengers: Some(12),
         capacity: Some(60),
         status: Some("approaching".into()),
@@ -825,9 +817,10 @@ async fn reused_provider_shape_names_do_not_reinterpret_accepted_live_or_histori
 }
 
 #[tokio::test]
-async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() {
+async fn omitted_stop_visit_remains_retained_across_restart_and_archive() {
     let ctx = TestContext::new();
-    let base = backend::utils::clock::trunc_secs(Timestamp::now()) - SignedDuration::from_hours(4);
+    let base = Timestamp::from_second(Timestamp::now().as_second()).unwrap()
+        - SignedDuration::from_hours(4);
     let t1 = base;
     let t2 = base + SignedDuration::from_mins(1);
     let t3 = base + SignedDuration::from_mins(2);
@@ -845,14 +838,14 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
 
     let run_id = RunId::scheduled_bus(
         source,
-        "freeze-e2e",
+        "omitted-e2e",
         backend::operations::identity::service_date(source, t1),
     );
     let make_snapshot = |updated_at, include_first: bool| {
         let trip = TripRun {
             id: run_id,
-            original_id: "freeze-e2e".into(),
-            vehicle_id: "bus-freeze".into(),
+            original_id: "omitted-e2e".into(),
+            vehicle_id: "bus-omitted".into(),
             route_id: route_id.clone(),
             shape_ids: vec![],
             direction: 0,
@@ -869,8 +862,7 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
                 stop_id: stop1.clone(),
                 arrival: t1,
                 departure: t1,
-                updated_at,
-                data: StopTimeData::MtaBus(BusStopTimeData::default()),
+                platform_edges: Vec::new(),
             });
         }
         stops.push(StopVisit {
@@ -879,8 +871,7 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
             stop_id: stop2.clone(),
             arrival: t1 + SignedDuration::from_mins(5),
             departure: t1 + SignedDuration::from_mins(5),
-            updated_at,
-            data: StopTimeData::MtaBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         });
         CollectedSnapshot {
             source,
@@ -910,11 +901,8 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
         .await
         .unwrap();
     assert_eq!(loaded_before.stop_times.len(), 2);
-    assert_eq!(loaded_before.stop_times[0].updated_at, t1);
-    assert_eq!(loaded_before.stop_times[1].updated_at, t2);
     drop(stores);
 
-    // Reopen storage and verify frozen visit timestamp survives archive/reopen and can unfreeze.
     let reopened = support::test_owners(ctx.storage(), clock);
     let loaded_after = reopened
         .ingestor
@@ -922,22 +910,34 @@ async fn stop_visit_updated_at_freezes_on_omission_across_restart_and_archive() 
         .load(source, t1, None)
         .await
         .unwrap();
-    assert_eq!(loaded_after.stop_times[0].updated_at, t1);
-    assert_eq!(loaded_after.stop_times[1].updated_at, t2);
+    assert_eq!(
+        loaded_after
+            .stop_times
+            .iter()
+            .map(|visit| visit.stop_sequence)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
 
     reopened
         .ingestor
         .ingest(make_snapshot(t3, true))
         .await
         .unwrap();
-    let unfrozen = reopened
+    let reloaded = reopened
         .ingestor
         .history()
         .load(source, t1, None)
         .await
         .unwrap();
-    assert_eq!(unfrozen.stop_times[0].updated_at, t3);
-    assert_eq!(unfrozen.stop_times[1].updated_at, t3);
+    assert_eq!(
+        reloaded
+            .stop_times
+            .iter()
+            .map(|visit| visit.stop_sequence)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
 }
 
 #[tokio::test]
@@ -990,8 +990,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         stop_id: bus_stop1.clone(),
         arrival: bus_t0,
         departure: bus_t0,
-        updated_at: bus_t0,
-        data: StopTimeData::MtaBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
     let advanced_now = now + SignedDuration::from_hours(2);
@@ -1009,7 +1008,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
                 stop_id: Some(bus_stop1.clone()),
                 updated_at: bus_t0,
                 data: PositionData::MtaBus(MtaBusPositionData {
-                    bearing: 90.5,
+                    bearing: Some(90.5),
                     passengers: Some(14),
                     capacity: Some(60),
                     status: Some("default".into()),
@@ -1043,7 +1042,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
                 stop_id: Some(bus_stop2.clone()),
                 updated_at: bus_t1,
                 data: PositionData::MtaBus(MtaBusPositionData {
-                    bearing: 185.25,
+                    bearing: Some(185.25),
                     passengers: Some(39),
                     capacity: Some(60),
                     status: Some("blockInf+deviated".into()),
@@ -1067,7 +1066,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         bus_samples[0].data,
         SampleData::MtaBus(MtaBusSampleData {
             deviation: Some(-10),
-            bearing: 90.5,
+            bearing: Some(90.5),
             passengers: Some(14),
             capacity: Some(60),
             status: Some("default".into()),
@@ -1080,7 +1079,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         bus_samples[1].data,
         SampleData::MtaBus(MtaBusSampleData {
             deviation: Some(180),
-            bearing: 185.25,
+            bearing: Some(185.25),
             passengers: Some(39),
             capacity: Some(60),
             status: Some("blockInf+deviated".into()),
@@ -1120,8 +1119,7 @@ async fn historical_run_samples_retain_telemetry_across_hot_and_archived_state()
         stop_id: njt_stop.clone(),
         arrival: njt_t0,
         departure: njt_t0,
-        updated_at: njt_t0,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     // Advance past CHECKPOINT_MAX_AGE so the second poll checkpoints and archives both samples.
     let advanced_now = now + SignedDuration::from_hours(2);

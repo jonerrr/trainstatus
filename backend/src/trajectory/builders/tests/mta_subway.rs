@@ -16,10 +16,7 @@ use crate::network::types::stop::{
     CarMarker, EgressPoint, EgressType, MtaSubwayStopData, PlatformDirection, PlatformEdge,
     StopData, VerticalDirection,
 };
-use crate::operations::types::{
-    position::{MtaSubwayPositionData, PositionData, VehicleObservation},
-    trip::{MtaSubwayStopTimeData, StopTimeData, SubwayStopStatus},
-};
+use crate::operations::types::position::{MtaSubwayPositionData, PositionData, VehicleObservation};
 use crate::source::Source;
 
 #[test]
@@ -305,13 +302,10 @@ fn stop(
         arrival_unix,
         departure_unix: arrival_unix,
         stop_distance_m,
-        stop_time_data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-            status: SubwayStopStatus::EnRoute,
-            platform_edges: hinted_platform_edges
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect(),
-        }),
+        platform_edges: hinted_platform_edges
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect(),
         stop_data: StopData::MtaSubway(MtaSubwayStopData {
             gtfs_stop_id: stop_id.into(),
             station_group_id: "group".into(),

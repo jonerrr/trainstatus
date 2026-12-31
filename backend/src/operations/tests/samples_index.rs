@@ -280,7 +280,7 @@ fn columnar_roundtrip_preserves_lossless_telemetry_for_all_sources() {
                     1 => Some(-25),
                     _ => Some(i as i32 * 2),
                 },
-                bearing: (i as f32 * 1.37) % 360.0,
+                bearing: (i % 5 != 0).then_some((i as f32 * 1.37) % 360.0),
                 passengers: (i % 6 != 0).then_some(10 + (i as i32 / 8)),
                 capacity: Some(60),
                 status: (i % 9 != 0).then(|| {
@@ -645,7 +645,7 @@ fn realistic_moving_bus_page_compresses_tightly() {
                     stop_id: Some(format!("3078{:02}", (i / 17).min(14))),
                     data: MtaBusSampleData {
                         deviation: Some(120 + (i as i32 / 12) * 5),
-                        bearing: 182.5 + ((i % 4) as f32) * 0.25,
+                        bearing: Some(182.5 + ((i % 4) as f32) * 0.25),
                         passengers: Some(12 + (i as i32 / 17) * 2),
                         capacity: Some(60),
                         status: Some("default".into()),
@@ -724,4 +724,62 @@ fn trace_bypasses_node_cache_and_detects_missing_disk_block() {
     let mut live = HashSet::new();
     assert!(store.live_blocks_root(Some(root), &mut live).is_err());
     assert!(store.validate_root(root).is_err());
+}
+
+#[test]
+fn optional_bus_bearing_round_trips_none_all_and_sparse_pages() {
+    for (label, bearings) in [
+        ("none", vec![None; PAGE_SAMPLES]),
+        (
+            "all",
+            (0..PAGE_SAMPLES)
+                .map(|i| Some((i as f32 * 1.5) % 360.0))
+                .collect(),
+        ),
+        (
+            "sparse",
+            (0..PAGE_SAMPLES)
+                .map(|i| (i % 7 == 0).then_some((i as f32 * 2.25) % 360.0))
+                .collect(),
+        ),
+    ] {
+        let context = TempStore::new();
+        let store = SampleStore::from_blocks(context.blocks.clone());
+        let run = RunId::arbitrary(label);
+        let mut series = SampleSeries::<MtaBus>::default();
+        let samples = bearings
+            .iter()
+            .enumerate()
+            .map(|(i, &bearing)| {
+                (
+                    run,
+                    RunSample::<MtaBus> {
+                        observed_at: instant(i as i64),
+                        point: PointE7::from_degrees(-73.99, 40.75),
+                        vehicle_id: "7113".into(),
+                        stop_id: None,
+                        data: MtaBusSampleData {
+                            deviation: None,
+                            bearing,
+                            passengers: None,
+                            capacity: None,
+                            status: None,
+                            phase: None,
+                        },
+                    },
+                )
+            })
+            .collect();
+        append(&store, &mut series, samples);
+        let decoded: Vec<_> = store
+            .all(&series)
+            .unwrap()
+            .into_iter()
+            .map(|sample| match sample.data {
+                SampleData::MtaBus(data) => data.bearing,
+                other => panic!("unexpected sample payload: {other:?}"),
+            })
+            .collect();
+        assert_eq!(decoded, bearings, "case {label}");
+    }
 }

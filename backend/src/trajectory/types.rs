@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::network::types::stop::StopData;
 use crate::operations::types::position::VehicleObservation;
-use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
 
 /// A single trajectory knot: (time, distance).
@@ -100,7 +99,7 @@ pub struct TrajectoryStop {
     pub arrival_unix: f64,
     pub departure_unix: f64,
     pub stop_distance_m: f64,
-    pub stop_time_data: StopTimeData,
+    pub platform_edges: Vec<String>,
     pub stop_data: StopData,
 }
 
@@ -200,6 +199,41 @@ impl HotSnapshot {
 
     pub fn render_unit_count(&self) -> usize {
         self.trips.iter().map(TripRender::render_unit_count).sum()
+    }
+
+    pub fn approx_bytes(&self) -> u32 {
+        let mut seen_shapes = std::collections::HashSet::new();
+        let mut bytes = size_of::<Self>()
+            .saturating_add(self.trips.capacity() * size_of::<TripRender>())
+            .saturating_add(
+                self.encoded
+                    .get()
+                    .map_or(0, |(encoded, etag)| encoded.len() + etag.len()),
+            );
+        for trip in &self.trips {
+            let traj = &trip.trajectory;
+            bytes = bytes
+                .saturating_add(trip.trip_id.capacity())
+                .saturating_add(trip.route_id.capacity())
+                .saturating_add(size_of::<Trajectory>())
+                .saturating_add(traj.trip_id.capacity())
+                .saturating_add(traj.route_id.capacity())
+                .saturating_add(traj.motion.capacity() * size_of::<MotionInterval>());
+            if let Some(fix) = &traj.gps_fix {
+                bytes = bytes
+                    .saturating_add(size_of::<GpsFix>())
+                    .saturating_add(fix.vehicle_id.capacity());
+            }
+            let shape_ptr = std::sync::Arc::as_ptr(&traj.shape);
+            if seen_shapes.insert(shape_ptr) {
+                bytes = bytes
+                    .saturating_add(size_of::<TrajectoryShape>())
+                    .saturating_add(traj.shape.key.capacity())
+                    .saturating_add(traj.shape.positions.capacity() * size_of::<[f64; 2]>())
+                    .saturating_add(traj.shape.distances_m.capacity() * size_of::<f64>());
+            }
+        }
+        bytes.clamp(1, u32::MAX as usize) as u32
     }
 }
 

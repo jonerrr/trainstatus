@@ -1,16 +1,21 @@
-import { addProtocol, type StyleSpecification } from 'maplibre-gl';
+import { addProtocol, removeProtocol, type StyleSpecification } from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
 
 import darkMatter from './dark-matter.json';
 
-let protocolRegistered = false;
+let activeProtocol: Protocol | null = null;
 
-/** Register the `pmtiles://` protocol handler once per browser session. */
-export function registerPmtilesProtocol() {
-	if (protocolRegistered) return;
+/** Register a fresh `pmtiles://` protocol handler for a map mount and return its cleanup. */
+export function registerPmtilesProtocol(): () => void {
 	const protocol = new Protocol();
 	addProtocol('pmtiles', protocol.tile);
-	protocolRegistered = true;
+	activeProtocol = protocol;
+	return () => {
+		if (activeProtocol === protocol) {
+			removeProtocol('pmtiles');
+			activeProtocol = null;
+		}
+	};
 }
 
 /** Build the MapLibre style with origin-qualified PMTiles and static glyph URLs. */

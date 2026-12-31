@@ -7,7 +7,7 @@ use jiff::Timestamp;
 
 use super::{
     cache::TrajectoryCache,
-    calculator::{TrajectoryCalculator, compute_trajectory},
+    calculator::compute_trajectory,
     derive::TrajectoryDeriver,
     history::load_historical_inputs,
     render_units::build_trip_render,
@@ -33,10 +33,9 @@ pub struct TrajectoryService {
 impl TrajectoryService {
     pub fn open(history: History, storage: &Storage, clock: Clock) -> anyhow::Result<Self> {
         let cache = Arc::new(TrajectoryCache::new());
-        let calculator = Arc::new(TrajectoryCalculator::new());
         Ok(Self {
             history,
-            deriver: TrajectoryDeriver::new(calculator, cache.clone()),
+            deriver: TrajectoryDeriver::new(cache.clone()),
             cache,
             shape_root: storage.directory("trajectory")?,
             clock,

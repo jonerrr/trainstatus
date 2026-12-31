@@ -31,6 +31,6 @@ All runtime application settings are loaded once at startup by `config::AppConfi
 | `TRAINSTATUS_CAPTURE_DIR`        | Directory for capture spool output (must be disjoint from `TRAINSTATUS_DATA_DIR`).        | When capture on | None                    |
 | `TRAINSTATUS_CAPTURE_MAX_GIB`    | Maximum disk budget for the capture spool in GiB (`> 0`).                                 | No              | `64`                    |
 
-With `TRAINSTATUS_ARCHIVE_DIR` unset, all history stays on SSD. When enabled, hourly maintenance moves inactive partitions to the archive once they reach the retention age. Cold history is immutable and retained indefinitely. Keep the archive directory dedicated to one data root and back up both together. Once a partition has moved, the server requires the archive configuration on restart.
+With `TRAINSTATUS_ARCHIVE_DIR` unset, all history stays on SSD. When enabled, hourly maintenance moves inactive partitions to the archive once they reach the retention age. Cold history is immutable and retained indefinitely. Keep the archive directory dedicated to one data root and back up both together. Once a partition has moved, the server requires the archive configuration on restart and refuses to start unless that directory holds each source's newest archived day.
 
 `MTA_API_URL` is a compile-time build variable (`env!("MTA_API_URL")`), not a runtime setting. Standard `OTEL_*` and `RUST_LOG` variables are read directly by `telemetry/mod.rs`.

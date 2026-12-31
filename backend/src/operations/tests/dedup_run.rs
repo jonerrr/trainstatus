@@ -1,9 +1,7 @@
 use crate::operations::identity::RunId;
 use crate::operations::owner::select_poll_run_winner;
 use crate::operations::source::CollectedVisit;
-use crate::operations::types::trip::{
-    BusStopTimeData, NjtBusData, StopTimeData, TripData, TripRun,
-};
+use crate::operations::types::trip::{NjtBusData, TripData, TripRun};
 use crate::source::Source;
 use jiff::{Timestamp, civil::Date};
 
@@ -35,8 +33,7 @@ fn trip(
             stop_sequence: 1,
             arrival: updated_at,
             departure: updated_at,
-            updated_at,
-            data: StopTimeData::NjtBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         }],
     )
 }
@@ -56,18 +53,40 @@ fn duplicate_run_id_picks_latest_updated_at_first_wins_on_tie() {
         .unwrap();
     let newer = older + jiff::SignedDuration::from_mins(5);
 
-    let winner = select_poll_run_winner(vec![
-        trip(id, older, "first-on-tie", day),
-        trip(id, older, "second-on-tie", day),
-        trip(id, newer, "newer", day),
-    ])
+    let winner = select_poll_run_winner(
+        vec![
+            trip(id, older, "first-on-tie", day),
+            trip(id, older, "second-on-tie", day),
+            trip(id, newer, "newer", day),
+        ],
+        None,
+    )
     .unwrap();
     assert_eq!(winner.0.vehicle_id, "newer");
 
-    let winner = select_poll_run_winner(vec![
-        trip(id, older, "first-on-tie", day),
-        trip(id, older, "second-on-tie", day),
-    ])
+    let winner = select_poll_run_winner(
+        vec![
+            trip(id, older, "first-on-tie", day),
+            trip(id, older, "second-on-tie", day),
+        ],
+        None,
+    )
     .unwrap();
     assert_eq!(winner.0.vehicle_id, "first-on-tie");
+
+    // Sticky vehicle stays selected while it still reports even if another bus is newer.
+    let sticky = select_poll_run_winner(
+        vec![trip(id, older, "bus-a", day), trip(id, newer, "bus-b", day)],
+        Some("bus-a"),
+    )
+    .unwrap();
+    assert_eq!(sticky.0.vehicle_id, "bus-a");
+
+    // When the sticky vehicle stops reporting, the newest remaining bus takes over.
+    let failover = select_poll_run_winner(
+        vec![trip(id, older, "bus-c", day), trip(id, newer, "bus-b", day)],
+        Some("bus-a"),
+    )
+    .unwrap();
+    assert_eq!(failover.0.vehicle_id, "bus-b");
 }

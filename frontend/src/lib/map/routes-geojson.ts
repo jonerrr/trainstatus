@@ -11,7 +11,7 @@ export interface RouteShapeProperties {
 	source: Source;
 	short_name: string;
 	long_name: string;
-	color: string;
+	color?: string;
 	text_color: string;
 	shuttle: boolean;
 }
@@ -53,7 +53,7 @@ function buildActiveRouteShapesGeoJSON(
 					source,
 					short_name: route?.short_name ?? '',
 					long_name: route?.long_name ?? '',
-					color: route?.color ?? '',
+					...(route?.color ? { color: route.color } : {}),
 					text_color: route?.text_color ?? '',
 					shuttle: shuttle ?? false
 				},

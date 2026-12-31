@@ -16,10 +16,7 @@ use super::{
     identity::partition_key,
     samples::SampleStore,
 };
-use crate::{
-    network::assets::ShapeAssets, source::Source, storage::store::Storage,
-    telemetry::metrics::metrics,
-};
+use crate::{source::Source, storage::store::Storage, telemetry::metrics::metrics};
 
 pub const DEFAULT_HOT_RETENTION_DAYS: u32 = 7;
 pub const DEFAULT_MAX_OPEN_DAYS: u64 = 32;
@@ -39,10 +36,6 @@ pub fn native_day_dir(root: &Path, source: Source, date: Date) -> PathBuf {
     native_source_dir(root, source).join(partition_key(date))
 }
 
-pub fn native_shapes_dir(root: &Path, source: Source) -> PathBuf {
-    native_source_dir(root, source).join("shapes")
-}
-
 /// Bounded LRU cache of immutable per-day `ArchiveStore` directories on cold storage.
 #[derive(Clone)]
 pub struct ColdArchiveStore {
@@ -50,33 +43,36 @@ pub struct ColdArchiveStore {
     pub hot_retention_days: u32,
     pub maintenance: Arc<Mutex<()>>,
     open_days: Cache<(Source, Date), Arc<ArchiveStore>>,
-    shapes: Arc<[ShapeAssets; Source::ALL.len()]>,
 }
 
 impl ColdArchiveStore {
     pub fn open(config: ArchiveConfig) -> anyhow::Result<Self> {
         let storage = Storage::open(config.root)?;
-        let shapes = Source::ALL
-            .into_iter()
-            .map(|source| ShapeAssets::open_dir(&native_shapes_dir(storage.root(), source)))
-            .collect::<anyhow::Result<Vec<_>>>()?
-            .try_into()
-            .expect("one shape store per source");
         Ok(Self {
             storage,
             hot_retention_days: config.hot_retention_days,
             maintenance: Arc::default(),
             open_days: Cache::builder().max_capacity(config.max_open_days).build(),
-            shapes: Arc::new(shapes),
         })
-    }
-
-    pub fn shapes(&self, source: Source) -> ShapeAssets {
-        self.shapes[source.index()].clone()
     }
 
     pub fn root(&self) -> &Path {
         self.storage.root()
+    }
+
+    pub fn verify_day(
+        root: &Path,
+        archive: &ArchiveStore,
+        source: Source,
+        date: Date,
+    ) -> anyhow::Result<()> {
+        let dir = native_day_dir(root, source, date);
+        let manifest = dir.join("manifest.trst");
+        ensure!(
+            manifest.is_file() && dir.join("blocks").is_dir(),
+            "missing cold archive for {source} {date}"
+        );
+        archive.verify_cold_manifest(date, &manifest)
     }
 
     fn open_day(
@@ -145,13 +141,11 @@ impl ColdArchiveStore {
         archive: &ArchiveStore,
         source: Source,
         date: Date,
-        shapes: &ShapeAssets,
     ) -> anyhow::Result<PartitionBounds> {
         let dir = native_day_dir(self.root(), source, date);
         let started = Instant::now();
         let result = (|| -> anyhow::Result<_> {
-            let count =
-                archive.export_partition(date, &dir, shapes, &self.shapes[source.index()])?;
+            let count = archive.export_partition(date, &dir)?;
             ensure!(count > 0, "empty archive partition {date}");
             let samples = SampleStore::open(dir.join("blocks"))?;
             let verified = ArchiveStore::open(dir.clone(), source, samples)?;

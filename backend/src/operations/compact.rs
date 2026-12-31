@@ -1,13 +1,11 @@
-//! Compact persistence encoding for source payloads.
+//! Compact persistence encoding for source telemetry sample payloads.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::types::position::{
     MtaBusSampleData, MtaSubwaySampleData, NjtBusSampleData, OccupancyStatus,
 };
-use super::types::trip::{
-    BusStopTimeData, MtaSubwayStopTimeData, StopScheduleRelationship, SubwayStopStatus,
-};
+use super::types::trip::SubwayStopStatus;
 
 pub trait Compact: Sized {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
@@ -52,22 +50,6 @@ struct SubwaySample {
     status: Option<SubwayStopStatus>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "MtaSubwayStopTimeData")]
-struct SubwayVisit {
-    #[serde(with = "status")]
-    status: SubwayStopStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    platform_edges: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "BusStopTimeData", transparent)]
-struct BusVisit {
-    #[serde(with = "relationship")]
-    schedule_relationship: StopScheduleRelationship,
-}
-
 macro_rules! compact_remote {
     ($ty:ty, $remote:ident) => {
         impl Compact for $ty {
@@ -82,8 +64,6 @@ macro_rules! compact_remote {
 }
 compact_remote!(NjtBusSampleData, NjtSample);
 compact_remote!(MtaSubwaySampleData, SubwaySample);
-compact_remote!(MtaSubwayStopTimeData, SubwayVisit);
-compact_remote!(BusStopTimeData, BusVisit);
 
 mod occupancy {
     use super::OccupancyStatus;
@@ -98,23 +78,6 @@ mod occupancy {
         deserializer: D,
     ) -> Result<OccupancyStatus, D::Error> {
         OccupancyStatus::from_u8(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-mod relationship {
-    use super::StopScheduleRelationship;
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(
-        value: &StopScheduleRelationship,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(value.to_u8())
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<StopScheduleRelationship, D::Error> {
-        StopScheduleRelationship::from_u8(u8::deserialize(deserializer)?)
-            .map_err(serde::de::Error::custom)
     }
 }
 

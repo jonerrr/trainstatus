@@ -77,4 +77,47 @@ describe('buildStopsGeoJSON', () => {
 		const collection = buildStopsGeoJSON(['njt_bus'], () => undefined);
 		expect(collection.features).toEqual([]);
 	});
+
+	it('defaults missing mta_bus directions to unknown without setting njt_bus directions', () => {
+		const mixed = new Map<Source, CatalogData>([
+			[
+				'mta_bus',
+				catalog({
+					source: 'mta_bus',
+					stops: [
+						{
+							id: 'mta-1',
+							name: 'No Direction Bus Stop',
+							lon: -73.99,
+							lat: 40.76,
+							nearby_stops: [],
+							routes: []
+						}
+					]
+				})
+			],
+			[
+				'njt_bus',
+				catalog({
+					source: 'njt_bus',
+					stops: [
+						{
+							id: 'njt-1',
+							name: 'NJT Stop',
+							lon: -74.05,
+							lat: 40.73,
+							nearby_stops: [],
+							routes: []
+						}
+					]
+				})
+			]
+		]);
+
+		const collection = buildStopsGeoJSON(['mta_bus', 'njt_bus'], (s) => mixed.get(s));
+		const mtaStop = collection.features.find((f) => f.properties?.id === 'mta-1')!;
+		const njtStop = collection.features.find((f) => f.properties?.id === 'njt-1')!;
+		expect(mtaStop.properties.direction).toBe('unknown');
+		expect('direction' in njtStop.properties).toBe(false);
+	});
 });

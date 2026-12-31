@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::Arc,
 };
 
 use anyhow::{Context, ensure};
@@ -757,10 +757,69 @@ impl OptDictRleColumn {
 }
 
 #[derive(Serialize, Deserialize)]
+enum OptF32Column {
+    None,
+    All(#[serde(with = "serde_bytes")] Vec<u8>),
+    Sparse {
+        #[serde(with = "serde_bytes")]
+        present: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        values: Vec<u8>,
+    },
+}
+
+impl OptF32Column {
+    fn encode(values: impl Iterator<Item = Option<f32>>, count: usize) -> Self {
+        let mut dense = Vec::new();
+        let mut present = vec![0u8; count.div_ceil(8)];
+        for (idx, value) in values.enumerate() {
+            if let Some(value) = value {
+                present[idx / 8] |= 1u8 << (idx % 8);
+                dense.push(value);
+            }
+        }
+        if dense.is_empty() {
+            Self::None
+        } else if dense.len() == count {
+            Self::All(encode_f32_planes(&dense))
+        } else {
+            Self::Sparse {
+                present,
+                values: encode_f32_planes(&dense),
+            }
+        }
+    }
+
+    fn decode(self, count: usize) -> anyhow::Result<Vec<Option<f32>>> {
+        match self {
+            Self::None => Ok(vec![None; count]),
+            Self::All(bytes) => Ok(decode_f32_planes(&bytes, count)?
+                .into_iter()
+                .map(Some)
+                .collect()),
+            Self::Sparse { present, values } => {
+                let present_count = validate_sparse_mask(&present, count)?;
+                let decoded = decode_f32_planes(&values, present_count)?;
+                let mut out = Vec::with_capacity(count);
+                let mut dense_idx = 0usize;
+                for idx in 0..count {
+                    if (present[idx / 8] >> (idx % 8)) & 1 == 1 {
+                        out.push(Some(decoded[dense_idx]));
+                        dense_idx += 1;
+                    } else {
+                        out.push(None);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct MtaBusPagePayload {
     deviation: RleColumn<Option<i32>>,
-    #[serde(with = "serde_bytes")]
-    bearing: Vec<u8>,
+    bearing: OptF32Column,
     passengers: RleColumn<Option<i32>>,
     capacity: RleColumn<Option<i32>>,
     status: OptDictRleColumn,
@@ -771,10 +830,12 @@ impl SamplePageCodec for MtaBus {
     type PagePayload = MtaBusPagePayload;
 
     fn encode_payload(entries: &[&TailEntry<Self>]) -> Self::PagePayload {
-        let bearings: Vec<f32> = entries.iter().map(|entry| entry.data.bearing).collect();
         MtaBusPagePayload {
             deviation: RleColumn::encode(entries.iter().map(|entry| entry.data.deviation)),
-            bearing: encode_f32_planes(&bearings),
+            bearing: OptF32Column::encode(
+                entries.iter().map(|entry| entry.data.bearing),
+                entries.len(),
+            ),
             passengers: RleColumn::encode(entries.iter().map(|entry| entry.data.passengers)),
             capacity: RleColumn::encode(entries.iter().map(|entry| entry.data.capacity)),
             status: OptDictRleColumn::encode(
@@ -791,7 +852,7 @@ impl SamplePageCodec for MtaBus {
         count: usize,
     ) -> anyhow::Result<Vec<Self::Sample>> {
         let deviations = payload.deviation.decode(count)?;
-        let bearings = decode_f32_planes(&payload.bearing, count)?;
+        let bearings = payload.bearing.decode(count)?;
         let passengers = payload.passengers.decode(count)?;
         let capacities = payload.capacity.decode(count)?;
         let statuses = payload.status.decode(count)?;
@@ -1001,7 +1062,7 @@ fn decode_timestamps(
 pub struct SampleStore {
     blocks: BlockStore,
     nodes: Cache<RecordRef, Arc<Node>>,
-    roots: Arc<Mutex<HashMap<usize, Weak<SampleRoot>>>>,
+    roots: crate::storage::pins::PinRegistry<SampleRoot>,
 }
 
 impl SampleStore {
@@ -1023,7 +1084,7 @@ impl SampleStore {
                     }
                 })
                 .build(),
-            roots: Arc::new(Mutex::new(HashMap::new())),
+            roots: crate::storage::pins::PinRegistry::new(),
         }
     }
 
@@ -1040,10 +1101,7 @@ impl SampleStore {
 
     /// Registers a sealed root so active readers protect its blocks from GC.
     pub fn track_root(&self, root: &Arc<SampleRoot>) {
-        self.roots
-            .lock()
-            .expect("sample root registry lock")
-            .insert(Arc::as_ptr(root) as usize, Arc::downgrade(root));
+        self.roots.register(root);
     }
 
     /// Registers any sealed root attached to `series`.
@@ -1073,12 +1131,7 @@ impl SampleStore {
 
     /// Collects all block IDs pinned by currently active readers.
     pub fn live_pinned_blocks(&self, live: &mut HashSet<ContentId>) -> anyhow::Result<()> {
-        let roots: Vec<_> = {
-            let mut registry = self.roots.lock().expect("sample root registry lock");
-            let roots = registry.values().filter_map(Weak::upgrade).collect();
-            registry.retain(|_, root| root.strong_count() > 0);
-            roots
-        };
+        let roots = self.roots.live();
         let mut visited = HashSet::new();
         for root in roots {
             self.trace(&root, live, &mut visited)?;

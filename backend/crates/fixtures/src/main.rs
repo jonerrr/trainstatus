@@ -330,9 +330,7 @@ fn parse_root(args: Vec<String>) -> Result<PathBuf> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--root" | "--output" => {
-                root = PathBuf::from(args.next().context("--root requires a value")?)
-            }
+            "--root" => root = PathBuf::from(args.next().context("--root requires a value")?),
             other => anyhow::bail!("unrecognized argument: {other}"),
         }
     }

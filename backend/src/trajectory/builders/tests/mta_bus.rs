@@ -5,10 +5,7 @@ use super::super::super::{
 };
 use super::*;
 use crate::network::types::stop::{CompassDirection, MtaBusStopData};
-use crate::operations::types::{
-    position::{MtaBusPositionData, PositionData, VehicleObservation},
-    trip::{BusStopTimeData, StopTimeData},
-};
+use crate::operations::types::position::{MtaBusPositionData, PositionData, VehicleObservation};
 use geo::LineString;
 
 fn make_stop(stop_id: &str, arrival_unix: f64, stop_distance_m: f64) -> TrajectoryStop {
@@ -17,7 +14,7 @@ fn make_stop(stop_id: &str, arrival_unix: f64, stop_distance_m: f64) -> Trajecto
         arrival_unix,
         departure_unix: arrival_unix, // same in the feed
         stop_distance_m,
-        stop_time_data: StopTimeData::MtaBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
         stop_data: StopData::MtaBus(MtaBusStopData {
             bearing: None,
             is_boardable: true,
@@ -93,7 +90,7 @@ fn make_position(stop_id: &str, lon: f64, lat: f64) -> VehicleObservation {
         stop_id: Some(stop_id.to_string()),
         updated_at: jiff::Timestamp::now(),
         data: PositionData::MtaBus(MtaBusPositionData {
-            bearing: 0.0,
+            bearing: Some(0.0),
             passengers: None,
             capacity: None,
             status: None,

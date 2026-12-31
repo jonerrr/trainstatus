@@ -36,31 +36,40 @@ pub enum UpdateRequest {
     RefreshForCapture { respond_to: ResponseSender },
 }
 
+type WorkerList = Vec<(Source, tokio::task::JoinHandle<()>)>;
+
 /// The controller injected into Realtime/API state
 #[derive(Clone)]
 pub struct NetworkController {
     senders: Arc<HashMap<Source, mpsc::Sender<UpdateRequest>>>,
     network_index: NetworkIndex,
-    workers: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    workers: Arc<std::sync::Mutex<WorkerList>>,
 }
 
 impl NetworkController {
     pub fn shutdown(&self) {
         let workers = self.workers.lock().unwrap();
-        for worker in workers.iter() {
+        for (_, worker) in workers.iter() {
             worker.abort();
         }
+    }
+
+    pub fn exited_worker(&self) -> Option<Source> {
+        let workers = self.workers.lock().unwrap();
+        workers
+            .iter()
+            .find_map(|(source, worker)| worker.is_finished().then_some(*source))
     }
 
     pub async fn join(&self, timeout: std::time::Duration) {
         let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
         let join = async {
-            for worker in &mut workers {
+            for (_, worker) in &mut workers {
                 let _ = worker.await;
             }
         };
         if tokio::time::timeout(timeout, join).await.is_err() {
-            for worker in &workers {
+            for (_, worker) in &workers {
                 worker.abort();
             }
         }
@@ -155,9 +164,12 @@ pub async fn run_with_collectors(
         let capture = capture.clone();
         let stop = stop.clone();
 
-        tasks.push(tokio::spawn(async move {
-            run_source_handler(network, source, collect, rx, clock, capture, stop).await;
-        }));
+        tasks.push((
+            source,
+            tokio::spawn(async move {
+                run_source_handler(network, source, collect, rx, clock, capture, stop).await;
+            }),
+        ));
     }
 
     NetworkController {

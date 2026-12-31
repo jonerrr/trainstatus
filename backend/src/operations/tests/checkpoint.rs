@@ -18,10 +18,7 @@ use crate::{
             position::{
                 MtaSubwayPositionData, MtaSubwaySampleData, PositionData, VehicleObservation,
             },
-            trip::{
-                MtaSubwayStopTimeData, MtaSubwayTripData, StopTimeData, StopVisit,
-                SubwayStopStatus, TripData, TripRun,
-            },
+            trip::{MtaSubwayTripData, StopVisit, SubwayStopStatus, TripData, TripRun},
         },
     },
     source::Source,
@@ -67,20 +64,14 @@ fn snapshot(context: &TempStore, label: &str, stop: &str, longitude: f64) -> (Ac
         stop_id: stop.into(),
         arrival: at + jiff::SignedDuration::from_mins(5),
         departure: at + jiff::SignedDuration::from_mins(6),
-        updated_at: at,
-        data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-            status: SubwayStopStatus::EnRoute,
-            platform_edges: vec![],
-        }),
+        platform_edges: Vec::new(),
     }];
-    active.seed_run(&ArchivedRun {
-        trip: trip.clone(),
-        visits: visits.clone(),
+    active.seed_run(&ArchivedRun::for_test(
+        trip.clone(),
+        visits.clone(),
+        vec![],
         samples,
-        shapes: vec![],
-        min_call: at + jiff::SignedDuration::from_mins(5),
-        max_call: at + jiff::SignedDuration::from_mins(6),
-    });
+    ));
     let assets = ShapeAssets::open_root(&context.root, Source::MtaSubway).unwrap();
     let revision = NetworkRevision::from_dataset(&NetworkDataset::new(Source::MtaSubway));
     let PreparedPoll { frame, .. } = prepare_poll(
@@ -117,7 +108,7 @@ fn assert_snapshot(active: &ActiveState, id: RunId, label: &str, stop: &str, lon
         panic!("expected subway state")
     };
     let retained = state.archive_run(&state.runs[&id]);
-    assert_eq!(retained.visits[0].stop_id, stop);
+    assert_eq!(retained.passenger.stop_times()[0].stop_id, stop);
     let SourceSampleSeries::MtaSubway(series) = &retained.samples else {
         panic!("expected subway samples");
     };
@@ -157,18 +148,28 @@ fn failed_checkpoint_preserves_published_data_and_watermark_until_repaired() {
         generation: 0,
         sequence: 2,
     };
-    // A non-directory generation path fails deterministically without changing the live root.
-    let fault = root.join("generations/1");
-    std::fs::write(&fault, b"blocked").unwrap();
-    assert!(write_active(&root, &mut second, second_watermark, 1, at()).is_err());
-    let LoadedCheckpoint {
-        active: loaded,
-        head,
-    } = load_active(&root, Source::MtaSubway, first.sample_store().clone()).unwrap();
-    assert_eq!(head.unwrap().watermark, first_watermark);
-    assert_snapshot(&loaded, first_id, "run-a", "101", -73.99);
-    assert!(loaded.get_trip(&second_id).is_none());
-    std::fs::remove_file(fault).unwrap();
+    // A read-only checkpoint directory fails manifest replacement without changing the live root.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+        let prev_mode = std::fs::metadata(&root).unwrap().permissions().mode();
+        let _restore = RestoreMode(root.clone(), prev_mode);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(write_active(&root, &mut second, second_watermark, 1, at()).is_err());
+        let LoadedCheckpoint {
+            active: loaded,
+            head,
+        } = load_active(&root, Source::MtaSubway, first.sample_store().clone()).unwrap();
+        assert_eq!(head.unwrap().watermark, first_watermark);
+        assert_snapshot(&loaded, first_id, "run-a", "101", -73.99);
+        assert!(loaded.get_trip(&second_id).is_none());
+    }
     write_active(&root, &mut second, second_watermark, 1, at()).unwrap();
     let LoadedCheckpoint {
         active: loaded,

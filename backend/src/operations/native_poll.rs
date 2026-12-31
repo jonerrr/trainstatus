@@ -11,8 +11,8 @@ use super::identity::RunId;
 use super::ingestor::{IngestionChanges, ProviderPollRejected};
 use super::native_state::{ActiveState, State};
 use super::native_types::{
-    FrozenVisit, MtaBus, MtaSubway, NjtBus, Observation, Run, RunGeometry, RunMetadata, RunSample,
-    ShapeBinding, SourceSpec, Visit,
+    MtaBus, MtaSubway, NjtBus, Observation, Run, RunGeometry, RunMetadata, RunSample, ShapeBinding,
+    SourceSpec, Visit,
 };
 use super::samples::{PointE7, SamplePageCodec, SampleSeal, SampleSeries};
 use super::source::{CollectedObservation, CollectedVisit};
@@ -23,6 +23,7 @@ use super::types::{
 use crate::network::assets::ShapeAssets;
 use crate::network::index::NetworkRevision;
 use crate::source::Source;
+use crate::storage::format::OPERATIONS_SCHEMA_VERSION;
 use crate::utils::clock::{Clock, trunc_micros};
 use geo::{Distance, Euclidean};
 use jiff::Timestamp;
@@ -37,6 +38,7 @@ pub enum DeltaPayload {
 /// Only accepted mutations, baseline references and the commit clock are durable.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AcceptedPoll {
+    pub schema_version: u32,
     pub source: Source,
     #[serde(with = "jiff::fmt::serde::timestamp::microsecond::required")]
     pub committed_at: Timestamp,
@@ -62,7 +64,7 @@ struct Baseline<S: SourceSpec> {
 impl<S: SourceSpec> Baseline<S> {
     fn from_archive(archived: &ArchivedRun) -> Result<Self> {
         Ok(Self {
-            run: Run::from_archived(archived)?,
+            run: S::run_from_passenger(&archived.passenger)?,
             samples: S::series_from_edge(archived.samples.clone())?,
         })
     }
@@ -70,23 +72,21 @@ impl<S: SourceSpec> Baseline<S> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound(
-    serialize = "S::Trip: Serialize, S::Visit: Serialize",
-    deserialize = "S::Trip: DeserializeOwned, S::Visit: DeserializeOwned"
+    serialize = "S::Trip: Serialize",
+    deserialize = "S::Trip: DeserializeOwned"
 ))]
 pub struct RunDelta<S: SourceSpec> {
     pub id: RunId,
     pub metadata: Option<RunMetadata<S>>,
-    pub visits: Vec<Visit<S>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub frozen_visits: Vec<FrozenVisit>,
+    pub visits: Vec<Visit>,
     pub geometry: Option<RunGeometry>,
 }
 
 /// Baselines are transient; the journal carries exact archive references instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound(
-    serialize = "S::Trip: Serialize, S::Visit: Serialize, S::Position: Serialize, S::Sample: Serialize",
-    deserialize = "S::Trip: DeserializeOwned, S::Visit: DeserializeOwned, S::Position: DeserializeOwned, S::Sample: DeserializeOwned"
+    serialize = "S::Trip: Serialize, S::Position: Serialize, S::Sample: Serialize",
+    deserialize = "S::Trip: DeserializeOwned, S::Position: DeserializeOwned, S::Sample: DeserializeOwned"
 ))]
 pub struct Delta<S: SourceSpec> {
     #[serde(skip)]
@@ -102,7 +102,9 @@ impl<S: SourceSpec> Delta<S> {
         for shadow in archived {
             let baseline = Baseline::from_archive(shadow)?;
             ensure!(
-                self.shadows.insert(shadow.trip.id, baseline).is_none(),
+                self.shadows
+                    .insert(shadow.passenger.id(), baseline)
+                    .is_none(),
                 "duplicate shadow run"
             );
         }
@@ -133,13 +135,6 @@ impl<S: SourceSpec> Delta<S> {
                     .all(|visit| sequences.insert(visit.stop_sequence)),
                 "duplicate visit delta"
             );
-            ensure!(
-                change
-                    .frozen_visits
-                    .iter()
-                    .all(|frozen| sequences.insert(frozen.stop_sequence)),
-                "duplicate or conflicting frozen visit sequence"
-            );
         }
         let mut vehicles = HashSet::new();
         ensure!(
@@ -161,10 +156,6 @@ impl<S: SourceSpec> Delta<S> {
             ensure!(
                 exists || (change.metadata.is_some() && change.geometry.is_some()),
                 "new run delta lacks metadata or geometry"
-            );
-            ensure!(
-                exists || change.frozen_visits.is_empty(),
-                "new run delta cannot contain frozen visits"
             );
         }
         Ok(())
@@ -195,14 +186,9 @@ impl<S: SourceSpec> Delta<S> {
             if let Some(geometry) = change.geometry {
                 run.geometry = geometry;
             }
-            if !change.visits.is_empty() || !change.frozen_visits.is_empty() {
+            if !change.visits.is_empty() {
                 for visit in change.visits {
                     run.visits.insert(visit.stop_sequence, visit);
-                }
-                for frozen in change.frozen_visits {
-                    if let Some(visit) = run.visits.get_mut(&frozen.stop_sequence) {
-                        visit.last_seen_at = Some(frozen.last_seen_at);
-                    }
                 }
                 run.refresh_bounds();
             }
@@ -229,6 +215,11 @@ pub fn apply_accepted(
     frame: AcceptedPoll,
     baselines: &[ArchivedRun],
 ) -> Result<()> {
+    ensure!(
+        frame.schema_version == OPERATIONS_SCHEMA_VERSION,
+        "unsupported operations journal schema version {} (expected {OPERATIONS_SCHEMA_VERSION})",
+        frame.schema_version
+    );
     ensure!(
         state.source() == frame.source,
         "accepted poll source mismatch"
@@ -297,7 +288,7 @@ fn prepare<S: SamplePageCodec>(
             continue;
         }
         let (reference, shadow) = &reopened[&id];
-        ensure!(shadow.trip.id == id, "shadow run id mismatch");
+        ensure!(shadow.passenger.id() == id, "shadow run id mismatch");
         delta.shadows.insert(id, Baseline::from_archive(shadow)?);
         baselines.push(reference.clone());
     }
@@ -333,7 +324,6 @@ fn prepare<S: SamplePageCodec>(
             visit.stop_id = visit.stop_id.to_uppercase();
             visit.arrival = trunc_micros(visit.arrival);
             visit.departure = trunc_micros(visit.departure);
-            visit.updated_at = trunc_micros(visit.updated_at);
             match seen.entry((trip.id, visit.stop_sequence)) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     if stops[*entry.get()] != visit {
@@ -497,38 +487,19 @@ fn prepare<S: SamplePageCodec>(
             changes.trips += 1;
         }
         let geometry_changed = prior.is_none_or(|run| run.geometry != candidate.geometry);
-        let mut present_sequences = HashSet::new();
         let mut changed_visits = Vec::new();
         for stop in stops_by_run.get(&id).into_iter().flatten() {
-            let visit = Visit::<S>::from_edge((*stop).clone(), id, candidate.metadata.updated_at)?;
-            present_sequences.insert(visit.stop_sequence);
+            let visit = Visit::from_edge((*stop).clone(), id)?;
             if prior.and_then(|run| run.visits.get(&visit.stop_sequence)) != Some(&visit) {
                 changes.stop_times += 1;
                 changed_visits.push(visit);
             }
         }
-        let mut frozen_visits = Vec::new();
-        if let Some(prior) = prior {
-            for (&sequence, old_visit) in &prior.visits {
-                if !present_sequences.contains(&sequence) && old_visit.last_seen_at.is_none() {
-                    frozen_visits.push(FrozenVisit {
-                        stop_sequence: sequence,
-                        last_seen_at: prior.metadata.updated_at,
-                    });
-                }
-            }
-            frozen_visits.sort_unstable_by_key(|visit| visit.stop_sequence);
-        }
-        if metadata_changed
-            || !changed_visits.is_empty()
-            || !frozen_visits.is_empty()
-            || geometry_changed
-        {
+        if metadata_changed || !changed_visits.is_empty() || geometry_changed {
             delta.runs.push(RunDelta {
                 id,
                 metadata: metadata_changed.then_some(candidate.metadata),
                 visits: changed_visits,
-                frozen_visits,
                 geometry: geometry_changed.then_some(candidate.geometry),
             });
         }
@@ -542,6 +513,7 @@ fn prepare<S: SamplePageCodec>(
         stop_times: stops,
         positions: live_positions,
         frame: AcceptedPoll {
+            schema_version: OPERATIONS_SCHEMA_VERSION,
             source: S::SOURCE,
             committed_at: trunc_micros(clock.now()),
             baselines,

@@ -1,7 +1,8 @@
+use super::OccupancyStatus;
 use crate::operations::{
     history::ObservationSample,
     identity::{RunId, partition_key},
-    types::position::{OccupancyStatus, SampleData},
+    types::position::SampleData,
 };
 use crate::source::Source;
 use jiff::civil::Date;
@@ -121,7 +122,7 @@ impl RunSamples {
             match sample.data {
                 SampleData::MtaBus(data) => {
                     deviation.push(data.deviation);
-                    bearing.push(Some(super::round_e1_f32(data.bearing)));
+                    bearing.push(data.bearing.map(super::round_e1_f32));
                     passengers.push(data.passengers);
                     capacity.push(data.capacity);
                     occupancy_status.push(None);
@@ -135,8 +136,9 @@ impl RunSamples {
                     passengers.push(None);
                     capacity.push(None);
                     occupancy_status.push(
-                        (data.occupancy_status != OccupancyStatus::NoDataAvailable)
-                            .then_some(data.occupancy_status),
+                        (data.occupancy_status
+                            != crate::operations::types::position::OccupancyStatus::NoDataAvailable)
+                            .then_some(data.occupancy_status.into()),
                     );
                     assigned.push(None);
                     status.push(None);

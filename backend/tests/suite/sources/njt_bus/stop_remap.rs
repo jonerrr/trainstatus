@@ -5,7 +5,7 @@ use backend::{
     operations::identity::RunId,
     operations::types::{
         position::{NjtBusPositionData, OccupancyStatus, PositionData, VehicleObservation},
-        trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
+        trip::{NjtBusData, StopVisit, TripData, TripRun},
     },
     source::Source,
 };
@@ -38,8 +38,7 @@ fn stop_time(stop_id: &str, trip_id: RunId) -> StopVisit {
         stop_id: stop_id.into(),
         arrival: now,
         departure: now,
-        updated_at: now,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     }
 }
 

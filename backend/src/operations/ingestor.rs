@@ -78,12 +78,23 @@ impl OperationsIngestor {
         self.owner.run_archive_maintenance()
     }
 
+    pub fn run_archive_maintenance_until(
+        &self,
+        should_stop: impl Fn() -> bool,
+    ) -> anyhow::Result<usize> {
+        self.owner.run_archive_maintenance_until(should_stop)
+    }
+
     pub fn history(&self) -> super::history::History {
         super::history::History::from_owner(self.owner.clone())
     }
 
     pub fn unhealthy_flags(&self) -> Arc<[std::sync::atomic::AtomicBool; Source::ALL.len()]> {
         self.owner.unhealthy_flags()
+    }
+
+    pub fn fenced_flags(&self) -> Arc<[std::sync::atomic::AtomicBool; Source::ALL.len()]> {
+        self.owner.fenced_flags()
     }
 
     pub async fn ingest(&self, snapshot: CollectedSnapshot) -> anyhow::Result<Arc<SourceSnapshot>> {

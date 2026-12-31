@@ -61,7 +61,7 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 
    The geo workflows publish these format tags when geo build inputs change on `master`. The demo's image volumes use local images only. The old Martin-era `:latest` images lack the PMTiles archive and generated glyphs.
 
-5. Launch with `mise demo`. For an existing demo, stop and remove the old pod with `mise containers:down demo` first. That keeps its data volume.
+5. Pull or build the backend and frontend images (`mise build`) since `demo.pod.yml` uses `imagePullPolicy: Never`, then launch with `mise demo`. For an existing demo, stop and remove the old pod with `mise containers:down demo` first. That keeps its data volume.
 
 ### Local Development Setup
 

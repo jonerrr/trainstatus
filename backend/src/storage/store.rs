@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use super::format::LOCK_FILE_NAME;
+use super::format::{LOCK_FILE_NAME, TEMP_FILE_SUFFIX};
 use super::sync::create_dir_durable;
 
 /// Process-wide storage root. Holds an exclusive lock for the root directory lifetime.
@@ -70,7 +70,7 @@ fn cleanup_abandoned_publications(root: &Path) -> anyhow::Result<()> {
     for owner in ["network", "operations", "alerts", "trajectory", "native"] {
         let path = root.join(owner);
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_dir() => sweep_directory(root, &path)?,
+            Ok(metadata) if metadata.file_type().is_dir() => sweep_directory(&path)?,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
@@ -79,7 +79,7 @@ fn cleanup_abandoned_publications(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sweep_directory(root: &Path, directory: &Path) -> anyhow::Result<()> {
+fn sweep_directory(directory: &Path) -> anyhow::Result<()> {
     let mut removed = false;
     let result = (|| -> anyhow::Result<()> {
         for entry in fs::read_dir(directory)
@@ -89,12 +89,8 @@ fn sweep_directory(root: &Path, directory: &Path) -> anyhow::Result<()> {
             let kind = entry.file_type()?;
             let path = entry.path();
             if kind.is_dir() {
-                sweep_directory(root, &path)?;
-            } else if kind.is_file()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| recognized_temporary(root, directory, name))
+                sweep_directory(&path)?;
+            } else if kind.is_file() && entry.file_name().to_str().is_some_and(recognized_temporary)
             {
                 fs::remove_file(&path)
                     .with_context(|| format!("remove abandoned publication {}", path.display()))?;
@@ -111,90 +107,27 @@ fn sweep_directory(root: &Path, directory: &Path) -> anyhow::Result<()> {
     result
 }
 
-fn recognized_temporary(root: &Path, directory: &Path, name: &str) -> bool {
-    let Some(stem) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".part")) else {
+fn recognized_temporary(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(TEMP_FILE_SUFFIX))
+    else {
         return false;
     };
     let Some((target, unique)) = stem.rsplit_once('.') else {
         return false;
     };
+    if target.is_empty() {
+        return false;
+    }
     let Some((pid, sequence)) = unique.split_once('-') else {
         return false;
     };
-    if !decimal(pid) || !decimal(sequence) {
-        return false;
-    }
-    let Ok(relative) = directory.strip_prefix(root) else {
-        return false;
-    };
-    let mut parts = [""; 5];
-    let mut len = 0;
-    for part in relative.iter() {
-        let Some(part) = part.to_str() else {
-            return false;
-        };
-        if len == parts.len() {
-            return false;
-        }
-        parts[len] = part;
-        len += 1;
-    }
-    match &parts[..len] {
-        ["operations", source, "blocks"] if source_name(source) => {
-            target.strip_suffix(".trsb").is_some_and(hex_digest)
-        }
-        ["alerts", source] if source_name(source) => target == "manifest.trst",
-        ["alerts", source, "blocks"] if source_name(source) => {
-            target.strip_suffix(".trsb").is_some_and(hex_digest)
-        }
-        ["trajectory", source] if source_name(source) => hex_digest(target),
-        ["operations", source] if source_name(source) => target == "journal",
-        ["operations", source, "checkpoint" | "archive"] if source_name(source) => {
-            target == "manifest.trst"
-        }
-        [
-            "operations",
-            source,
-            "checkpoint",
-            "generations",
-            generation,
-        ] if source_name(source) && decimal(generation) => target == "global.trst",
-        ["network"] => target == "current.trst",
-        ["network", "shapes", source] | ["native", source, "shapes"] if source_name(source) => {
-            target == "index.trst" || target.strip_suffix(".trsb").is_some_and(hex_digest)
-        }
-        ["native", source, date] if source_name(source) && iso_date(date) => {
-            target == "manifest.trst"
-        }
-        ["native", source, date, "blocks"] if source_name(source) && iso_date(date) => {
-            target.strip_suffix(".trsb").is_some_and(hex_digest)
-        }
-        ["network", "blobs"] => target.strip_suffix(".trst").is_some_and(hex_digest),
-        ["network", "publications", _] => target == "publication.trst",
-        ["network", "publications", _, "sources", source] if source_name(source) => {
-            target == "manifest.trst"
-        }
-        _ => false,
-    }
+    decimal(pid) && decimal(sequence)
 }
 
 fn decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn source_name(value: &str) -> bool {
-    value.parse::<crate::source::Source>().is_ok()
-}
-
-fn iso_date(value: &str) -> bool {
-    value.len() == 10 && value.parse::<jiff::civil::Date>().is_ok()
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {

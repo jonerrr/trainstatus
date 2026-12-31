@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gtfs_structures::Exception;
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 
-use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
+use super::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
 
 pub fn expand_gtfs(
     gtfs: &gtfs_structures::Gtfs,

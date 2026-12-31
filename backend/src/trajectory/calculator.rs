@@ -6,15 +6,6 @@ use super::continuity;
 use super::geometry::{ShapeGeometry, parse_color};
 use super::types::{ComputedTrajectory, Trajectory, TrajectoryConfig, TripSnapshot};
 
-#[derive(Default, Clone, Copy)]
-pub struct TrajectoryCalculator;
-
-impl TrajectoryCalculator {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 pub fn compute_trajectory(
     source: Source,
     trip: &TripSnapshot,

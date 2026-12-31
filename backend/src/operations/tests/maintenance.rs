@@ -86,17 +86,36 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
         }],
     };
     owner.commit(poll(OccupancyStatus::Empty)).unwrap();
-    let (obstruction, before) = owner.with_writer(source, |writer, _hot| {
-        let meta: checkpoint::SourceCheckpointMeta =
-            read(&writer.checkpoint_dir.join(checkpoint::MANIFEST_NAME)).unwrap();
-        let obstruction = writer
-            .checkpoint_dir
-            .join("generations")
-            .join((meta.generation + 1).to_string());
-        std::fs::write(&obstruction, b"obstruct next checkpoint directory").unwrap();
+    let (checkpoint_dir, prev_mode, before) = owner.with_writer(source, |writer, _hot| {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let prev_mode = std::fs::metadata(&writer.checkpoint_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(
+            &writer.checkpoint_dir,
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
         writer.maintenance_blocked = true;
-        (obstruction, writer.journal.next_record_id())
+        (
+            writer.checkpoint_dir.clone(),
+            prev_mode,
+            writer.journal.next_record_id(),
+        )
     });
+    struct RestoreMode(std::path::PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+    }
+    let restore = RestoreMode(checkpoint_dir, prev_mode);
     let failure = owner
         .commit(poll(OccupancyStatus::Full))
         .err()
@@ -106,6 +125,8 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
             .downcast_ref::<OperationsMaintenancePending>()
             .is_some()
     );
+    assert!(owner.unhealthy_flags()[source.index()].load(Ordering::Acquire));
+    assert!(!owner.fenced_flags()[source.index()].load(Ordering::Acquire));
     owner.with_writer(source, move |writer, hot| {
         assert_eq!(writer.journal.next_record_id(), before);
         assert_eq!(
@@ -122,7 +143,7 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
             })
         );
     });
-    std::fs::remove_file(obstruction).unwrap();
+    drop(restore);
     let accepted = owner.commit(poll(OccupancyStatus::Full)).unwrap();
     assert_eq!(
         accepted.positions[0].data,
@@ -156,6 +177,44 @@ fn blocked_source_resumes_only_after_checkpoint_storage_is_repaired() {
     });
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn panicked_writer_fences_only_its_source() {
+    let data = crate::operations::tests::support::TempStore::new();
+    let owner = OperationsOwner::open(
+        Storage::open(&data.root).unwrap(),
+        NetworkIndex::new(),
+        Clock::System,
+        None,
+        None,
+    )
+    .unwrap();
+    let source = Source::NjtBus;
+    owner
+        .dispatch(
+            source,
+            WriterRequest::Inspect(Box::new(|_, _| panic!("writer panicked"))),
+        )
+        .unwrap();
+    let worker = owner.sources[source.index()]
+        .worker
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(worker.join().is_err());
+    for other in Source::ALL {
+        let expected = other == source;
+        assert_eq!(
+            owner.fenced_flags()[other.index()].load(Ordering::Acquire),
+            expected
+        );
+        assert_eq!(
+            owner.unhealthy_flags()[other.index()].load(Ordering::Acquire),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -199,17 +258,19 @@ fn poisoned_journal_fails_fast_without_writing_new_blocks() {
         })
         .unwrap();
     let blocks_dir = data.root.join("operations/njt_bus/blocks");
-    let before_blocks: HashSet<_> = std::fs::read_dir(&blocks_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
     // Poison the journal by replacing its path with a directory before a reset or append.
+    // Snapshot blocks inside the writer after any post-ack checkpoint has finished.
     let journal_path = data.root.join("operations/njt_bus/journal");
-    owner.with_writer(source, move |writer, _| {
+    let blocks_snapshot_dir = blocks_dir.clone();
+    let before_blocks: HashSet<_> = owner.with_writer(source, move |writer, _| {
         std::fs::remove_file(&journal_path).unwrap();
         std::fs::create_dir(&journal_path).unwrap();
         assert!(writer.journal.reset().is_err());
         assert!(writer.journal.is_poisoned());
+        std::fs::read_dir(&blocks_snapshot_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
     });
     let positions: Vec<_> = (0..crate::operations::samples::PAGE_SAMPLES)
         .map(|i| VehicleObservation {
@@ -237,6 +298,7 @@ fn poisoned_journal_fails_fast_without_writing_new_blocks() {
         .err()
         .expect("poisoned journal must reject commit");
     assert!(err.is::<crate::storage::journal::JournalPoisoned>());
+    assert!(owner.fenced_flags()[source.index()].load(Ordering::Acquire));
     let after_blocks: HashSet<_> = std::fs::read_dir(&blocks_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -332,16 +394,31 @@ async fn reopen_recovers_after_archive_retirement_and_failed_checkpoint_with_ove
     // while write_checkpoint fails.
     let t_retire = t0 + jiff::SignedDuration::from_hours(3);
     *clock_time.lock().unwrap() = t_retire;
-    let obstruction = owner.with_writer(source, |writer, _| {
-        let meta: checkpoint::SourceCheckpointMeta =
-            read(&writer.checkpoint_dir.join(checkpoint::MANIFEST_NAME)).unwrap();
-        let obstruction = writer
-            .checkpoint_dir
-            .join("generations")
-            .join((meta.generation + 1).to_string());
-        std::fs::write(&obstruction, b"block checkpoint").unwrap();
-        obstruction
+    let (checkpoint_dir, prev_mode) = owner.with_writer(source, |writer, _| {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let prev_mode = std::fs::metadata(&writer.checkpoint_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(
+            &writer.checkpoint_dir,
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        (writer.checkpoint_dir.clone(), prev_mode)
     });
+    struct RestoreMode(std::path::PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+    }
+    let restore = RestoreMode(checkpoint_dir, prev_mode);
     owner
         .commit(CollectedSnapshot {
             source,
@@ -357,7 +434,7 @@ async fn reopen_recovers_after_archive_retirement_and_failed_checkpoint_with_ove
         // Suppress automatic checkpoint on the next poll so the 60 reopened samples stay in WAL.
         writer.last_checkpoint_at = Some(t_retire);
     });
-    std::fs::remove_file(obstruction).unwrap();
+    drop(restore);
 
     // Poll 3 reopens the run from archive (empty hot tail) and appends 60 more samples (< 256).
     owner

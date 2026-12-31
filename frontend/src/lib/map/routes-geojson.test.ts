@@ -103,4 +103,22 @@ describe('buildActiveRouteShapesGeoJSON', () => {
 		const third = memoize(new Map([['mta_subway', changedTable]]), () => subway);
 		expect(third).not.toBe(first);
 	});
+
+	it('omits empty route colors so MapLibre coalesce falls back cleanly', () => {
+		const noColor = catalog({
+			source: 'mta_subway',
+			routes: [
+				{
+					id: 'Z',
+					short_name: 'Z',
+					long_name: 'No Color Line',
+					color: '',
+					text_color: '#FFFFFF'
+				}
+			]
+		});
+		const table = trajectoryTableFixture(200, { routeId: 'Z', shapeKey: 's1' });
+		const result = createRouteShapesMemo()(new Map([['mta_subway', table]]), () => noColor);
+		expect('color' in result.features[0].properties).toBe(false);
+	});
 });

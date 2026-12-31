@@ -14,13 +14,13 @@ use crate::network::{
     },
 };
 use crate::operations::{
-    cold::{ArchiveConfig, native_day_dir, native_shapes_dir},
+    cold::{ArchiveConfig, native_day_dir},
     identity::{RunId, RunRef, service_date},
     owner::OperationsOwner,
     source::CollectedSnapshot,
     types::{
         position::{NjtBusPositionData, PositionData, VehicleObservation},
-        trip::{BusStopTimeData, NjtBusData, StopTimeData, StopVisit, TripData, TripRun},
+        trip::{NjtBusData, StopVisit, TripData, TripRun},
     },
 };
 use crate::source::Source;
@@ -60,8 +60,7 @@ fn make_snapshot(
     let mut shape_ids = Vec::new();
     if with_shape {
         let geom = Geom::from(geo::LineString::from(vec![(-74.0, 40.7), (-73.99, 40.71)]));
-        let asset_id =
-            ContentId::hash(&crate::storage::codec::encode_to_file_bytes(&geom).unwrap());
+        let asset_id = crate::storage::codec::record_digest(&geom).unwrap();
         dataset.shapes.push(Shape {
             id: "SHP1".into(),
             source,
@@ -91,8 +90,7 @@ fn make_snapshot(
         stop_id: "S1".into(),
         arrival: at,
         departure: at + SignedDuration::from_mins(10),
-        updated_at,
-        data: StopTimeData::NjtBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     };
     let obs = VehicleObservation {
         vehicle_id: format!("bus-{label}"),
@@ -195,11 +193,13 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
         .unwrap()
         .get(shape_id)
         .unwrap();
-    std::fs::remove_dir_all(data.root.join("network/shapes").join(source.as_str())).unwrap();
-    let assets = ShapeAssets::open(&storage, source)
-        .unwrap()
-        .with_fallback(ShapeAssets::open_dir(&native_shapes_dir(&cold.root, source)).unwrap());
-    assert_eq!(assets.get(shape_id).unwrap(), expected);
+    assert_eq!(
+        ShapeAssets::open(&storage, source)
+            .unwrap()
+            .get(shape_id)
+            .unwrap(),
+        expected
+    );
 
     drop(owner);
     drop(storage);
@@ -413,6 +413,133 @@ fn midnight_window_reads_both_sides_of_handoff() {
 }
 
 #[test]
+fn reopen_refuses_an_archive_root_without_the_sealed_history() {
+    let data = crate::operations::tests::support::TempStore::new();
+    let cold = crate::operations::tests::support::TempStore::new();
+    let unmounted = crate::operations::tests::support::TempStore::new();
+    let source = Source::NjtBus;
+    let d0 = "2026-06-01T16:00:00Z".parse::<Timestamp>().unwrap();
+    let clock = Arc::new(Mutex::new(d0));
+    let open = |root: &std::path::Path| {
+        OperationsOwner::open(
+            Storage::open(&data.root).unwrap(),
+            NetworkIndex::new(),
+            Clock::Recorded(clock.clone()),
+            None,
+            Some(archive_config(root.to_path_buf(), 4)),
+        )
+    };
+    let owner = open(&cold.root).unwrap();
+    let (snap, id, _) = make_snapshot("sealed", d0, d0, -74.0, false);
+    owner.commit(snap).unwrap();
+    *clock.lock().unwrap() = d0 + SignedDuration::from_hours(120);
+    owner.commit(empty_snapshot(source)).unwrap();
+    assert_eq!(owner.run_archive_maintenance().unwrap(), 1);
+    drop(owner);
+
+    let entries = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries(&unmounted.root);
+    let error = open(&unmounted.root)
+        .err()
+        .expect("an empty archive root must not be accepted");
+    assert!(format!("{error:#}").contains("missing cold archive for njt_bus 2026-06-01"));
+    assert_eq!(entries(&unmounted.root), before);
+
+    let reopened = open(&cold.root).unwrap();
+    let service = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(reopened.load_service(source, d0, None))
+        .unwrap();
+    assert_eq!(service.trips[0].id, id);
+}
+
+#[test]
+fn failed_garbage_collection_blocks_neither_startup_nor_ingestion() {
+    let data = crate::operations::tests::support::TempStore::new();
+    let source = Source::NjtBus;
+    let d0 = "2026-06-01T16:00:00Z".parse::<Timestamp>().unwrap();
+    let clock = Arc::new(Mutex::new(d0));
+    let open = || {
+        OperationsOwner::open(
+            Storage::open(&data.root).unwrap(),
+            NetworkIndex::new(),
+            Clock::Recorded(clock.clone()),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let owner = open();
+    let (snap, _, _) = make_snapshot("old", d0, d0, -74.0, false);
+    owner.commit(snap).unwrap();
+    let later = d0 + SignedDuration::from_hours(48);
+    *clock.lock().unwrap() = later;
+    owner.commit(empty_snapshot(source)).unwrap();
+    // Leaves a frame to replay, so reopening checkpoints and collects.
+    owner.commit(empty_snapshot(source)).unwrap();
+    let replayed = owner.with_writer(source, |writer, _| {
+        assert_eq!(writer.frames_since_checkpoint, 1);
+        writer.journal.next_record_id().generation
+    });
+    drop(owner);
+
+    let meta: crate::operations::checkpoint::SourceCheckpointMeta = crate::storage::codec::read(
+        &data
+            .root
+            .join("operations/njt_bus/checkpoint/manifest.trst"),
+    )
+    .unwrap();
+    let keep: std::collections::HashSet<_> = std::iter::once(meta.positions.block)
+        .chain(meta.runs.iter().map(|run| run.passenger.location.block))
+        .collect();
+    let blocks = data.root.join("operations/njt_bus/blocks");
+    let mut damaged = Vec::new();
+    for entry in std::fs::read_dir(&blocks).unwrap() {
+        let path = entry.unwrap().path();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Ok(id) = ContentId::parse_hex(stem)
+            && keep.contains(&id)
+        {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[12..].iter_mut().for_each(|byte| *byte ^= 0xff);
+        std::fs::write(&path, bytes).unwrap();
+        damaged.push(path);
+    }
+    assert!(!damaged.is_empty());
+
+    let owner = open();
+    let before = owner.with_writer(source, |writer, _| {
+        assert!(
+            writer
+                .archive
+                .collect_garbage(&writer.checkpoint_dir)
+                .is_err()
+        );
+        writer.journal.next_record_id().generation
+    });
+    assert!(before > replayed);
+
+    let (live, id, _) = make_snapshot("live", later, later, -74.0, false);
+    *clock.lock().unwrap() = later + SignedDuration::from_hours(2);
+    let accepted = owner.commit(live).unwrap();
+    assert_eq!(accepted.trips[0].id, id);
+    owner.with_writer(source, move |writer, _| {
+        assert!(writer.journal.next_record_id().generation > before);
+        assert_eq!(writer.maintenance_failures, 0);
+    });
+    assert!(damaged.iter().all(|path| path.exists()));
+}
+
+#[test]
 fn changed_ssd_root_invalidates_an_in_progress_copy() {
     let data = crate::operations::tests::support::TempStore::new();
     let cold = crate::operations::tests::support::TempStore::new();
@@ -433,13 +560,12 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
     owner.commit(first).unwrap();
     *clock.lock().unwrap() = at + SignedDuration::from_hours(120);
     owner.commit(empty_snapshot(source)).unwrap();
-    let handle = &owner.sources[source.index()];
     let archive = owner.with_writer(source, |writer, _| writer.archive.clone());
     let copied = owner
         .cold
         .as_ref()
         .unwrap()
-        .seal_day(&archive, source, date, &handle.assets)
+        .seal_day(&archive, source, date)
         .unwrap();
     let expected = archive.partition(date).unwrap().clone();
 
@@ -459,4 +585,79 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
         .unwrap();
     assert_eq!(samples.len(), 2);
     assert_eq!(samples[1].observed_at, later);
+}
+
+#[test]
+fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
+    let data = crate::operations::tests::support::TempStore::new();
+    let cold = crate::operations::tests::support::TempStore::new();
+    let source = Source::NjtBus;
+    let d1 = "2026-06-01T12:00:00Z".parse::<Timestamp>().unwrap();
+    let d2 = "2026-06-02T12:00:00Z".parse::<Timestamp>().unwrap();
+    let now = "2026-06-15T12:00:00Z".parse::<Timestamp>().unwrap();
+    let clock = Arc::new(Mutex::new(d1));
+    let owner = OperationsOwner::open(
+        Storage::open(&data.root).unwrap(),
+        NetworkIndex::new(),
+        Clock::Recorded(clock.clone()),
+        None,
+        Some(archive_config(cold.root.clone(), 4)),
+    )
+    .unwrap();
+    let (snap1, _, _) = make_snapshot("day1", d1, d1, -74.0, false);
+    owner.commit(snap1).unwrap();
+    *clock.lock().unwrap() = d2;
+    let (snap2, _, _) = make_snapshot("day2", d2, d2, -74.0, false);
+    owner.commit(snap2).unwrap();
+    *clock.lock().unwrap() = now;
+    owner.commit(empty_snapshot(source)).unwrap();
+
+    // Verify stop predicate stops between days once the first day is archived.
+    let first_manifest = cold.root.join("native/njt_bus/2026-06-01/manifest.trst");
+    let moved = owner
+        .run_archive_maintenance_until(|| first_manifest.is_file())
+        .unwrap();
+    assert_eq!(moved, 1);
+    assert!(
+        !cold
+            .root
+            .join("native/njt_bus/2026-06-02/manifest.trst")
+            .exists()
+    );
+
+    // Prepare a second run with two eligible days and corrupt the first day's hot block.
+    let data2 = crate::operations::tests::support::TempStore::new();
+    let cold2 = crate::operations::tests::support::TempStore::new();
+    let clock2 = Arc::new(Mutex::new(d1));
+    let owner2 = OperationsOwner::open(
+        Storage::open(&data2.root).unwrap(),
+        NetworkIndex::new(),
+        Clock::Recorded(clock2.clone()),
+        None,
+        Some(archive_config(cold2.root.clone(), 4)),
+    )
+    .unwrap();
+    let (snap1, _, _) = make_snapshot("day1", d1, d1, -74.0, false);
+    owner2.commit(snap1).unwrap();
+    *clock2.lock().unwrap() = d2;
+    let (snap2, id2, _) = make_snapshot("day2", d2, d2, -74.0, false);
+    owner2.commit(snap2).unwrap();
+    *clock2.lock().unwrap() = now;
+    owner2.commit(empty_snapshot(source)).unwrap();
+
+    // Block sealing day 1 by placing a regular file where its cold directory belongs.
+    let blocked_day1 = cold2.root.join("native/njt_bus/2026-06-01");
+    std::fs::create_dir_all(blocked_day1.parent().unwrap()).unwrap();
+    std::fs::write(&blocked_day1, b"not-a-directory").unwrap();
+
+    assert!(owner2.run_archive_maintenance().is_err());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let service = rt.block_on(owner2.load_service(source, d2, None)).unwrap();
+    assert_eq!(service.trips[0].id, id2);
+    assert!(
+        cold2
+            .root
+            .join("native/njt_bus/2026-06-02/manifest.trst")
+            .is_file()
+    );
 }

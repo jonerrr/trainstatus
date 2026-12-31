@@ -4,7 +4,6 @@ use crate::network::dataset::NetworkDataset;
 use crate::network::schedule::{
     ScheduledStopTime, ScheduledTrip, ScheduledTripEntry, TripTemplate,
 };
-use crate::operations::types::trip::{BusStopTimeData, StopScheduleRelationship, StopTimeData};
 
 fn time(value: &str) -> Timestamp {
     value.parse().unwrap()
@@ -164,62 +163,6 @@ fn missing_observation_and_date_never_invent_a_polling_identity() {
         NjtBusRealtime::process_trip(update(), &revision, None)
             .0
             .is_none()
-    );
-}
-
-#[test]
-fn process_trip_populates_visit_updated_at_and_schedule_relationships() {
-    let revision = revision(vec![scheduled(
-        "20261013",
-        "2026-10-14T03:50:00Z",
-        "2026-10-14T04:30:00Z",
-    )]);
-    let observed = time("2026-10-14T03:59:00Z");
-    let stop_update = |seq, rel| StopTimeUpdate {
-        stop_sequence: Some(seq),
-        stop_id: Some("31717".into()),
-        arrival: Some(StopTimeEvent {
-            time: Some(observed.as_second() + i64::from(seq) * 60),
-            ..Default::default()
-        }),
-        departure: None,
-        schedule_relationship: rel,
-        ..Default::default()
-    };
-    let mut update = update();
-    update.timestamp = Some(observed.as_second() as u64);
-    update.stop_time_update = vec![
-        stop_update(1, None),
-        stop_update(2, Some(1)),
-        stop_update(3, Some(2)),
-        stop_update(4, Some(3)),
-    ];
-    let (trip, visits) = NjtBusRealtime::process_trip(update, &revision, None);
-    let trip = trip.unwrap();
-    assert_eq!(trip.updated_at, observed);
-    assert_eq!(visits.len(), 4);
-    for visit in &visits {
-        assert_eq!(visit.updated_at, observed);
-    }
-    assert_eq!(
-        visits
-            .iter()
-            .map(|visit| visit.data.clone())
-            .collect::<Vec<_>>(),
-        vec![
-            StopTimeData::NjtBus(BusStopTimeData {
-                schedule_relationship: StopScheduleRelationship::Scheduled,
-            }),
-            StopTimeData::NjtBus(BusStopTimeData {
-                schedule_relationship: StopScheduleRelationship::Skipped,
-            }),
-            StopTimeData::NjtBus(BusStopTimeData {
-                schedule_relationship: StopScheduleRelationship::NoData,
-            }),
-            StopTimeData::NjtBus(BusStopTimeData {
-                schedule_relationship: StopScheduleRelationship::Unscheduled,
-            }),
-        ]
     );
 }
 

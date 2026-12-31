@@ -209,7 +209,7 @@ pub fn snapshot_from_geometry(
             arrival_unix: stop_time.arrival.as_second() as f64,
             departure_unix: stop_time.departure.as_second() as f64,
             stop_distance_m: distance,
-            stop_time_data: stop_time.data,
+            platform_edges: stop_time.platform_edges,
             stop_data: stop_data.clone(),
         });
     }

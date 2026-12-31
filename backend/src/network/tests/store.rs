@@ -1,14 +1,14 @@
-use crate::geometry::Geom;
-use crate::network::assets::ShapeAssets;
-use crate::network::dataset::NetworkDataset;
-use crate::network::index::{NetworkIndex, TripPattern};
-use crate::network::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
-use crate::network::store::Network;
-use crate::network::types::route::{Route, RouteData};
-use crate::network::types::stop::{
+use super::super::assets::ShapeAssets;
+use super::super::dataset::NetworkDataset;
+use super::super::index::{NetworkIndex, TripPattern};
+use super::super::schedule::{ScheduledStopTime, ScheduledTrip, TripTemplate};
+use super::super::store::Network;
+use super::super::types::route::{Route, RouteData};
+use super::super::types::stop::{
     CompassDirection, MtaBusStopData, MtaSubwayStopData, NjtBusStopData, RouteStop, RouteStopData,
     Stop, StopData, StopType,
 };
+use crate::geometry::Geom;
 use crate::source::Source;
 use crate::storage::{blocks::RecordRef, content::ContentId, store::Storage};
 use crate::utils::clock::Clock;
@@ -23,7 +23,7 @@ fn sample_dataset() -> NetworkDataset {
         short_name: "B63".into(),
         color: "B933AD".into(),
         text_color: "FFFFFF".into(),
-        data: RouteData::MtaBus(crate::network::types::route::MtaBusRouteData {
+        data: RouteData::MtaBus(super::super::types::route::MtaBusRouteData {
             sort_key: 0,
             service_types: vec!["local".into()],
             borough: None,
@@ -74,7 +74,7 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     network.persist(sample_dataset()).await.unwrap();
     let old = network.network_index().get(Source::MtaBus).unwrap();
     let old_updated = network.network_index().source_updated_at(Source::MtaBus);
-    let old_pointer = crate::network::publication::load_current_publication(storage.root())
+    let old_pointer = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap()
         .id;
@@ -87,7 +87,7 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     changed.stops[0].routes[0].route_id = "B64".into();
     let pointer_path = storage
         .root()
-        .join(crate::network::publication::CURRENT_POINTER_FILE);
+        .join(super::super::publication::CURRENT_POINTER_FILE);
     let saved_pointer = storage.root().join("network/saved-current.trst");
     std::fs::rename(&pointer_path, &saved_pointer).unwrap();
     std::fs::create_dir(&pointer_path).unwrap();
@@ -95,7 +95,7 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     std::fs::remove_dir(&pointer_path).unwrap();
     std::fs::rename(&saved_pointer, &pointer_path).unwrap();
     assert!(!persist_err.to_string().is_empty());
-    let current = crate::network::publication::load_current_publication(storage.root())
+    let current = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
     assert_eq!(current.id, old_pointer);
@@ -115,14 +115,14 @@ async fn uncertain_pointer_install_fences_clones_until_reopen() {
     let mut other = sample_dataset();
     other.source = Source::NjtBus;
     other.routes[0].data = RouteData::NjtBus;
-    other.stops[0].data = StopData::NjtBus(crate::network::types::stop::NjtBusStopData {
+    other.stops[0].data = StopData::NjtBus(super::super::types::stop::NjtBusStopData {
         stop_code: "10001".into(),
     });
     other.route_stops[0].data = RouteStopData::NjtBus { directions: vec![] };
     other.stops[0].routes[0].data = RouteStopData::NjtBus { directions: vec![] };
     other.trip_patterns.insert(
         "trip".into(),
-        crate::network::index::TripPattern {
+        super::super::index::TripPattern {
             route_id: "B63".into(),
             direction: 0,
             shape_id: None,
@@ -174,8 +174,8 @@ fn shared_shape_assets_are_source_scoped_and_validate_identity() {
     let dir = std::env::temp_dir().join(format!("network-shape-assets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let bus = crate::network::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
-    let subway = crate::network::assets::ShapeAssets::open(&storage, Source::MtaSubway).unwrap();
+    let bus = super::super::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
+    let subway = super::super::assets::ShapeAssets::open(&storage, Source::MtaSubway).unwrap();
     let geom = Geom(Point::new(-74.0, 40.6).into());
     let id = bus.put(&geom).unwrap();
     assert_eq!(bus.put(&geom).unwrap(), id);
@@ -228,7 +228,7 @@ async fn persisted_schedule_occurrences_share_template_and_keep_expiry() {
     ];
     network.persist(dataset).await.unwrap();
     let records =
-        crate::network::artifact::NetworkBundle::load_schedules(&storage, Source::MtaBus).unwrap();
+        super::super::artifact::NetworkBundle::load_schedules(&storage, Source::MtaBus).unwrap();
     assert_eq!(records.len(), 2);
     assert!(Arc::ptr_eq(
         &records[0].trip.template,
@@ -273,13 +273,13 @@ async fn static_and_retired_shapes_share_the_accepted_asset() {
     .unwrap();
     let mut dataset = sample_dataset();
     let geom = Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into());
-    dataset.shapes.push(crate::network::types::shape::Shape {
+    dataset.shapes.push(super::super::types::shape::Shape {
         id: "shape-a".into(),
         source: Source::MtaBus,
         geom: geom.clone(),
     });
     network.persist(dataset.clone()).await.unwrap();
-    let assets = crate::network::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
+    let assets = super::super::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
     let id = assets.put(&geom).unwrap();
     dataset.shapes.clear();
     network.persist(dataset).await.unwrap();
@@ -326,10 +326,10 @@ fn accepted_binding_view_shares_the_durable_shape_cache() {
     let dir = std::env::temp_dir().join(format!("network-binding-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let storage = Storage::open(&dir).unwrap();
-    let assets = crate::network::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
+    let assets = super::super::assets::ShapeAssets::open(&storage, Source::MtaBus).unwrap();
     let first = assets.put(&Geom(Point::new(-74.0, 40.6).into())).unwrap();
     let second = assets.put(&Geom(Point::new(-73.9, 40.7).into())).unwrap();
-    let index = crate::network::shape_index::ShapeIndex::from_assets(
+    let index = super::super::shape_index::ShapeIndex::from_assets(
         assets.clone(),
         std::collections::HashMap::from([("alias".into(), second)]),
     );
@@ -349,7 +349,7 @@ fn accepted_binding_view_shares_the_durable_shape_cache() {
     ));
     assert_ne!(geometry, index.get("alias").unwrap().unwrap());
     let prepared =
-        crate::network::shape_index::ShapeIndex::from_prepared(std::collections::HashMap::new());
+        super::super::shape_index::ShapeIndex::from_prepared(std::collections::HashMap::new());
     let prepared_view = prepared.with_bindings(
         std::collections::HashMap::from([("accepted".into(), first)]),
         assets,
@@ -371,7 +371,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
     )
     .unwrap();
     let mut bus = sample_dataset();
-    bus.shapes.push(crate::network::types::shape::Shape {
+    bus.shapes.push(super::super::types::shape::Shape {
         id: "shape-a".into(),
         source: Source::MtaBus,
         geom: Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into()),
@@ -388,13 +388,10 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
         start_date: jiff::civil::date(2026, 3, 8),
     });
     network.persist(bus).await.unwrap();
-    let before = crate::network::publication::load_current_publication(storage.root())
+    let before = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    let manifest =
-        crate::network::publication::publication_manifest(storage.root(), &before, Source::MtaBus)
-            .unwrap()
-            .unwrap();
+    let manifest = before.sources[&Source::MtaBus].clone();
     let shape_id = network
         .network_index()
         .get(Source::MtaBus)
@@ -405,7 +402,7 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
     std::fs::remove_file(shape_block(&dir, shape_id)).unwrap();
     for id in &manifest.schedule_templates {
         std::fs::write(
-            crate::network::chunks::blob_path(storage.root(), id),
+            super::super::chunks::blob_path(storage.root(), id),
             b"corrupt",
         )
         .unwrap();
@@ -431,13 +428,10 @@ async fn importing_another_source_reuses_unrelated_sections_without_decoding_the
     subway.route_stops = stop.routes.clone();
     subway.stops.push(stop);
     network.persist(subway).await.unwrap();
-    let after = crate::network::publication::load_current_publication(storage.root())
+    let after = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    let reused =
-        crate::network::publication::publication_manifest(storage.root(), &after, Source::MtaBus)
-            .unwrap()
-            .unwrap();
+    let reused = &after.sources[&Source::MtaBus];
     assert_eq!(manifest.schedule_templates, reused.schedule_templates);
     assert_eq!(manifest.schedules, reused.schedules);
     assert_eq!(manifest.shape_bindings, reused.shape_bindings);
@@ -474,20 +468,13 @@ async fn njt_sections_and_retired_stops_round_trip_source_payloads() {
         },
     );
     network.persist(dataset.clone()).await.unwrap();
-    let publication = crate::network::publication::load_current_publication(storage.root())
+    let publication = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    let manifest = crate::network::publication::publication_manifest(
-        storage.root(),
-        &publication,
-        Source::NjtBus,
-    )
-    .unwrap()
-    .unwrap();
-    let routes = crate::network::artifact::read_routes(storage.root(), &manifest).unwrap();
-    let stops = crate::network::artifact::read_stops(storage.root(), &manifest).unwrap();
-    let memberships =
-        crate::network::artifact::read_route_stops(storage.root(), &manifest).unwrap();
+    let manifest = publication.sources[&Source::NjtBus].clone();
+    let routes = super::super::artifact::read_routes(storage.root(), &manifest).unwrap();
+    let stops = super::super::artifact::read_stops(storage.root(), &manifest).unwrap();
+    let memberships = super::super::artifact::read_route_stops(storage.root(), &manifest).unwrap();
     assert!(matches!(&routes[0].data, RouteData::NjtBus));
     assert!(matches!(&stops[0].data, StopData::NjtBus(data) if data.stop_code == "10001"));
     assert!(matches!(&memberships[0].data, RouteStopData::NjtBus { .. }));
@@ -630,7 +617,7 @@ async fn consecutive_static_imports_share_per_source_geometry_cache() {
     )
     .unwrap();
     let mut dataset = sample_dataset();
-    dataset.shapes.push(crate::network::types::shape::Shape {
+    dataset.shapes.push(super::super::types::shape::Shape {
         id: "shared-shape".into(),
         source: Source::MtaBus,
         geom: Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into()),
@@ -656,10 +643,13 @@ async fn consecutive_static_imports_share_per_source_geometry_cache() {
 }
 
 fn shape_block(root: &std::path::Path, id: ContentId) -> std::path::PathBuf {
+    #[derive(serde::Deserialize)]
+    struct IndexFile {
+        entries: std::collections::BTreeMap<ContentId, RecordRef>,
+    }
     let dir = root.join("network/shapes/mta_bus");
-    let index: std::collections::BTreeMap<ContentId, RecordRef> =
-        crate::storage::codec::read(&dir.join("index.trst")).unwrap();
-    dir.join(format!("{}.trsb", index[&id].block))
+    let index: IndexFile = crate::storage::codec::read(&dir.join("index.trst")).unwrap();
+    dir.join(format!("{}.trsb", index.entries[&id].block))
 }
 
 #[test]
@@ -733,12 +723,10 @@ fn shape_assets_recover_index_from_disk_after_failed_append() {
 }
 
 #[test]
-fn restore_all_cleans_stale_publications_and_orphan_blobs_when_no_current_pointer() {
+fn restore_all_cleans_orphan_blobs_when_no_current_publication() {
     let dir = std::env::temp_dir().join(format!("network-empty-gc-{}", uuid::Uuid::new_v4()));
     let storage = Storage::open(&dir).unwrap();
-    let stale_pub = dir.join("network/publications/stale-pub");
     let orphan_blob_dir = dir.join("network/blobs");
-    std::fs::create_dir_all(&stale_pub).unwrap();
     std::fs::create_dir_all(&orphan_blob_dir).unwrap();
     let orphan_blob = orphan_blob_dir.join(format!("{}.trst", "a".repeat(64)));
     std::fs::write(&orphan_blob, b"orphan").unwrap();
@@ -750,7 +738,6 @@ fn restore_all_cleans_stale_publications_and_orphan_blobs_when_no_current_pointe
         crate::api::dto::catalog::encode,
     )
     .unwrap();
-    assert!(!stale_pub.exists());
     assert!(!orphan_blob.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -767,13 +754,10 @@ async fn importing_distant_source_skips_rewriting_unchanged_cross_source_stops()
     )
     .unwrap();
     network.persist(sample_dataset()).await.unwrap();
-    let before = crate::network::publication::load_current_publication(storage.root())
+    let before = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    let bus_before =
-        crate::network::publication::publication_manifest(storage.root(), &before, Source::MtaBus)
-            .unwrap()
-            .unwrap();
+    let bus_before = before.sources[&Source::MtaBus].clone();
     let bus_etag_before = network
         .network_index()
         .get(Source::MtaBus)
@@ -821,13 +805,10 @@ async fn importing_distant_source_skips_rewriting_unchanged_cross_source_stops()
     );
     network.persist(njt).await.unwrap();
 
-    let after = crate::network::publication::load_current_publication(storage.root())
+    let after = super::super::publication::load_current_publication(storage.root())
         .unwrap()
         .unwrap();
-    let bus_after =
-        crate::network::publication::publication_manifest(storage.root(), &after, Source::MtaBus)
-            .unwrap()
-            .unwrap();
+    let bus_after = &after.sources[&Source::MtaBus];
     assert_eq!(bus_before.stops, bus_after.stops);
     assert_eq!(
         network
@@ -850,7 +831,7 @@ fn shape_id_validation_is_case_sensitive() {
         data.shape_ids.push("shape-a".into());
     }
     let geom = Geom(geo::LineString::from(vec![(-74.0, 40.6), (-73.9, 40.7)]).into());
-    dataset.shapes.push(crate::network::types::shape::Shape {
+    dataset.shapes.push(super::super::types::shape::Shape {
         id: "SHAPE-A".into(),
         source: Source::MtaBus,
         geom: geom.clone(),
@@ -861,7 +842,7 @@ fn shape_id_validation_is_case_sensitive() {
         vec!["route:b63 shape:shape-a"]
     );
 
-    dataset.shapes.push(crate::network::types::shape::Shape {
+    dataset.shapes.push(super::super::types::shape::Shape {
         id: "shape-a".into(),
         source: Source::MtaBus,
         geom,

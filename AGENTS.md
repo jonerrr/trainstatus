@@ -29,7 +29,7 @@ See [README.md](README.md) for setup and environment variables.
 
 ## Core invariants
 
-- Live reads use the last committed source snapshot and never hit disk. Failed collection preserves it; a successful empty collection clears it.
+- Live reads use the last committed source snapshot and never hit disk (except live alerts, which may reload from disk after the 30 s cache expires). Failed collection preserves it; a successful empty collection clears it.
 - Each owner module (`network`, `operations`, `alerts`, `trajectory`) owns its directory under `Storage`, persistence and reads. No SQL server, embedded database engine or connection pool participates in the backend.
 - Direct submodule imports: declare submodules as `pub mod` without barrel re-exports (`pub use`) in `mod.rs`. Consumers import directly from defining submodules (e.g., `crate::operations::ingestor::OperationsIngestor`). Enforced by `clippy::pub_use`.
 - Visibility is binary: plain `pub` for items shared across files, private for file-local items. No scoped visibilities (`pub(crate)`, `pub(super)`, `pub(in ...)`). Enforced by `hk` step `backend:no-scoped-pub`.

@@ -110,3 +110,54 @@ pub fn remap_realtime_stop_ids<I, P>(
         }
     }
 }
+
+/// Link bus vehicle positions to their scheduled runs using GTFS-RT trip hints first,
+/// falling back to the vehicle ID when no unambiguous hint matches.
+pub fn link_scheduled_bus_positions(
+    source: crate::source::Source,
+    trips: &[(
+        crate::operations::source::CollectedTrip,
+        Vec<crate::operations::source::CollectedVisit>,
+    )],
+    positions: &mut [crate::operations::source::CollectedObservation],
+    hints: Vec<Option<(String, Option<jiff::civil::Date>)>>,
+) {
+    use crate::operations::identity::{RunId, RunRef};
+    use std::collections::HashMap;
+
+    let run_by_id: HashMap<_, _> = trips
+        .iter()
+        .map(|(trip, _)| (trip.id, (RunRef::from(trip), trip.vehicle_id.as_str())))
+        .collect();
+    let mut by_original_id: HashMap<&str, Vec<(RunRef, &str)>> = HashMap::new();
+    let vehicle_to_trip: HashMap<_, _> = trips
+        .iter()
+        .map(|(trip, _)| {
+            let run_ref = RunRef::from(trip);
+            by_original_id
+                .entry(trip.original_id.as_str())
+                .or_default()
+                .push((run_ref, trip.vehicle_id.as_str()));
+            (trip.vehicle_id.as_str(), run_ref)
+        })
+        .collect();
+    for (position, hint) in positions.iter_mut().zip(hints) {
+        let from_trip = hint.and_then(|(trip_id, start_date)| {
+            if let Some(date) = start_date {
+                run_by_id
+                    .get(&RunId::scheduled_bus(source, &trip_id, date))
+                    .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str())
+                    .map(|(run_ref, _)| *run_ref)
+            } else {
+                let mut matching = by_original_id
+                    .get(trip_id.as_str())?
+                    .iter()
+                    .filter(|(_, vehicle_id)| *vehicle_id == position.vehicle_id.as_str());
+                let (only, _) = matching.next()?;
+                matching.next().is_none().then_some(*only)
+            }
+        });
+        position.trip_id =
+            from_trip.or_else(|| vehicle_to_trip.get(position.vehicle_id.as_str()).copied());
+    }
+}

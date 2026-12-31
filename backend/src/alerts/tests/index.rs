@@ -182,11 +182,12 @@ async fn duplicate_reader_pins_retain_old_versions_until_the_last_reader_leaves(
         .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
         .await
         .unwrap();
-    let old = state.manifest.read().await.clone();
-    let pin_a = state.pin_registry.pin(old.clone());
-    let pin_b = state.pin_registry.pin(old.clone());
-    let old_record = old.current.values().next().unwrap().record.clone();
-    let old_page = old.open[0].page.clone();
+    let pin_a = state.manifest.read().await.clone();
+    let pin_b = pin_a.clone();
+    state.pin_registry.register(&pin_a);
+    state.pin_registry.register(&pin_b);
+    let old_record = pin_b.current.values().next().unwrap().record.clone();
+    let old_page = pin_b.open[0].page.clone();
     drop(pin_a);
     notice.translations[0].text = "replacement".into();
     store
@@ -194,7 +195,7 @@ async fn duplicate_reader_pins_retain_old_versions_until_the_last_reader_leaves(
         .await
         .unwrap();
     let pinned = store
-        .query_historical(&old, Source::NjtBus, at("2025-02-01T00:00:00Z"))
+        .query_historical(&pin_b, Source::NjtBus, at("2025-02-01T00:00:00Z"))
         .await
         .unwrap();
     assert_eq!(pinned[0].translations[0].text, "versioned");

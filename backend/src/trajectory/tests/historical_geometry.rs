@@ -11,9 +11,7 @@ use crate::{
         index::IndexedStop,
         types::stop::{CompassDirection, MtaBusStopData, StopData},
     },
-    operations::types::trip::{
-        BusStopTimeData, MtaBusData, StopTimeData, StopVisit, TripData, TripRun,
-    },
+    operations::types::trip::{MtaBusData, StopVisit, TripData, TripRun},
     source::Source,
 };
 
@@ -38,8 +36,7 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         stop_sequence: 7,
         arrival: at,
         departure: at,
-        updated_at: at,
-        data: StopTimeData::MtaBus(BusStopTimeData::default()),
+        platform_edges: Vec::new(),
     }];
     let mut stops = HashMap::from([(
         "relocated".into(),
@@ -170,8 +167,7 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
             stop_sequence: seq,
             arrival: at + jiff::SignedDuration::from_secs(seconds),
             departure: at + jiff::SignedDuration::from_secs(seconds),
-            updated_at: at,
-            data: StopTimeData::MtaBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         })
         .collect();
     let cache = TrajectoryCache::new();
@@ -258,8 +254,7 @@ async fn off_shape_stop_is_skipped_without_dropping_valid_historical_stops() {
             stop_sequence: seq,
             arrival: at + jiff::SignedDuration::from_secs(secs),
             departure: at + jiff::SignedDuration::from_secs(secs),
-            updated_at: at,
-            data: StopTimeData::MtaBus(BusStopTimeData::default()),
+            platform_edges: Vec::new(),
         })
         .collect();
     let shapes = HashMap::from([(

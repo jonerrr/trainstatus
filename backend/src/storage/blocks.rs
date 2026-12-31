@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::{
     codec::{decode_file_bytes, encode_batch},
     content::ContentId,
-    format::{FORMAT_EPOCH, MAX_CODEC_UNCOMPRESSED, payload_checksum},
+    format::{CODEC_FORMAT_VERSION, MAX_CODEC_UNCOMPRESSED, payload_checksum},
     sync::{create_dir_durable, fsync_parent},
 };
 
@@ -181,7 +181,7 @@ impl BlockStore {
         let directory_len = PREFIX_LEN + records.len() * ENTRY_LEN + 4;
         let mut directory = Vec::with_capacity(directory_len);
         directory.extend_from_slice(MAGIC);
-        directory.extend_from_slice(&FORMAT_EPOCH.to_le_bytes());
+        directory.extend_from_slice(&CODEC_FORMAT_VERSION.to_le_bytes());
         directory.extend_from_slice(&(records.len() as u32).to_le_bytes());
         let mut offset = directory_len as u64;
         for record in records {
@@ -254,8 +254,11 @@ impl BlockStore {
         let mut prefix = [0; PREFIX_LEN];
         file.read_exact(&mut prefix)?;
         anyhow::ensure!(&prefix[..4] == MAGIC, "invalid block magic");
-        let epoch = u32::from_le_bytes(prefix[4..8].try_into()?);
-        anyhow::ensure!(epoch == FORMAT_EPOCH, "unsupported block epoch {epoch}");
+        let version = u32::from_le_bytes(prefix[4..8].try_into()?);
+        anyhow::ensure!(
+            version == CODEC_FORMAT_VERSION,
+            "unsupported block format version {version} (expected {CODEC_FORMAT_VERSION})"
+        );
         let count = u32::from_le_bytes(prefix[8..12].try_into()?);
         anyhow::ensure!(
             count > 0 && count as usize <= MAX_RECORDS,

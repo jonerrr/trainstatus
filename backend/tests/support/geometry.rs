@@ -9,8 +9,7 @@ use backend::{
         identity::RunId,
         source::CollectedSnapshot,
         types::trip::{
-            BusStopTimeData, Consist, MtaBusData, MtaSubwayStopTimeData, MtaSubwayTripData,
-            NjtBusData, StopTimeData, StopVisit, SubwayStopStatus, TripData, TripRun,
+            Consist, MtaBusData, MtaSubwayTripData, NjtBusData, StopVisit, TripData, TripRun,
         },
     },
     source::Source,
@@ -25,7 +24,7 @@ pub async fn ingest_case(ctx: &super::TestContext, source: Source) -> super::Tes
 }
 
 fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
-    let (mut dataset, route, trip_data, stop_data) = match source {
+    let (mut dataset, route, trip_data) = match source {
         Source::MtaSubway => (
             super::mta_subway_dataset(),
             "A",
@@ -36,16 +35,11 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 }),
                 consist_cars: vec![],
             }),
-            StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-                status: SubwayStopStatus::EnRoute,
-                platform_edges: vec![],
-            }),
         ),
         Source::MtaBus => (
             super::mta_bus_dataset(),
             "B94",
             TripData::MtaBus(MtaBusData { deviation: None }),
-            StopTimeData::MtaBus(BusStopTimeData::default()),
         ),
         Source::NjtBus => (
             super::njt_bus_dataset(),
@@ -54,7 +48,6 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 deviation: None,
                 headsign: "Terminal".into(),
             }),
-            StopTimeData::NjtBus(BusStopTimeData::default()),
         ),
     };
     // Keep captured source metadata, but use a small matched path and two stops so
@@ -104,8 +97,7 @@ fn input(source: Source) -> (NetworkDataset, CollectedSnapshot) {
                 stop_id: stop_id.clone(),
                 arrival: now + SignedDuration::from_secs(30 + i as i64 * 180),
                 departure: now + SignedDuration::from_secs(40 + i as i64 * 180),
-                updated_at: now,
-                data: stop_data.clone(),
+                platform_edges: Vec::new(),
             }
         })
         .collect();
