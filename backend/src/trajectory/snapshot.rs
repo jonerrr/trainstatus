@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::{
     cache::TrajectoryCache,
     geometry::{ShapeGeometry, shape_key_from_line},
-    types::{TrajectoryStop, TripSnapshot},
+    types::{TrajectoryStop, TripSnapshot, VehicleLocations},
 };
 use crate::geometry::{
     dedup_consecutive_coords, geom_to_linestring, project_point_wgs84_to_epsg,
@@ -143,13 +143,20 @@ pub fn snapshot_from_persisted_trip(
         stops: &revision.stops,
         shapes: &revision.shapes,
     };
-    snapshot_from_geometry(trip, stop_times, positions, &inputs, cache, as_of)
+    snapshot_from_geometry(
+        trip,
+        stop_times,
+        VehicleLocations::Live(positions),
+        &inputs,
+        cache,
+        as_of,
+    )
 }
 
 pub fn snapshot_from_geometry(
     trip: &TripRun,
     mut stop_times: Vec<StopVisit>,
-    positions: Vec<VehicleObservation>,
+    locations: VehicleLocations,
     revision: &GeometryInputs<'_>,
     cache: &TrajectoryCache,
     as_of: Timestamp,
@@ -214,15 +221,17 @@ pub fn snapshot_from_geometry(
             stop_data: stop_data.clone(),
         });
     }
-    for position in &positions {
-        if let Some(geom) = &position.geom {
-            let geo::Geometry::Point(point) = geom.0 else {
-                anyhow::bail!("Position geometry is not a point");
-            };
-            ensure!(
-                point.x().is_finite() && point.y().is_finite(),
-                "Non-finite position point"
-            );
+    if let VehicleLocations::Live(positions) = &locations {
+        for position in positions {
+            if let Some(geom) = &position.geom {
+                let geo::Geometry::Point(point) = geom.0 else {
+                    anyhow::bail!("Position geometry is not a point");
+                };
+                ensure!(
+                    point.x().is_finite() && point.y().is_finite(),
+                    "Non-finite position point"
+                );
+            }
         }
     }
     let consist = match &trip.data {
@@ -247,9 +256,7 @@ pub fn snapshot_from_geometry(
             consist_car_count: consist.map(|c| c.car_count as i16),
             consist_car_length_m: consist.map(|c| c.car_length_feet as f32 * 0.3048),
             stops,
-            positions,
-            // Live inputs have vehicle reports; history supplies a recorded GPS anchor.
-            recorded_anchor: None,
+            locations,
             as_of,
         },
         geometry,

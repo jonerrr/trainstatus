@@ -1,8 +1,4 @@
-use crate::geometry::project_wgs84_point_to_epsg;
-use crate::source::Source;
-
-use super::geometry::ShapeGeometry;
-use super::types::{TrajectoryKnot, TripSnapshot};
+use super::types::TrajectoryKnot;
 
 pub const KNOT_COLLAPSE_TOLERANCE_M: f64 = 0.5;
 
@@ -49,34 +45,6 @@ pub fn retain_anchor_consistent_knots(knots: &mut Vec<TrajectoryKnot>, anchor: &
             knot.s_m >= anchor_s
         }
     });
-}
-
-/// Provider builders accept either live vehicle reports or this retained GPS fix.
-/// Historical samples use their observation time and never acquire live status.
-pub fn recorded_anchor_knot(
-    trip: &TripSnapshot,
-    geometry: &ShapeGeometry,
-    source: Source,
-) -> Option<TrajectoryKnot> {
-    let sample = trip.recorded_anchor.as_ref()?;
-    let age = trip.as_of.duration_since(sample.observed_at);
-    if age < jiff::SignedDuration::ZERO || age > jiff::SignedDuration::from_mins(5) {
-        return None;
-    }
-    let projected = project_wgs84_point_to_epsg(
-        &sample.point,
-        super::types::source_projected_epsg_code(source),
-    )?;
-    let candidates = super::geometry::projection_candidates(&projected, geometry);
-    let distance = super::gps::resolve_candidates(
-        trip,
-        candidates,
-        sample.observed_at.as_microsecond() as f64 / 1e6,
-    )?;
-    Some(TrajectoryKnot::new(
-        sample.observed_at.as_microsecond() as f64 / 1_000_000.0,
-        distance.clamp(0.0, trip.shape_length_m),
-    ))
 }
 
 /// Drop spatial backtracking knots while preserving flat dwell plateaus.

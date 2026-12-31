@@ -46,6 +46,10 @@ pub async fn trajectories_handler(
         return Ok(etag_json_response(&headers, bytes, &etag, "no-cache"));
     };
 
+    if !state.network.is_initialized(source) {
+        return Ok(source_unavailable("source has no realtime data yet"));
+    }
+
     // Serve settled cache hits without consuming historical read admission permits.
     if let Some(snapshot) = state.trajectories.historical_cached(source, at).await {
         let bytes = encode_historical_trajectories(source, at.as_second(), &snapshot)?;

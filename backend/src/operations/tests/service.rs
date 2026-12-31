@@ -148,7 +148,7 @@ fn requested_routes_contain_ordered_visits_status_and_explicit_empty_routes() {
     let case = live_case();
     let (body, etag) = case
         .snapshot
-        .encode(&RouteSelection::parse("C,A,A").unwrap())
+        .encode(&RouteSelection::parse("c,a,A").unwrap())
         .unwrap();
     assert!(!etag.is_empty());
     let body = decode(&body);

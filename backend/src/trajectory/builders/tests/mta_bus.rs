@@ -1,7 +1,7 @@
 use super::super::super::{
     geometry::build_shape_geometry,
     interpolation::{evaluate_motion, pchip_motion},
-    types::TrajectoryStop,
+    types::{TrajectoryStop, VehicleLocations},
 };
 use super::*;
 use crate::network::types::stop::{CompassDirection, MtaBusStopData};
@@ -44,8 +44,7 @@ fn make_trip(stops: Vec<TrajectoryStop>, shape_length_m: f64) -> TripSnapshot {
         consist_car_count: None,
         consist_car_length_m: None,
         stops,
-        positions: vec![],
-        recorded_anchor: None,
+        locations: VehicleLocations::Live(vec![]),
         as_of: jiff::Timestamp::now(),
     }
 }
@@ -119,8 +118,9 @@ fn does_not_overshoot_reported_next_stop() {
     let mut trip = make_trip(stops, 600.0);
     trip.as_of = jiff::Timestamp::now();
     // Project near the very start of the shape (well behind stop A).
-    trip.positions = vec![make_position("A", -74.0, 40.7)];
-    trip.positions[0].updated_at = trip.as_of;
+    let mut fix = make_position("A", -74.0, 40.7);
+    fix.updated_at = trip.as_of;
+    trip.locations = VehicleLocations::Live(vec![fix]);
 
     let builder = MtaBusBuilder;
     let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
@@ -150,14 +150,15 @@ fn live_anchor_is_kept_when_the_next_stop_is_already_late() {
     ];
     let mut trip = make_trip(stops, 600.0);
     trip.as_of = jiff::Timestamp::now();
-    trip.positions = vec![make_position("B", -74.0, 40.7)];
-    trip.positions[0].updated_at = trip.as_of;
+    let mut fix = make_position("B", -74.0, 40.7);
+    fix.updated_at = trip.as_of;
+    let anchor_t = fix.updated_at.as_microsecond() as f64 / 1e6;
+    trip.locations = VehicleLocations::Live(vec![fix]);
 
     let builder = MtaBusBuilder;
     let shape_geom = build_shape_geometry(&trip.shape, 6538).unwrap();
     let result = builder.generate_knots(&trip, &shape_geom).unwrap();
 
-    let anchor_t = trip.positions[0].updated_at.as_microsecond() as f64 / 1e6;
     let anchor = result
         .knots
         .iter()

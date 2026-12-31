@@ -8,7 +8,7 @@ use super::super::super::{
     platform::select_platform,
     render_units::{build_trip_render, source_render_config},
     tests::distance_to_coord,
-    types::{GeneratedKnots, Trajectory, source_projected_epsg_code},
+    types::{GeneratedKnots, Trajectory, VehicleLocations, source_projected_epsg_code},
 };
 use super::*;
 use crate::geometry::Geom;
@@ -153,7 +153,7 @@ fn trajectory_platform_selection_respects_pinned_marker_data() {
         )],
         0.0,
     );
-    trip.positions.clear();
+    trip.locations = VehicleLocations::Live(vec![]);
     let builder = MtaSubwayBuilder;
     let first = builder.generate_knots(&trip, &shape).unwrap();
     if let StopData::MtaSubway(data) = &mut trip.stops[0].stop_data {
@@ -165,6 +165,73 @@ fn trajectory_platform_selection_respects_pinned_marker_data() {
     assert!(
         (marker(&second) - marker(&first) - 30.48).abs() < 0.01,
         "same platform ID with another revision's marker must recompute its match"
+    );
+}
+
+#[test]
+fn live_and_historical_anchors_share_observation_time_and_cross_track_filter() {
+    let (mut live, shape) = trip_with_anchor(
+        "EN_ROUTE",
+        vec![stop(
+            "STOP1",
+            200.0,
+            500.0,
+            vec!["platform-a"],
+            vec![platform_edge(
+                "platform-a",
+                328.084,
+                vec![car_marker(480.0, 164.042, PlatformDirection::North)],
+            )],
+        )],
+        300.0,
+    );
+    live.as_of = ts(130);
+    let VehicleLocations::Live(ref positions) = live.locations else {
+        panic!("expected live locations");
+    };
+    let Some(geo::Geometry::Point(point)) = positions[0].geom.as_ref().map(|g| &g.0) else {
+        panic!("expected point");
+    };
+    let mut historical = live.clone();
+    historical.locations =
+        VehicleLocations::Historical(Some(crate::operations::history::GpsSample {
+            observed_at: ts(100),
+            point: *point,
+        }));
+    let builder = MtaSubwayBuilder;
+    let live_knots = builder.generate_knots(&live, &shape).unwrap().knots;
+    let historical_knots = builder.generate_knots(&historical, &shape).unwrap().knots;
+    assert_eq!(live_knots, historical_knots);
+    assert!(live_knots.iter().any(|k| (k.t_event - 100.0).abs() < 1e-6));
+
+    // Points more than 100 m off the shape are rejected on both paths.
+    let mut offroute_live = live.clone();
+    let offroute_point = geo::Point::new(-73.985, 40.76);
+    if let VehicleLocations::Live(positions) = &mut offroute_live.locations {
+        positions[0].geom = Some(Geom(geo::Geometry::Point(offroute_point)));
+    }
+    let mut offroute_hist = historical.clone();
+    offroute_hist.locations =
+        VehicleLocations::Historical(Some(crate::operations::history::GpsSample {
+            observed_at: ts(100),
+            point: offroute_point,
+        }));
+    let mut no_anchor = live;
+    no_anchor.locations = VehicleLocations::Live(vec![]);
+    let fallback = builder.generate_knots(&no_anchor, &shape).unwrap().knots;
+    assert_eq!(
+        builder
+            .generate_knots(&offroute_live, &shape)
+            .unwrap()
+            .knots,
+        fallback
+    );
+    assert_eq!(
+        builder
+            .generate_knots(&offroute_hist, &shape)
+            .unwrap()
+            .knots,
+        fallback
     );
 }
 
@@ -219,8 +286,7 @@ fn trip_with_anchor(
         consist_car_count: Some(8),
         consist_car_length_m: Some(18.288),
         stops,
-        positions: vec![anchor_position],
-        recorded_anchor: None,
+        locations: VehicleLocations::Live(vec![anchor_position]),
         as_of: ts(100),
     };
 

@@ -33,7 +33,7 @@ const MAX_ROUTE_IDS: usize = 500;
 /// Which routes a service request covers.
 pub enum RouteSelection {
     All,
-    /// Deduplicated and sorted.
+    /// Uppercased, deduplicated, and sorted.
     Routes(Vec<String>),
 }
 
@@ -48,7 +48,7 @@ impl RouteSelection {
             if item.is_empty() || routes.len() >= MAX_ROUTE_IDS {
                 return None;
             }
-            routes.push(item.to_owned());
+            routes.push(item.to_uppercase());
         }
         routes.sort();
         routes.dedup();

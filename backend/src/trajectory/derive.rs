@@ -9,7 +9,7 @@ use super::{
     continuity::ContinuityStatsBatch,
     render_units::build_trip_render,
     snapshot::snapshot_from_persisted_trip,
-    types::{HotSnapshot, TrajectoryConfig},
+    types::{HotSnapshot, TrajectoryConfig, VehicleLocations},
 };
 use crate::operations::{
     ingestor::SourceSnapshot,
@@ -105,22 +105,26 @@ impl TrajectoryDeriver {
                         at,
                     )?;
                     // Positions are WGS84 observations, independent of shape changes.
-                    if let Some(history) = history {
-                        for old in history {
-                            if !input.positions.iter().any(|p| {
-                                p.updated_at == old.updated_at && p.vehicle_id == old.vehicle_id
-                            }) {
-                                input.positions.push(old.clone());
+                    if let VehicleLocations::Live(positions) = &mut input.locations {
+                        if let Some(history) = history {
+                            for old in history {
+                                if !positions.iter().any(|p| {
+                                    p.updated_at == old.updated_at && p.vehicle_id == old.vehicle_id
+                                }) {
+                                    positions.push(old.clone());
+                                }
                             }
                         }
-                    }
-                    input.positions.retain(|p| {
-                        let age = at.duration_since(p.updated_at);
-                        p.geom.is_some() && age >= SignedDuration::ZERO && age <= max_history_age
-                    });
-                    input.positions.sort_by_key(|p| p.updated_at);
-                    if input.positions.len() > 8 {
-                        input.positions.drain(..input.positions.len() - 8);
+                        positions.retain(|p| {
+                            let age = at.duration_since(p.updated_at);
+                            p.geom.is_some()
+                                && age >= SignedDuration::ZERO
+                                && age <= max_history_age
+                        });
+                        positions.sort_by_key(|p| p.updated_at);
+                        if positions.len() > 8 {
+                            positions.drain(..positions.len() - 8);
+                        }
                     }
                     let compatible = prev.filter(|p| p.shape.key == input.shape_key);
                     let computed =
@@ -131,7 +135,10 @@ impl TrajectoryDeriver {
                         computed,
                         render,
                         compatible.is_some(),
-                        input.positions,
+                        match input.locations {
+                            VehicleLocations::Live(positions) => positions,
+                            VehicleLocations::Historical(_) => Vec::new(),
+                        },
                     ))
                 })();
 

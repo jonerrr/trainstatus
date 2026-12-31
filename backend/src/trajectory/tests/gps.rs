@@ -3,7 +3,7 @@ use super::super::{
     geometry::{build_shape_geometry, ordered_stop_distances},
     interpolation::{evaluate_motion, validate_motion},
     tests::distance_to_coord,
-    types::{TrajectoryConfig, TrajectoryStop},
+    types::{TrajectoryConfig, TrajectoryStop, VehicleLocations},
 };
 use super::*;
 use crate::geometry::project_wgs84_point_to_epsg;
@@ -14,6 +14,10 @@ use crate::{
         trip::{BusStopTimeData, StopTimeData},
     },
 };
+fn anchor(trip: &TripSnapshot, g: &ShapeGeometry, source: Source) -> Option<TrajectoryKnot> {
+    live_fix_context(trip, g, source).anchor
+}
+
 fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
     let shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.98, 40.7)]);
     let geometry = build_shape_geometry(&shape, 6538).unwrap();
@@ -30,8 +34,7 @@ fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
         consist_car_count: None,
         consist_car_length_m: None,
         stops: vec![],
-        positions: vec![],
-        recorded_anchor: None,
+        locations: VehicleLocations::Live(vec![]),
         as_of: jiff::Timestamp::from_second(1030).unwrap(),
     };
     assert!(source != Source::MtaSubway);
@@ -69,10 +72,10 @@ fn report(
 fn distinct_fixes_compensate_latency_without_redating_or_smoothing_evidence() {
     for source in [Source::MtaBus, Source::NjtBus] {
         let (mut trip, g) = fixture(source);
-        trip.positions = vec![
+        trip.locations = VehicleLocations::Live(vec![
             report(&trip, &g, source, 1000, 0.0),
             report(&trip, &g, source, 1020, 100.0),
-        ];
+        ]);
         let raw = anchor(&trip, &g, source).unwrap();
         assert_eq!(raw.t_event, 1020.0);
         assert!((raw.s_m - 100.0).abs() < 0.1);
@@ -93,7 +96,7 @@ fn duplicates_out_of_order_and_stationary_fixes_do_not_invent_velocity() {
     let (mut trip, g) = fixture(source);
     let first = report(&trip, &g, source, 1000, 100.0);
     let second = report(&trip, &g, source, 1020, 100.0);
-    trip.positions = vec![second.clone(), first, second];
+    trip.locations = VehicleLocations::Live(vec![second.clone(), first, second]);
     assert_eq!(accepted_fixes(&trip, &g, source).len(), 2);
     let mut knots = vec![];
     compensate(&trip, &g, source, &mut knots, None, None).unwrap();
@@ -103,10 +106,10 @@ fn duplicates_out_of_order_and_stationary_fixes_do_not_invent_velocity() {
 fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected() {
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     let mut initial = vec![];
     let gps_fix = compensate(&trip, &g, source, &mut initial, None, None).unwrap();
     let previous = super::super::types::Trajectory {
@@ -126,10 +129,11 @@ fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected
     assert!((knots[0].s_m - 300.0).abs() < 0.2);
     trip.as_of = jiff::Timestamp::from_second(1200).unwrap();
     assert!(anchor(&trip, &g, source).is_none());
-    trip.positions = vec![report(&trip, &g, source, 1201, 50.0)];
+    trip.locations = VehicleLocations::Live(vec![report(&trip, &g, source, 1201, 50.0)]);
     assert!(anchor(&trip, &g, source).is_none());
-    trip.positions[0].updated_at = trip.as_of;
-    trip.positions[0].geom = Some(geo::Point::new(-72.0, 40.7).into());
+    let mut bad = report(&trip, &g, source, 1200, 50.0);
+    bad.geom = Some(geo::Point::new(-72.0, 40.7).into());
+    trip.locations = VehicleLocations::Live(vec![bad]);
     assert!(anchor(&trip, &g, source).is_none());
 }
 fn stop(id: &str, time: f64, distance: f64) -> TrajectoryStop {
@@ -169,13 +173,14 @@ fn ordered_loop_visits_survive_and_new_gps_retires_a_late_next_stop_report() {
     ];
     let mut fix = report(&trip, &g, source, 1020, 150.0);
     fix.stop_id = Some("A".into());
-    trip.positions = vec![fix];
+    trip.locations = VehicleLocations::Live(vec![fix]);
     assert_eq!(
         next_stop_ceiling(&trip, anchor(&trip, &g, source).unwrap()),
         Some(200.0)
     );
-    trip.positions[0] = report(&trip, &g, source, 1025, 250.0);
-    trip.positions[0].stop_id = Some("A".into());
+    let mut moved = report(&trip, &g, source, 1025, 250.0);
+    moved.stop_id = Some("A".into());
+    trip.locations = VehicleLocations::Live(vec![moved]);
     assert!(next_stop_ceiling(&trip, anchor(&trip, &g, source).unwrap()).is_none());
     assert_eq!(
         resolve_candidates(&trip, vec![(0.0, 0.0), (200.0, 0.0)], 1020.0),
@@ -229,10 +234,10 @@ fn ambiguous_traversals_are_omitted_and_colocated_stops_may_share_distance() {
 fn published_plan_stops_without_another_feed_commit_and_preserves_present_estimate() {
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     trip.stops = vec![stop("C", 1200.0, 1000.0)];
     let computed =
         compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
@@ -251,10 +256,10 @@ fn published_plan_stops_without_another_feed_commit_and_preserves_present_estima
 fn late_stop_inside_cruise_window_does_not_reverse_synthetic_motion() {
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     // The cruise point lands at 1050 s / 250 m; the schedule reaches 200 m later.
     trip.stops = vec![stop("C", 1060.0, 200.0)];
     compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
@@ -266,13 +271,14 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
         for history in [false, true] {
             let (mut trip, g) = fixture(source);
             let (observed_at, observed_distance, present_distance) = if history {
-                trip.positions = vec![
+                trip.locations = VehicleLocations::Live(vec![
                     report(&trip, &g, source, 1000, 0.0),
                     report(&trip, &g, source, 1020, 500.0),
-                ];
+                ]);
                 (1020.0, 500.0, 750.0)
             } else {
-                trip.positions = vec![report(&trip, &g, source, 1030, 100.0)];
+                trip.locations =
+                    VehicleLocations::Live(vec![report(&trip, &g, source, 1030, 100.0)]);
                 (1030.0, 100.0, 100.0)
             };
             let mut next_stop = stop("C", 1031.0, present_distance + 200.0);
@@ -360,18 +366,20 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
         for refresh in (0..600).step_by(10) {
             trip.as_of = jiff::Timestamp::from_second(1000 + refresh).unwrap();
             let observed = 1000 + (refresh - delay).div_euclid(interval) * interval;
-            trip.positions = (0..3)
-                .rev()
-                .map(|i| {
-                    report(
-                        &trip,
-                        &g,
-                        source,
-                        observed - i * interval,
-                        2000.0 + (observed - i * interval - 1000) as f64 * speed,
-                    )
-                })
-                .collect();
+            trip.locations = VehicleLocations::Live(
+                (0..3)
+                    .rev()
+                    .map(|i| {
+                        report(
+                            &trip,
+                            &g,
+                            source,
+                            observed - i * interval,
+                            2000.0 + (observed - i * interval - 1000) as f64 * speed,
+                        )
+                    })
+                    .collect(),
+            );
             let computed = compute_trajectory(
                 Source::NjtBus,
                 &trip,

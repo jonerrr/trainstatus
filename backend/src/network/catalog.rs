@@ -31,6 +31,9 @@ impl CatalogReader {
     pub fn new(index: crate::network::index::NetworkIndex) -> Self {
         Self { index }
     }
+    pub fn is_initialized(&self, source: Source) -> bool {
+        self.index.get(source).is_some()
+    }
     pub async fn response(&self, source: Source) -> Option<Arc<CatalogResponse>> {
         self.index
             .get(source)

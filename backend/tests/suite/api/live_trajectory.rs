@@ -30,6 +30,12 @@ async fn trajectory_live_hot_miss_returns_503_without_ingested_data() {
     let response = server.get("/api/v1/trajectories/mta_bus").await;
     response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     response.assert_header("retry-after", "30");
+
+    let historical = server
+        .get("/api/v1/trajectories/mta_bus?at=1780000000")
+        .await;
+    historical.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    historical.assert_header("retry-after", "30");
 }
 
 #[tokio::test]

@@ -3,13 +3,16 @@ use super::{
     builder::dedup_equal_time_knots,
     geometry::{ShapeGeometry, projection_candidates},
     interpolation::{bounded_prediction_motion, evaluate_motion},
-    types::{GpsFix, TrajectoryKnot, TripSnapshot},
+    types::{GpsFix, TrajectoryKnot, TripSnapshot, VehicleLocations},
 };
-use crate::geometry::{project_point_wgs84_to_epsg, with_wgs84_projectors};
+use crate::geometry::{
+    project_point_wgs84_to_epsg, project_wgs84_point_to_epsg, with_wgs84_projectors,
+};
 use crate::operations::types::position::VehicleObservation;
 use crate::source::Source;
 
 pub const MAX_AGE_S: f64 = 120.0;
+const HISTORICAL_ANCHOR_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 pub const HISTORY_AGE_S: f64 = 240.0;
 pub const MAX_SPEED_MPS: f64 = 30.0;
 pub const EXTRAPOLATION_S: f64 = 30.0;
@@ -28,18 +31,86 @@ pub struct LiveFixContext {
     pub ceiling: Option<f64>,
 }
 
+fn project_point(
+    trip: &TripSnapshot,
+    point: &geo::Point<f64>,
+    observed_at: jiff::Timestamp,
+    max_age: jiff::SignedDuration,
+    geometry: &ShapeGeometry,
+    source: Source,
+) -> Option<TrajectoryKnot> {
+    let age = trip.as_of.duration_since(observed_at);
+    if age < jiff::SignedDuration::ZERO || age > max_age {
+        return None;
+    }
+    if !point.x().is_finite()
+        || !point.y().is_finite()
+        || point.x().abs() > 180.0
+        || point.y().abs() > 90.0
+    {
+        return None;
+    }
+    let projected =
+        project_wgs84_point_to_epsg(point, super::types::source_projected_epsg_code(source))?;
+    let candidates = projection_candidates(&projected, geometry);
+    let time = observed_at.as_microsecond() as f64 / 1_000_000.0;
+    let distance = resolve_candidates(trip, candidates, time)?;
+    Some(TrajectoryKnot::new(
+        time,
+        distance.clamp(0.0, trip.shape_length_m),
+    ))
+}
+
+pub fn single_anchor(
+    trip: &TripSnapshot,
+    geometry: &ShapeGeometry,
+    source: Source,
+) -> Option<TrajectoryKnot> {
+    match &trip.locations {
+        VehicleLocations::Historical(sample) => sample.as_ref().and_then(|s| {
+            project_point(
+                trip,
+                &s.point,
+                s.observed_at,
+                HISTORICAL_ANCHOR_MAX_AGE,
+                geometry,
+                source,
+            )
+        }),
+        VehicleLocations::Live(positions) => {
+            let max_age = jiff::SignedDuration::from_secs(MAX_AGE_S as i64);
+            positions
+                .iter()
+                .filter_map(|position| {
+                    let geo::Geometry::Point(point) = position.geom.as_ref()?.0 else {
+                        return None;
+                    };
+                    let knot = project_point(
+                        trip,
+                        &point,
+                        position.updated_at,
+                        max_age,
+                        geometry,
+                        source,
+                    )?;
+                    Some((position.updated_at, knot))
+                })
+                .max_by_key(|(at, _)| *at)
+                .map(|(_, knot)| knot)
+        }
+    }
+}
+
 pub fn live_fix_context(
     trip: &TripSnapshot,
     geometry: &ShapeGeometry,
     source: Source,
 ) -> LiveFixContext {
-    if trip.recorded_anchor.is_some() {
-        let anchor = super::builder::recorded_anchor_knot(trip, geometry, source);
-        let ceiling = anchor.and_then(|knot| next_stop_ceiling(trip, knot));
+    if matches!(trip.locations, VehicleLocations::Historical(_)) {
         return LiveFixContext {
             fixes: Vec::new(),
-            anchor,
-            ceiling,
+            anchor: single_anchor(trip, geometry, source),
+            ceiling: None,
         };
     }
     let fixes = accepted_fixes(trip, geometry, source);
@@ -61,10 +132,12 @@ pub fn accepted_fixes(
     geometry: &ShapeGeometry,
     source: Source,
 ) -> Vec<AcceptedFix> {
+    let VehicleLocations::Live(positions) = &trip.locations else {
+        return Vec::new();
+    };
     with_wgs84_projectors(6538, |proj_wgs84, proj_target| {
         let now = trip.as_of.as_microsecond() as f64 / 1e6;
-        let mut reports: Vec<&VehicleObservation> = trip
-            .positions
+        let mut reports: Vec<&VehicleObservation> = positions
             .iter()
             .filter(|p| p.data.source() == source && p.geom.is_some())
             .collect();
@@ -131,23 +204,11 @@ pub fn accepted_fixes(
     .unwrap_or_default()
 }
 
-pub fn anchor(
-    trip: &TripSnapshot,
-    geometry: &ShapeGeometry,
-    source: Source,
-) -> Option<TrajectoryKnot> {
-    if trip.recorded_anchor.is_some() {
-        return super::builder::recorded_anchor_knot(trip, geometry, source);
-    }
-    accepted_fixes(trip, geometry, source)
-        .last()
-        .filter(|p| trip.as_of.as_microsecond() as f64 / 1e6 - p.knot.t_event <= MAX_AGE_S)
-        .map(|p| p.knot)
-}
-
 pub fn next_stop_ceiling(trip: &TripSnapshot, anchor: TrajectoryKnot) -> Option<f64> {
-    let report = trip
-        .positions
+    let VehicleLocations::Live(positions) = &trip.locations else {
+        return None;
+    };
+    let report = positions
         .iter()
         .filter(|p| {
             p.geom.is_some()
@@ -180,7 +241,7 @@ pub fn compensate(
     previous: Option<&super::types::Trajectory>,
     precomputed: Option<&LiveFixContext>,
 ) -> Option<GpsFix> {
-    if trip.recorded_anchor.is_some() {
+    if matches!(trip.locations, VehicleLocations::Historical(_)) {
         return None;
     }
     let owned_fixes;

@@ -61,9 +61,7 @@ pub fn compute_trajectory(
         gps_fix.as_ref().map(|_| t_now),
     )?;
     let mut continuity_stats = continuity::ContinuityStats::default();
-    if trip.recorded_anchor.is_none()
-        && let Some(previous) = previous.filter(|p| p.shape.key == shape_geom.path.key)
-    {
+    if let Some(previous) = previous.filter(|p| p.shape.key == shape_geom.path.key) {
         (motion, continuity_stats) = continuity::reconcile(motion, previous, config, t_now);
     }
     continuity_stats.live_anchor_gap_m = generated.stats.live_anchor_gap_m;

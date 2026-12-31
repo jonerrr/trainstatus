@@ -7,7 +7,7 @@ use super::{
     cache::TrajectoryCache,
     geometry::ShapeGeometry,
     snapshot::{GeometryInputs, snapshot_from_geometry},
-    types::TripSnapshot,
+    types::{TripSnapshot, VehicleLocations},
 };
 use crate::operations::history::History;
 use crate::source::Source;
@@ -44,13 +44,12 @@ pub async fn load_historical_inputs(
         match snapshot_from_geometry(
             &trip,
             visits.remove(&trip.id).unwrap_or_default(),
-            vec![],
+            VehicleLocations::Historical(anchors.remove(&trip.id)),
             &geometry,
             cache,
             at,
         ) {
-            Ok((mut input, shape_geom)) => {
-                input.recorded_anchor = anchors.remove(&trip.id);
+            Ok((input, shape_geom)) => {
                 inputs.push((input, shape_geom));
             }
             Err(error) => {

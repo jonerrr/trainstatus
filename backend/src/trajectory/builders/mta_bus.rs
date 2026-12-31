@@ -77,7 +77,7 @@ pub fn generate_bus_knots_with_context(
                 .total_cmp(&b.t_event)
                 .then(a.s_m.total_cmp(&b.s_m))
         });
-    } else if allow_origin_fallback && trip.recorded_anchor.is_none() {
+    } else if allow_origin_fallback {
         let started = trip.started_at.as_microsecond() as f64 / 1e6;
         if let Some(first) = knots.first()
             && first.s_m > 1.0

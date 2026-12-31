@@ -104,6 +104,13 @@ pub struct TrajectoryStop {
     pub stop_data: StopData,
 }
 
+/// Live observations carry multi-fix telemetry; historical reads carry only a recorded GPS anchor.
+#[derive(Clone)]
+pub enum VehicleLocations {
+    Live(Vec<VehicleObservation>),
+    Historical(Option<crate::operations::history::GpsSample>),
+}
+
 /// Normalized per-trip input for knot builders and the engine.
 #[derive(Clone)]
 pub struct TripSnapshot {
@@ -119,8 +126,7 @@ pub struct TripSnapshot {
     pub consist_car_count: Option<i16>,
     pub consist_car_length_m: Option<f32>,
     pub stops: Vec<TrajectoryStop>,
-    pub positions: Vec<VehicleObservation>,
-    pub recorded_anchor: Option<crate::operations::history::GpsSample>,
+    pub locations: VehicleLocations,
     pub as_of: Timestamp,
 }
 

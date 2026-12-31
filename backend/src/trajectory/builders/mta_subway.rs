@@ -1,4 +1,3 @@
-use crate::geometry::{project_point_onto_line, project_wgs84_point_to_epsg};
 use crate::network::types::stop::{PlatformEdge, StopData};
 use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
@@ -104,53 +103,6 @@ impl MtaSubwayBuilder {
             filtered
         }
     }
-
-    fn vehicle_anchor_knot(
-        trip: &TripSnapshot,
-        shape_geom: &ShapeGeometry,
-    ) -> Option<TrajectoryKnot> {
-        if trip.recorded_anchor.is_some() {
-            return super::super::builder::recorded_anchor_knot(
-                trip,
-                shape_geom,
-                Source::MtaSubway,
-            );
-        }
-        let now = trip.as_of.as_microsecond() as f64 / 1e6;
-        let position = trip
-            .positions
-            .iter()
-            .filter(|position| {
-                let age = now - position.updated_at.as_microsecond() as f64 / 1e6;
-                (0.0..=super::super::gps::MAX_AGE_S).contains(&age)
-                    && matches!(
-                        position.geom.as_ref().map(|g| &g.0),
-                        Some(geo::Geometry::Point(point))
-                            if point.x().is_finite()
-                                && point.y().is_finite()
-                                && point.x().abs() <= 180.0
-                                && point.y().abs() <= 90.0
-                    )
-            })
-            .max_by_key(|position| position.updated_at)?;
-        let Some(geo::Geometry::Point(point)) = position.geom.as_ref().map(|g| &g.0) else {
-            return None;
-        };
-        let projected_point = project_wgs84_point_to_epsg(
-            point,
-            super::super::types::source_projected_epsg_code(Source::MtaSubway),
-        )?;
-        let projected_s = project_point_onto_line(
-            &projected_point,
-            &shape_geom.projected_line,
-            &shape_geom.cum_dist,
-        )?;
-
-        Some(TrajectoryKnot::new(
-            now,
-            projected_s.clamp(0.0, trip.shape_length_m),
-        ))
-    }
 }
 
 impl MtaSubwayBuilder {
@@ -207,7 +159,8 @@ impl MtaSubwayBuilder {
         });
 
         let mut stats = KnotGenerationStats::default();
-        if let Some(anchor) = Self::vehicle_anchor_knot(trip, shape_geom) {
+        if let Some(anchor) = super::super::gps::single_anchor(trip, shape_geom, Source::MtaSubway)
+        {
             stats.live_anchor_gap_m = all_knots.first().map(|k| (anchor.s_m - k.s_m).abs());
             let original_len = all_knots.len();
             retain_anchor_consistent_knots(&mut all_knots, &anchor);

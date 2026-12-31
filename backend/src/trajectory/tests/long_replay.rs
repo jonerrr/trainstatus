@@ -5,7 +5,7 @@ use super::super::{
     continuity::ContinuityDiscardReason,
     geometry::build_shape_geometry,
     interpolation::evaluate_motion,
-    types::{TrajectoryConfig, TrajectoryStop, TripSnapshot},
+    types::{TrajectoryConfig, TrajectoryStop, TripSnapshot, VehicleLocations},
 };
 use crate::{
     network::types::stop::{MtaSubwayStopData, NjtBusStopData, StopData},
@@ -61,8 +61,7 @@ fn trip() -> (TripSnapshot, super::super::geometry::ShapeGeometry) {
             consist_car_count: Some(8),
             consist_car_length_m: Some(18.288),
             stops: vec![],
-            positions: vec![],
-            recorded_anchor: None,
+            locations: VehicleLocations::Live(vec![]),
             as_of: at(0),
         },
         geometry,

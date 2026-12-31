@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use super::super::{
     cache::TrajectoryCache,
     snapshot::{GeometryInputs, snapshot_from_geometry},
+    types::VehicleLocations,
 };
 use crate::{
     network::{
@@ -63,9 +64,16 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         stops: &stops,
         shapes: &shapes,
     };
-    let error = snapshot_from_geometry(&trip, calls.clone(), vec![], &inputs, &cache, at)
-        .err()
-        .expect("a relocated stop must reject historical interpolation");
+    let error = snapshot_from_geometry(
+        &trip,
+        calls.clone(),
+        VehicleLocations::Historical(None),
+        &inputs,
+        &cache,
+        at,
+    )
+    .err()
+    .expect("a relocated stop must reject historical interpolation");
     assert!(error.to_string().contains("incompatible"));
     stops.get_mut("relocated").unwrap().geom = geo::Point::new(-73.9, 40.75).into();
     let inputs = GeometryInputs {
@@ -75,7 +83,15 @@ async fn relocated_stop_cannot_anchor_a_retained_shape() {
         stops: &stops,
         shapes: &shapes,
     };
-    let (usable, _) = snapshot_from_geometry(&trip, calls, vec![], &inputs, &cache, at).unwrap();
+    let (usable, _) = snapshot_from_geometry(
+        &trip,
+        calls,
+        VehicleLocations::Historical(None),
+        &inputs,
+        &cache,
+        at,
+    )
+    .unwrap();
     assert_eq!(usable.stops[0].stop_id, "relocated");
     assert!(usable.stops[0].stop_distance_m > 0.0);
     assert!(usable.stops[0].stop_distance_m < usable.shape_length_m);
@@ -156,8 +172,13 @@ async fn live_and_history_resolve_loop_visits_by_sequence_instead_of_arrival_ord
             stops: &stops,
             shapes: &shapes,
         };
+        let locations = if historical {
+            VehicleLocations::Historical(None)
+        } else {
+            VehicleLocations::Live(vec![])
+        };
         let (snapshot, _) =
-            snapshot_from_geometry(&trip, calls.clone(), vec![], &inputs, &cache, at).unwrap();
+            snapshot_from_geometry(&trip, calls.clone(), locations, &inputs, &cache, at).unwrap();
         assert_eq!(
             snapshot
                 .stops

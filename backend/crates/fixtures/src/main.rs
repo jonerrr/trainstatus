@@ -13,6 +13,7 @@ const DEFAULT_ROOT: &str = "tests/fixtures";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    init_logging()?;
     let mut args = env::args().skip(1).collect::<Vec<_>>();
     let Some(command) = args.first().cloned() else {
         print_usage();
@@ -41,6 +42,22 @@ async fn main() -> Result<()> {
             anyhow::bail!("unknown command: {command}");
         }
     }
+}
+
+fn init_logging() -> Result<()> {
+    let Ok(filter) = env::var("RUST_LOG") else {
+        return Ok(());
+    };
+    if filter.trim().is_empty() {
+        return Ok(());
+    }
+    let env_filter =
+        tracing_subscriber::EnvFilter::try_new(filter).context("invalid RUST_LOG filter")?;
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(env_filter)
+        .try_init();
+    Ok(())
 }
 
 fn list_failures(args: Vec<String>) -> Result<()> {

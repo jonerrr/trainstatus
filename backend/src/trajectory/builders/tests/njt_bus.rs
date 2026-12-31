@@ -1,7 +1,7 @@
 use super::super::super::{
     calculator::compute_trajectory,
     geometry::build_shape_geometry,
-    types::{TrajectoryConfig, TrajectoryStop},
+    types::{TrajectoryConfig, TrajectoryKnot, TrajectoryStop, VehicleLocations},
 };
 use super::*;
 use crate::network::types::stop::{NjtBusStopData, StopData};
@@ -41,8 +41,7 @@ fn trip() -> (TripSnapshot, ShapeGeometry) {
             consist_car_count: None,
             consist_car_length_m: None,
             stops,
-            positions: vec![],
-            recorded_anchor: None,
+            locations: VehicleLocations::Live(vec![]),
             as_of: jiff::Timestamp::from_second(1060).unwrap(),
         },
         geometry,
@@ -85,7 +84,7 @@ fn schedule_fallback_preserves_reported_dwell_and_motion() {
 #[test]
 fn gps_uses_observation_time_and_next_stop_ceiling() {
     let (mut t, g) = trip();
-    t.positions.push(position(&t, 1050, -73.9975));
+    t.locations = VehicleLocations::Live(vec![position(&t, 1050, -73.9975)]);
     let k = knots(&t, &g);
     assert!(k.stats.live_anchor_gap_m.is_some());
     let anchor = k.knots.iter().find(|k| k.t_event == 1050.0).unwrap();
@@ -107,18 +106,41 @@ fn stale_future_offroute_and_invalid_gps_fall_back_to_schedule() {
         (1050, -73.0),
         (1050, f64::NAN),
     ] {
-        t.positions = vec![position(&t, time, lon)];
+        t.locations = VehicleLocations::Live(vec![position(&t, time, lon)]);
         assert_eq!(knots(&t, &g).knots, expected);
     }
 }
 #[test]
 fn newest_usable_fix_wins_and_behind_stop_does_not_truncate() {
     let (mut t, g) = trip();
-    t.positions = vec![position(&t, 1020, -73.9975), position(&t, 1050, -73.993)];
+    t.locations = VehicleLocations::Live(vec![
+        position(&t, 1020, -73.9975),
+        position(&t, 1050, -73.993),
+    ]);
     let k = knots(&t, &g);
     assert!(k.knots.iter().any(|k| k.t_event == 1050.0));
     assert!(k.knots.iter().any(|k| k.s_m == t.shape_length_m));
 }
+#[test]
+fn offroute_recorded_anchor_uses_origin_fallback() {
+    let (mut t, g) = trip();
+    t.stops.retain(|stop| stop.stop_distance_m > 1.0);
+    t.locations = VehicleLocations::Historical(Some(crate::operations::history::GpsSample {
+        observed_at: jiff::Timestamp::from_second(1050).unwrap(),
+        point: Point::new(-73.0, 40.7),
+    }));
+    let expected = knots(
+        &TripSnapshot {
+            locations: VehicleLocations::Historical(None),
+            ..t.clone()
+        },
+        &g,
+    )
+    .knots;
+    assert_eq!(expected[0], TrajectoryKnot::new(900.0, 0.0));
+    assert_eq!(knots(&t, &g).knots, expected);
+}
+
 #[test]
 fn rejects_non_finite_stop_times() {
     let (mut t, g) = trip();
