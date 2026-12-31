@@ -21,12 +21,12 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
     owners.network.persist(dataset).await.unwrap();
     let now = jiff::Timestamp::from_second(Timestamp::now().as_second()).unwrap();
     let start = now - SignedDuration::from_hours(2);
-    let alert_id = AlertId::new(Source::MtaBus, "projection", start);
+    let alert_id = AlertId::new(Source::MtaBus, "projection", Some(start));
     let mut alert = MtaAlert {
         details: AlertDetails {
             id: alert_id,
             original_id: "projection".into(),
-            created_at: start,
+            created_at: Some(start),
             updated_at: now,
             recorded_at: now,
             translations: vec![
@@ -57,11 +57,11 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
             ],
             active_periods: vec![
                 ActivePeriod {
-                    start_time: start,
+                    start_time: Some(start),
                     end_time: Some(now + SignedDuration::from_hours(1)),
                 },
                 ActivePeriod {
-                    start_time: now - SignedDuration::from_hours(1),
+                    start_time: Some(now - SignedDuration::from_hours(1)),
                     end_time: None,
                 },
             ],
@@ -156,13 +156,17 @@ async fn alerts_project_owned_collections_with_unix_seconds() {
             ])
         );
     }
-    alert.details.active_periods[1].end_time = Some(now + SignedDuration::from_hours(3));
+    alert.details.active_periods[1] = ActivePeriod {
+        start_time: None,
+        end_time: Some(now + SignedDuration::from_hours(3)),
+    };
     owners
         .alerts
         .save_all(AlertCollection::MtaBus(vec![alert]))
         .await
         .unwrap();
     let ended: Value = server.get("/alerts/mta_bus").await.json();
+    assert!(ended["alerts"][0].get("start_time").is_none());
     assert_eq!(
         ended["alerts"][0]["end_time"],
         json!((now + SignedDuration::from_hours(3)).as_second())
@@ -174,13 +178,12 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
     let ctx = TestContext::new();
     let owners = ctx.owners();
     let observed = crate::support::fixed_time();
-    let created = observed - SignedDuration::from_hours(1);
     owners
         .alerts
         .save_all(AlertCollection::NjtBus(vec![AlertDetails {
-            id: AlertId::new(Source::NjtBus, "feed-scoped", created),
+            id: AlertId::new(Source::NjtBus, "feed-scoped", None),
             original_id: "feed-scoped".into(),
-            created_at: created,
+            created_at: None,
             updated_at: observed,
             recorded_at: observed,
             translations: vec![AlertTranslation {
@@ -218,7 +221,7 @@ async fn feed_scoped_alerts_have_no_fabricated_provider_period() {
         let alert = &body["alerts"][0];
         assert_eq!(
             alert["id"],
-            AlertId::new(Source::NjtBus, "feed-scoped", created).to_hex()
+            AlertId::new(Source::NjtBus, "feed-scoped", None).to_hex()
         );
         assert!(alert.get("alert_type").is_none());
         assert_eq!(alert["header"], json!({"text": "Feed-scoped notice"}));

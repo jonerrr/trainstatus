@@ -1,10 +1,10 @@
 use super::*;
-use crate::feed::{TranslatedString, translated_string::Translation};
+use crate::feed::{TimeRange, TranslatedString, translated_string::Translation};
 
 #[test]
-fn alert_without_active_period_is_preserved_for_observed_presence() {
+fn alerts_without_starts_keep_the_same_identity_across_polls() {
     let at: Timestamp = "2025-05-01T12:00:00Z".parse().unwrap();
-    let alert = Alert {
+    let mut alert = Alert {
         description_text: Some(TranslatedString {
             translation: vec![Translation {
                 text: "Service detour".into(),
@@ -13,9 +13,24 @@ fn alert_without_active_period_is_preserved_for_observed_presence() {
         }),
         ..Default::default()
     };
-    let parsed = NjtBusAlerts
-        .process_alert("njt-no-period".into(), alert, at)
-        .expect("missing active_period must not drop NJT alert");
-    assert_eq!(parsed.created_at, at);
-    assert!(parsed.active_periods.is_empty());
+    for periods in [
+        vec![],
+        vec![TimeRange {
+            start: None,
+            end: Some(1_800_000_000),
+        }],
+    ] {
+        alert.active_period = periods;
+        let parse = |when| {
+            NjtBusAlerts
+                .process_alert("undated".into(), alert.clone(), when)
+                .unwrap()
+        };
+        let first = parse(at);
+        let later = parse(at + jiff::SignedDuration::from_mins(1));
+        assert_eq!(first.created_at, None);
+        assert_eq!(first.id, later.id);
+        assert_ne!(first.recorded_at, later.recorded_at);
+        assert_eq!(first.active_periods.len(), alert.active_period.len());
+    }
 }

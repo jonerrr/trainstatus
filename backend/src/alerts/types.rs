@@ -19,12 +19,14 @@ impl AlertId {
         to_hex(&self.0)
     }
 
-    pub fn new(source: Source, original_id: &str, created_at: Timestamp) -> Self {
+    pub fn new(source: Source, original_id: &str, created_at: Option<Timestamp>) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(source.as_str().as_bytes());
         hash.update(&(original_id.len() as u64).to_le_bytes());
         hash.update(original_id.as_bytes());
-        hash.update(&created_at.as_microsecond().to_le_bytes());
+        if let Some(created_at) = created_at {
+            hash.update(&created_at.as_microsecond().to_le_bytes());
+        }
         Self(*hash.finalize().as_bytes())
     }
 }
@@ -52,7 +54,7 @@ impl<'de> Deserialize<'de> for AlertId {
 pub struct AlertDetails {
     pub id: AlertId,
     pub original_id: String,
-    pub created_at: Timestamp,
+    pub created_at: Option<Timestamp>,
     pub updated_at: Timestamp,
     pub recorded_at: Timestamp,
     pub translations: Vec<AlertTranslation>,
@@ -168,19 +170,8 @@ pub enum AlertData {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivePeriod {
-    pub start_time: Timestamp,
+    pub start_time: Option<Timestamp>,
     pub end_time: Option<Timestamp>,
-}
-
-/// Feed-presence history for alerts with no provider-declared `active_period` windows.
-///
-/// Each window is `[first_seen, ended_at)` where `first_seen` is the first successful collection
-/// `recorded_at` and `ended_at` (exclusive) is set only when the alert is missing from a later
-/// successful membership snapshot for its source. A reappearance after absence starts a new window.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InferredPresenceWindow {
-    pub first_seen: Timestamp,
-    pub ended_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

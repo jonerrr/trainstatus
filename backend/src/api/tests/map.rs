@@ -303,9 +303,9 @@ fn api_alert_prefers_english_plain_over_non_english_html() {
     let now = jiff::Timestamp::from_second(1_780_000_000).unwrap();
     let alert = Alert {
         details: AlertDetails {
-            id: AlertId::new(Source::NjtBus, "lang", now),
+            id: AlertId::new(Source::NjtBus, "lang", Some(now)),
             original_id: "lang".into(),
-            created_at: now,
+            created_at: Some(now),
             updated_at: now,
             recorded_at: now,
             translations: vec![

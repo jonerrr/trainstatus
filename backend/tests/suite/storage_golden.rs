@@ -192,12 +192,12 @@ async fn build_golden_store(data_root: &Path, archive_root: &Path) {
     let moved = local.ingestor.run_archive_maintenance().unwrap();
     assert_eq!(moved, 1);
 
-    let alert_id = AlertId::new(Source::MtaBus, "golden-alert", cold_at);
+    let alert_id = AlertId::new(Source::MtaBus, "golden-alert", Some(cold_at));
     let collection = AlertCollection::MtaBus(vec![MtaAlert {
         details: AlertDetails {
             id: alert_id,
             original_id: "golden-alert".into(),
-            created_at: cold_at,
+            created_at: Some(cold_at),
             updated_at: hot_at,
             recorded_at: hot_at,
             translations: vec![AlertTranslation {
@@ -207,7 +207,7 @@ async fn build_golden_store(data_root: &Path, archive_root: &Path) {
                 text: "M15 golden alert".into(),
             }],
             active_periods: vec![ActivePeriod {
-                start_time: cold_at,
+                start_time: Some(cold_at),
                 end_time: Some(hot_at + SignedDuration::from_hours(1)),
             }],
             entities: vec![AffectedEntity {

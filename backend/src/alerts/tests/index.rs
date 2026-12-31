@@ -32,9 +32,9 @@ fn at(value: &str) -> Timestamp {
 fn alert(id: &str, start: &str, end: Option<&str>) -> AlertDetails {
     let start = at(start);
     AlertDetails {
-        id: AlertId::new(Source::NjtBus, id, start),
+        id: AlertId::new(Source::NjtBus, id, Some(start)),
         original_id: id.into(),
-        created_at: start,
+        created_at: Some(start),
         updated_at: start,
         recorded_at: start,
         translations: vec![AlertTranslation {
@@ -44,7 +44,7 @@ fn alert(id: &str, start: &str, end: Option<&str>) -> AlertDetails {
             text: id.into(),
         }],
         active_periods: vec![ActivePeriod {
-            start_time: start,
+            start_time: Some(start),
             end_time: end.map(at),
         }],
         entities: vec![AffectedEntity {
@@ -376,8 +376,10 @@ async fn repeated_content_partial_changes_and_empty_polls_preserve_committed_clo
     assert!(third.generation > second.generation);
     let third_ref = third
         .current
-        .values()
-        .find(|head| head.content_hash != second_ref.content_hash && head.periods.is_empty())
+        .get(&AlertKey {
+            created_at: notice.created_at,
+            original_id: notice.original_id.clone(),
+        })
         .unwrap();
     assert_eq!(third_ref.recorded_at, notice.recorded_at);
     assert_eq!(third_ref.updated_at, notice.updated_at);
@@ -410,33 +412,21 @@ async fn repeated_content_partial_changes_and_empty_polls_preserve_committed_clo
 async fn live_cache_uses_injected_clock_for_ttl_expiry() {
     let root = TestRoot::new();
     let start = at("2025-05-01T12:00:00Z");
-    let end = at("2025-05-01T12:00:25Z");
     let clock_state = Arc::new(StdMutex::new(start));
     let store = root.open_with_clock(Clock::Recorded(Arc::clone(&clock_state)));
-    let notice = alert(
-        "expiring",
-        "2025-05-01T12:00:00Z",
-        Some("2025-05-01T12:00:25Z"),
-    );
+    let notice = alert("ongoing", "2025-05-01T12:00:00Z", None);
     store
         .save_all(AlertCollection::NjtBus(vec![notice]))
         .await
         .unwrap();
-    assert_eq!(store.get_all(Source::NjtBus, None).await.unwrap().len(), 1);
+    let cached = store.load_live_cached(Source::NjtBus).await.unwrap();
+    *clock_state.lock().unwrap() = start + SignedDuration::from_secs(29);
+    let before = store.load_live_cached(Source::NjtBus).await.unwrap();
+    assert!(Arc::ptr_eq(&cached, &before));
 
-    // Within 30s TTL the cached live result is still served.
-    *clock_state.lock().unwrap() = end + SignedDuration::from_secs(2);
-    assert_eq!(store.get_all(Source::NjtBus, None).await.unwrap().len(), 1);
-
-    // Past 30s TTL the cache expires and re-evaluates active_at against the injected clock.
-    *clock_state.lock().unwrap() = start + SignedDuration::from_secs(31);
-    assert!(
-        store
-            .get_all(Source::NjtBus, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    *clock_state.lock().unwrap() = start + SignedDuration::from_secs(30);
+    let after = store.load_live_cached(Source::NjtBus).await.unwrap();
+    assert!(!Arc::ptr_eq(&cached, &after));
 }
 
 #[tokio::test]
@@ -450,7 +440,7 @@ async fn duplicate_active_periods_with_same_start_and_distinct_end_are_preserved
         Some("2025-06-01T02:00:00Z"),
     );
     notice.active_periods.push(ActivePeriod {
-        start_time: start,
+        start_time: Some(start),
         end_time: Some(at("2025-06-01T05:00:00Z")),
     });
     store
@@ -700,7 +690,133 @@ async fn tombstones_inferred_presence_and_mta_freshness_survive_reopen() {
         .find(|(k, _)| k.original_id == inferred.original_id)
         .map(|(_, entry)| entry)
         .expect("inferred alert retained in open page");
-    assert_eq!(inferred_entry.inferred_presence.len(), 2);
-    assert!(inferred_entry.inferred_presence[0].ended_at.is_some());
-    assert!(inferred_entry.inferred_presence[1].ended_at.is_none());
+    assert_eq!(inferred_entry.windows.len(), 2);
+    assert!(inferred_entry.windows[0].end.is_some());
+    assert!(inferred_entry.windows[1].end.is_none());
+}
+
+#[tokio::test]
+async fn end_only_period_keeps_first_observation_through_edits_omission_and_reopen() {
+    let root = TestRoot::new();
+    let first = at("2025-01-31T23:50:00Z");
+    let end = at("2025-02-01T00:10:00Z");
+    let clock = Arc::new(StdMutex::new(first));
+    let store = root.open_with_clock(Clock::Recorded(Arc::clone(&clock)));
+    let mut notice = alert(
+        "end-only",
+        "2025-01-31T23:50:00Z",
+        Some("2025-02-01T00:10:00Z"),
+    );
+    notice.created_at = None;
+    notice.active_periods[0].start_time = None;
+    store
+        .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
+        .await
+        .unwrap();
+
+    notice.recorded_at = first + SignedDuration::from_mins(3);
+    *clock.lock().unwrap() = notice.recorded_at;
+    notice.translations[0].text = "revised".into();
+    store
+        .save_all(AlertCollection::NjtBus(vec![notice.clone()]))
+        .await
+        .unwrap();
+    store
+        .save_all(AlertCollection::NjtBus(vec![]))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_all(Source::NjtBus, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+
+    let store = root.open_with_clock(Clock::Recorded(Arc::clone(&clock)));
+    let read = |when| store.get_all(Source::NjtBus, Some(when));
+    assert!(
+        read(first - SignedDuration::from_secs(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let records = read(first).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].translations[0].text, "revised");
+    assert_eq!(records[0].active_periods[0].start_time, None);
+    assert_eq!(
+        read(end - SignedDuration::from_secs(1))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(read(end).await.unwrap().is_empty());
+
+    notice.recorded_at = first + SignedDuration::from_mins(5);
+    *clock.lock().unwrap() = notice.recorded_at;
+    store
+        .save_all(AlertCollection::NjtBus(vec![notice]))
+        .await
+        .unwrap();
+    assert_eq!(read(first).await.unwrap().len(), 1);
+    let state = source_state(&store, Source::NjtBus);
+    let manifest = state.manifest.read().await;
+    assert!(manifest.open.is_empty());
+    let page = &manifest.months[&(2025, 1)][0];
+    assert_eq!((page.earliest_start, page.max_end), (first, Some(end)));
+}
+
+#[test]
+fn each_end_only_period_gets_its_own_start_even_when_periods_are_reordered() {
+    let first = at("2025-03-01T00:00:00Z");
+    let later = first + SignedDuration::from_hours(1);
+    let declared = ActivePeriod {
+        start_time: Some(first),
+        end_time: None,
+    };
+    let end_only = |hours| ActivePeriod {
+        start_time: None,
+        end_time: Some(first + SignedDuration::from_hours(hours)),
+    };
+    let prior = effective_windows(&[declared.clone(), end_only(2)], &[], first);
+    let windows = effective_windows(
+        &[end_only(3), end_only(2), declared, end_only(-1)],
+        &prior,
+        later,
+    );
+    assert_eq!(windows[0].start, later);
+    assert_eq!(windows[1], prior[1]);
+    assert_eq!(windows[2], prior[0]);
+    assert_eq!(Some(windows[3].start), windows[3].end);
+}
+
+#[tokio::test]
+async fn live_cache_and_history_follow_half_open_windows_within_ttl() {
+    let root = TestRoot::new();
+    let now = at("2025-01-01T00:00:00Z");
+    let clock = Arc::new(StdMutex::new(now));
+    let store = root.open_with_clock(Clock::Recorded(Arc::clone(&clock)));
+    let mut notice = alert(
+        "short",
+        "2025-01-01T00:00:05Z",
+        Some("2025-01-01T00:00:10Z"),
+    );
+    notice.recorded_at = now;
+    store
+        .save_all(AlertCollection::NjtBus(vec![notice]))
+        .await
+        .unwrap();
+    for (seconds, expected) in [(0, 0), (5, 1), (9, 1), (10, 0)] {
+        let when = now + SignedDuration::from_secs(seconds);
+        *clock.lock().unwrap() = when;
+        for query in [None, Some(when)] {
+            assert_eq!(
+                store.get_all(Source::NjtBus, query).await.unwrap().len(),
+                expected
+            );
+        }
+    }
 }

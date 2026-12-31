@@ -35,30 +35,30 @@ pub fn mta_translations(alert: &Alert) -> Vec<AlertTranslation> {
     translations
 }
 
+fn timestamp_from_gtfs(raw: u64) -> Option<Timestamp> {
+    i64::try_from(raw)
+        .ok()
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+}
+
 pub fn active_periods(alert: &Alert) -> Vec<ActivePeriod> {
     alert
         .active_period
         .iter()
         .filter_map(|period| {
-            let start = i64::try_from(period.start?)
-                .ok()
-                .and_then(|s| Timestamp::from_second(s).ok())?;
-            let end = match period.end {
-                Some(raw_end) => {
-                    let end = i64::try_from(raw_end)
-                        .ok()
-                        .and_then(|s| Timestamp::from_second(s).ok())?;
-                    if end < start {
-                        return None;
-                    }
-                    Some(end)
-                }
-                None => None,
-            };
-            Some(ActivePeriod {
-                start_time: start,
-                end_time: end,
-            })
+            let start = period.start.and_then(timestamp_from_gtfs);
+            let end = period.end.and_then(timestamp_from_gtfs);
+            if period.start.is_some() && start.is_none() || period.end.is_some() && end.is_none() {
+                return None;
+            }
+            match (start, end) {
+                (None, None) => None,
+                (Some(start), Some(end)) if end <= start => None,
+                (start_time, end_time) => Some(ActivePeriod {
+                    start_time,
+                    end_time,
+                }),
+            }
         })
         .collect()
 }
@@ -85,9 +85,9 @@ pub fn mta_alert<T: GtfsAlertSource>(
             clone_id: mercury.clone_id.clone(),
         },
         details: AlertDetails {
-            id: AlertId::new(adapter.source(), &entity_id, created_at),
+            id: AlertId::new(adapter.source(), &entity_id, Some(created_at)),
             original_id: entity_id,
-            created_at,
+            created_at: Some(created_at),
             updated_at,
             recorded_at: at,
             translations: mta_translations(&alert),

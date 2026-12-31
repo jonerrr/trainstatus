@@ -64,6 +64,6 @@ fn route_only_alert_is_skipped_and_undated_alert_uses_observed_presence() {
     let parsed = NjtBusAlerts
         .process_alert("undated".into(), undated, observed_at)
         .expect("undated NJT alert should use observed presence");
-    assert_eq!(parsed.created_at, observed_at);
+    assert_eq!(parsed.created_at, None);
     assert!(parsed.active_periods.is_empty());
 }

@@ -34,18 +34,12 @@ impl GtfsAlertSource for NjtBusAlerts {
     }
 
     fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert> {
-        // Derive a stable created_at from the first active period start time so repeated
-        // runs upsert to the same row on (created_at, original_id, source). Alerts without
-        // declared active periods use observed-presence windows anchored at `at`.
-        let first_period_start = alert
-            .active_period
-            .first()
-            .and_then(|ap| ap.start)
-            .and_then(|s| i64::try_from(s).ok())
-            .and_then(|s| Timestamp::from_second(s).ok());
-
-        let created_at = first_period_start.unwrap_or(at);
-
+        // NJT has no creation clock. A poll timestamp would give undated alerts a new ID every poll.
+        let active_periods = active_periods(&alert);
+        let created_at = active_periods
+            .iter()
+            .filter_map(|period| period.start_time)
+            .min();
         let alert_id = AlertId::new(Source::NjtBus, &entity_id, created_at);
 
         let mut translations = Vec::new();
@@ -74,8 +68,6 @@ impl GtfsAlertSource for NjtBusAlerts {
             );
             return None;
         }
-
-        let active_periods = active_periods(&alert);
 
         // TODO: maybe also handle agency_id. from what i've seen its only "NJB"
         let affected_entities: Vec<AffectedEntity> = alert

@@ -3,7 +3,7 @@
 
 use super::types::{
     ActivePeriod, AffectedEntity, Alert, AlertCollection, AlertData, AlertDetails, AlertId,
-    AlertTranslation, InferredPresenceWindow,
+    AlertTranslation,
 };
 use crate::network::index::NetworkIndex;
 use crate::source::Source;
@@ -73,7 +73,7 @@ fn alert_content_weight(content: &AlertContent) -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AlertKey {
-    created_at: Timestamp,
+    created_at: Option<Timestamp>,
     original_id: String,
 }
 
@@ -115,7 +115,7 @@ struct AlertContent {
     id: AlertId,
     source: Source,
     original_id: String,
-    created_at: Timestamp,
+    created_at: Option<Timestamp>,
     data: AlertData,
     translations: Vec<AlertTranslation>,
     active_periods: Vec<ActivePeriod>,
@@ -128,56 +128,41 @@ struct AlertHead {
     content_hash: ContentId,
     updated_at: Timestamp,
     recorded_at: Timestamp,
-    periods: Vec<ActivePeriod>,
-    inferred_presence: Vec<InferredPresenceWindow>,
+    windows: Vec<EffectiveWindow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum WindowOrigin {
+    Declared,
+    EndOnly,
+    Presence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EffectiveWindow {
+    start: Timestamp,
+    end: Option<Timestamp>,
+    origin: WindowOrigin,
 }
 
 impl AlertHead {
-    fn uses_inferred(&self) -> bool {
-        self.periods.is_empty()
-    }
-
     fn is_open(&self) -> bool {
-        if self.uses_inferred() {
-            self.inferred_presence
-                .iter()
-                .any(|window| window.ended_at.is_none())
-        } else {
-            self.periods.iter().any(|period| period.end_time.is_none())
-        }
+        self.windows.iter().any(|window| window.end.is_none())
     }
 
     fn time_bounds(&self) -> (Timestamp, Option<Timestamp>) {
-        if self.uses_inferred() {
-            let earliest = self
-                .inferred_presence
-                .iter()
-                .map(|window| window.first_seen)
-                .min()
-                .unwrap_or(self.recorded_at);
-            let max_end = if self.is_open() {
-                None
-            } else {
-                self.inferred_presence
-                    .iter()
-                    .filter_map(|window| window.ended_at)
-                    .max()
-            };
-            (earliest, max_end)
+        let earliest = self
+            .windows
+            .iter()
+            .map(|window| window.start)
+            .min()
+            .expect("non-empty effective windows");
+        let max_end = if self.is_open() {
+            None
         } else {
-            let earliest = self
-                .periods
-                .iter()
-                .map(|period| period.start_time)
-                .min()
-                .expect("declared periods non-empty");
-            let max_end = if self.is_open() {
-                None
-            } else {
-                self.periods.iter().filter_map(|p| p.end_time).max()
-            };
-            (earliest, max_end)
-        }
+            self.windows.iter().filter_map(|window| window.end).max()
+        };
+        (earliest, max_end)
     }
 
     fn month_key(&self) -> MonthKey {
@@ -186,15 +171,9 @@ impl AlertHead {
     }
 
     fn active_at(&self, at: Timestamp) -> bool {
-        if self.uses_inferred() {
-            self.inferred_presence
-                .iter()
-                .any(|w| w.first_seen <= at && w.ended_at.is_none_or(|end| at < end))
-        } else {
-            self.periods
-                .iter()
-                .any(|p| p.start_time <= at && p.end_time.is_none_or(|end| end >= at))
-        }
+        self.windows
+            .iter()
+            .any(|window| window.start <= at && window.end.is_none_or(|end| at < end))
     }
 }
 
@@ -209,8 +188,8 @@ struct PageDescriptor {
     page: RecordRef,
     earliest_start: Timestamp,
     max_end: Option<Timestamp>,
-    min_created_at: Timestamp,
-    max_created_at: Timestamp,
+    min_created_at: Option<Timestamp>,
+    max_created_at: Option<Timestamp>,
     content_blocks: Vec<ContentId>,
 }
 
@@ -225,6 +204,16 @@ struct SourceManifest {
 }
 
 impl SourceManifest {
+    fn next_boundary(&self, at: Timestamp) -> Option<Timestamp> {
+        self.current
+            .values()
+            .flat_map(|head| &head.windows)
+            .flat_map(|window| [Some(window.start), window.end])
+            .flatten()
+            .filter(|&bound| bound > at)
+            .min()
+    }
+
     fn empty(source: Source) -> Self {
         Self {
             schema_version: ALERTS_SCHEMA_VERSION,
@@ -254,6 +243,7 @@ impl BucketId {
 }
 
 struct CachedLiveAlerts {
+    next_boundary: Option<Timestamp>,
     alerts: Vec<Alert>,
     encoded: OnceLock<(Bytes, String)>,
 }
@@ -298,7 +288,10 @@ impl SourceAlerts {
         let mut slot = self.live_cache.lock().unwrap();
         if let Some((cached_at, cached)) = slot.as_ref() {
             let elapsed = now.duration_since(*cached_at);
-            if elapsed >= SignedDuration::ZERO && elapsed < ttl {
+            if elapsed >= SignedDuration::ZERO
+                && elapsed < ttl
+                && cached.next_boundary.is_none_or(|bound| now < bound)
+            {
                 return Some(Arc::clone(cached));
             }
             *slot = None;
@@ -401,6 +394,7 @@ impl Alerts {
         state.pin_registry.register(&manifest);
         let alerts = self.query_current(&manifest, source, now).await?;
         let cached = Arc::new(CachedLiveAlerts {
+            next_boundary: manifest.next_boundary(now),
             alerts,
             encoded: OnceLock::new(),
         });
@@ -453,7 +447,7 @@ impl Alerts {
             let mut visit_descriptors = |descriptors: &[PageDescriptor]| -> anyhow::Result<()> {
                 for descriptor in descriptors {
                     if descriptor.earliest_start > at
-                        || descriptor.max_end.is_some_and(|end| at > end)
+                        || descriptor.max_end.is_some_and(|end| at >= end)
                     {
                         continue;
                     }
@@ -564,6 +558,7 @@ impl Alerts {
             state.set_live_cached(
                 at,
                 Arc::new(CachedLiveAlerts {
+                    next_boundary: new_manifest.next_boundary(at),
                     alerts: refreshed,
                     encoded: OnceLock::new(),
                 }),
@@ -700,30 +695,53 @@ fn source_needs_publish(
     false
 }
 
-fn extend_inferred_presence(
-    previous: &[InferredPresenceWindow],
-    recorded_at: Timestamp,
-) -> Vec<InferredPresenceWindow> {
-    let mut windows = previous.to_vec();
-    if windows.iter().any(|window| window.ended_at.is_none()) {
+fn effective_windows(
+    periods: &[ActivePeriod],
+    prior: &[EffectiveWindow],
+    first_seen: Timestamp,
+) -> Vec<EffectiveWindow> {
+    if periods.is_empty() {
+        let mut windows: Vec<_> = prior
+            .iter()
+            .copied()
+            .filter(|window| window.origin == WindowOrigin::Presence)
+            .collect();
+        if windows.last().is_none_or(|window| window.end.is_some()) {
+            windows.push(EffectiveWindow {
+                start: first_seen,
+                end: None,
+                origin: WindowOrigin::Presence,
+            });
+        }
         return windows;
     }
-    windows.push(InferredPresenceWindow {
-        first_seen: recorded_at,
-        ended_at: None,
-    });
-    windows
-}
 
-fn close_inferred_presence(
-    previous: &[InferredPresenceWindow],
-    observed_at: Timestamp,
-) -> Vec<InferredPresenceWindow> {
-    let mut windows = previous.to_vec();
-    if let Some(open) = windows.iter_mut().find(|window| window.ended_at.is_none()) {
-        open.ended_at = Some(observed_at);
-    }
-    windows
+    periods
+        .iter()
+        .map(|period| {
+            if let Some(start) = period.start_time {
+                return EffectiveWindow {
+                    start,
+                    end: period.end_time,
+                    origin: WindowOrigin::Declared,
+                };
+            }
+            // GTFS periods have no ID. Match by the supplied end, independently of feed order.
+            let end = period
+                .end_time
+                .expect("normalized period has at least one bound");
+            let start = prior
+                .iter()
+                .find(|window| window.origin == WindowOrigin::EndOnly && window.end == Some(end))
+                .map_or(first_seen, |window| window.start);
+            EffectiveWindow {
+                // Already expired on first observation means an empty interval.
+                start: start.min(end),
+                end: Some(end),
+                origin: WindowOrigin::EndOnly,
+            }
+        })
+        .collect()
 }
 
 fn load_page_cached<'a>(
@@ -788,90 +806,50 @@ fn publish_source_manifest(
     let mut historical_locations: HashMap<&AlertKey, BucketId> = HashMap::new();
 
     for alert in normalized {
-        if let Some(current) = previous.current.get(&alert.key) {
-            let unchanged = current.content_hash == alert.content_hash;
-            if !unchanged && let Some(clone_id) = alert.clone_id() {
-                changed_clone_ids.insert(clone_id);
-            }
-            let record_slot = if unchanged {
-                Ok(current.record.clone())
-            } else {
-                let slot = new_contents.len();
-                new_contents.push(&alert.content);
-                Err(slot)
-            };
-            let inferred_presence = if alert.content.active_periods.is_empty() {
-                if unchanged {
-                    current.inferred_presence.clone()
-                } else {
-                    extend_inferred_presence(&current.inferred_presence, alert.recorded_at)
-                }
-            } else {
-                Vec::new()
-            };
-            let updated_at = if unchanged && source == Source::NjtBus {
-                current.updated_at
-            } else {
-                alert.updated_at
-            };
-            let recorded_at = if unchanged {
-                current.recorded_at
-            } else {
-                alert.recorded_at
-            };
-            staged.push((
-                alert,
-                record_slot,
-                inferred_presence,
-                updated_at,
-                recorded_at,
-            ));
-            continue;
-        }
-        if let Some(clone_id) = alert.clone_id() {
-            changed_clone_ids.insert(clone_id);
-        }
-        let prior = find_historical_entry(blocks, previous, &mut page_cache, &alert.key, source)?;
-        if let Some((bucket, _)) = &prior {
+        let current = previous.current.get(&alert.key);
+        let historical = if current.is_none() {
+            find_historical_entry(blocks, previous, &mut page_cache, &alert.key, source)?
+        } else {
+            None
+        };
+        if let Some((bucket, _)) = &historical {
             historical_locations.insert(&alert.key, *bucket);
         }
-        let record_slot = match prior
-            .as_ref()
-            .filter(|(_, e)| e.content_hash == alert.content_hash)
+        let prior = current.or_else(|| historical.as_ref().map(|(_, head)| head));
+        let same_content = prior.filter(|head| head.content_hash == alert.content_hash);
+        let unchanged = current.and(same_content);
+        if unchanged.is_none()
+            && let Some(clone_id) = alert.clone_id()
         {
-            Some((_, entry)) => Ok(entry.record.clone()),
-            None => {
-                let slot = new_contents.len();
-                new_contents.push(&alert.content);
-                Err(slot)
-            }
-        };
-        let inferred_presence = if alert.content.active_periods.is_empty() {
-            match prior {
-                Some((_, entry)) => {
-                    extend_inferred_presence(&entry.inferred_presence, alert.recorded_at)
-                }
-                None => vec![InferredPresenceWindow {
-                    first_seen: alert.recorded_at,
-                    ended_at: None,
-                }],
-            }
+            changed_clone_ids.insert(clone_id);
+        }
+        let record_slot = if let Some(head) = same_content {
+            Ok(head.record.clone())
         } else {
-            Vec::new()
+            let slot = new_contents.len();
+            new_contents.push(&alert.content);
+            Err(slot)
         };
-        staged.push((
-            alert,
-            record_slot,
-            inferred_presence,
-            alert.updated_at,
-            alert.recorded_at,
-        ));
+        let windows = if let Some(head) = unchanged {
+            head.windows.clone()
+        } else {
+            effective_windows(
+                &alert.content.active_periods,
+                prior.map_or(&[], |head| head.windows.as_slice()),
+                alert.recorded_at,
+            )
+        };
+        let updated_at = unchanged
+            .filter(|_| source == Source::NjtBus)
+            .map_or(alert.updated_at, |head| head.updated_at);
+        let recorded_at = unchanged.map_or(alert.recorded_at, |head| head.recorded_at);
+        staged.push((alert, record_slot, windows, updated_at, recorded_at));
     }
 
     // Immutable content must be durable before any page or manifest can reference it.
     let written_contents = blocks.write(&new_contents)?;
     let mut next_current = BTreeMap::new();
-    for (alert, record_slot, inferred_presence, updated_at, recorded_at) in staged {
+    for (alert, record_slot, windows, updated_at, recorded_at) in staged {
         let record = match record_slot {
             Ok(existing) => existing,
             Err(index) => written_contents[index].clone(),
@@ -883,8 +861,7 @@ fn publish_source_manifest(
                 content_hash: alert.content_hash,
                 updated_at,
                 recorded_at,
-                periods: alert.content.active_periods.clone(),
-                inferred_presence,
+                windows,
             },
         );
     }
@@ -928,15 +905,18 @@ fn publish_source_manifest(
     }
 
     for (key, old_head) in &previous.current {
-        if next_current.contains_key(key)
-            || tombstones.contains(&key.original_id)
-            || !old_head.uses_inferred()
-        {
+        if next_current.contains_key(key) || tombstones.contains(&key.original_id) {
             continue;
         }
         let mut closed = old_head.clone();
-        closed.inferred_presence =
-            close_inferred_presence(&old_head.inferred_presence, observed_at);
+        let Some(window) = closed
+            .windows
+            .last_mut()
+            .filter(|window| window.origin == WindowOrigin::Presence && window.end.is_none())
+        else {
+            continue;
+        };
+        window.end = Some(observed_at);
         let old_bucket = BucketId::for_head(old_head);
         let new_bucket = BucketId::for_head(&closed);
         if old_bucket != new_bucket {
@@ -1095,28 +1075,27 @@ fn descriptor_for(page: &AlertPage, page_ref: RecordRef) -> anyhow::Result<PageD
     let mut earliest_start: Option<Timestamp> = None;
     let mut max_end: Option<Timestamp> = None;
     let mut open_ended = false;
-    let mut min_created_at: Option<Timestamp> = None;
-    let mut max_created_at: Option<Timestamp> = None;
+    let mut keys = page.entries.keys();
+    let first = keys
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty alert page"))?;
+    let last = keys.next_back().unwrap_or(first);
     let mut content_blocks: BTreeSet<ContentId> = BTreeSet::new();
-    for (key, head) in &page.entries {
+    for head in page.entries.values() {
         let (start, end) = head.time_bounds();
         earliest_start = Some(earliest_start.map_or(start, |prev| prev.min(start)));
         match end {
             None => open_ended = true,
             Some(end) => max_end = Some(max_end.map_or(end, |prev| prev.max(end))),
         }
-        min_created_at =
-            Some(min_created_at.map_or(key.created_at, |prev| prev.min(key.created_at)));
-        max_created_at =
-            Some(max_created_at.map_or(key.created_at, |prev| prev.max(key.created_at)));
         content_blocks.insert(head.record.block);
     }
     Ok(PageDescriptor {
         page: page_ref,
         earliest_start: earliest_start.ok_or_else(|| anyhow::anyhow!("empty alert page"))?,
         max_end: if open_ended { None } else { max_end },
-        min_created_at: min_created_at.expect("non-empty alert page"),
-        max_created_at: max_created_at.expect("non-empty alert page"),
+        min_created_at: first.created_at,
+        max_created_at: last.created_at,
         content_blocks: content_blocks.into_iter().collect(),
     })
 }
@@ -1204,9 +1183,10 @@ fn normalize_alert(
         .translations
         .retain(|t| seen_translation_keys.insert((t.section, t.format, t.language.clone())));
     let mut seen_period_keys = HashSet::new();
-    details
-        .active_periods
-        .retain(|p| seen_period_keys.insert((p.start_time, p.end_time)));
+    details.active_periods.retain(|p| {
+        (p.start_time.is_some() || p.end_time.is_some())
+            && seen_period_keys.insert((p.start_time, p.end_time))
+    });
 
     let content = AlertContent {
         id,

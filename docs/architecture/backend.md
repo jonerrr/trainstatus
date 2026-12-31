@@ -34,7 +34,7 @@ Each source commits independently. Passenger service can see a commit before the
 | `app.rs`        | Construction, production HTTP assembly, owner handles, background worker startup/shutdown. `main.rs` handles process lifetime and signals.                                                                                      |
 | `network/`      | Static imports, schedules, transfers, restore, atomic revision/catalog publication. A `NetworkRevision` pairs routing inputs with exact catalog bytes and ETag.                                                                 |
 | `operations/`   | Source-scoped run keys, run/visit/observation reconciliation, GPS sample writes, committed live membership, passenger indexing, retained-history materialization.                                                               |
-| `alerts/`       | Source-typed alert aggregates, transactional replacement, current membership, declared-period historical reads, local cache.                                                                                                    |
+| `alerts/`       | Source-typed alert aggregates, transactional replacement, current membership, effective windows for historical reads, local cache.                                                                                              |
 | `trajectory/`   | Source builders, geometry, PCHIP, continuity. See [trajectories](trajectories.md).                                                                                                                                              |
 | `sources/`      | Per-provider realtime, alerts, and static collection modules dispatched directly by `Source` enum (`collect_realtime`, `collect_alerts`, `collect_static`).                                                                     |
 | `recording/`    | Opt-in integrated provider capture (`off`/`failures`/`all`), `v3`/`TFX3` checksummed spool, content-addressed `static/` and `payloads/` blobs, bounded async handoff. See [capture & benchmarks](../capture-and-benchmarks.md). |
@@ -87,9 +87,41 @@ See [storage and recovery](storage.md) for the write sequence, file layout, inde
 
 ## Alerts
 
-A successful collection durably replaces current membership and each alert's translations, periods and affected entities. Each source owns an isolated directory under `alerts/<source>/` containing its `BlockStore` (`blocks/`) and an atomic `manifest.trst`, with no alerts WAL. Empty polls clear current membership, not history; failures preserve the prior publication. Open-ended declared periods remain open after omission. GTFS alerts without `active_period` instead use persisted observed-presence windows (`first_seen`, `ended_at`): first observation opens one, successful absence closes it, failed collection does not, and reappearance opens a new window ([specification](https://gtfs.org/documentation/realtime/reference/#message-alert)). The API omits undeclared start/end bounds and sorts affected entities by `sort_order`. MTA clone replacements tombstone originals source-locally. `AlertCollection` structurally ties source and payload; deterministic `AlertId` (owned by `alerts/types.rs`) uses source, original ID and creation time.
+**Live reads** require membership in the last successful poll and an active window. **Historical reads** ask which alerts apply at `?at=` using the latest accepted text, entities and periods for each occurrence. A correction can change the answer for an earlier time. The store does not keep every version passengers saw.
 
-Immutable alert content is separate from observation/update clocks; unchanged content reuses its packed record while freshness advances. Each source manifest maintains `current`, a separate `open` page list (open-ended declared periods and open inferred-presence windows), and closed UTC monthly buckets (`months`), each packed into pages bounded to 512 entries and a 1 MiB encoded budget with `min_created_at`/`max_created_at` and `content_blocks` stored directly on each `PageDescriptor`. On a changed poll, only touched open/month buckets are rewritten; closing an inferred-presence alert moves it from `open` into its closed UTC month bucket. A per-source 30 s live cache (evaluated against the injected `Clock`) serves live reads while a single shared 64 MiB byte-weighted `record_cache` caches immutable alert content. Pinned per-source manifest generations protect GC; both startup `gc_unreferenced` and poll-time `gc_obsolete` reclaim unreferenced `.trsb` blocks using only manifest descriptors without opening unrelated historical pages. An uncertain manifest replacement fences further writes until reopen.
+[GTFS parsing](../../backend/src/alerts/gtfs.rs) keeps the bounds the provider supplied. The [store](../../backend/src/alerts/store.rs) saves those periods in immutable `AlertContent` and writes effective windows to `AlertHead` in both the current manifest and historical pages. Both reads use the same rule, `start <= at < end`, with a missing end meaning the window stays open. The API exposes only the provider's end when all periods have one. It never exposes an inferred start.
+
+| Provider bounds   | Effective window                                              | After a successful poll omits the alert                          |
+| ----------------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Start and end     | From the supplied start until the supplied end                | Keep the declared window in history                              |
+| Start only        | From the supplied start onward                                | Keep the open window in history                                  |
+| End only          | From the first observation of that end until the supplied end | Keep the bounded window in history                               |
+| No usable periods | From the first observation until the first successful absence | Close the window. Reappearance opens another, preserving the gap |
+
+For example, an alert first seen at 10:00 with only an 11:00 end disappears from the feed at 10:30. Live reads stop showing it at 10:30. Historical reads include it at 10:45 and exclude it at 09:59 and 11:00.
+
+```mermaid
+flowchart LR
+    P[Provider periods] --> C[Immutable alert content]
+    P --> W[Build effective windows]
+    H[Previous head] --> W
+    T[Observation time] --> W
+    W --> A[Alert head]
+    A --> L[Current membership]
+    A --> I[Historical pages]
+    L --> F{Active at query time?}
+    I --> F
+    F -->|Yes| R[Return latest content]
+    C --> R
+```
+
+Each end-only period matches the previous head by its end, so reordering, text edits and restarts preserve its first observation. A changed end starts a new period. A period already expired when first seen matches no time. A failed poll leaves membership and windows untouched. A successful empty poll clears live membership. MTA clone replacements remove the original from that source's history.
+
+[Alert identity](../../backend/src/alerts/types.rs) uses the source, provider ID and optional creation time. MTA supplies a creation time. NJT uses the earliest valid declared start when available. Without one, the source and provider ID alone identify the alert across polls.
+
+Each source owns `alerts/<source>/blocks/` and an atomic `manifest.trst`. The manifest holds `current` and indexes historical pages. Any window without an end puts its head in `open`. Otherwise the earliest effective start selects the UTC month in `months`. Only touched buckets are rewritten. Page descriptors track the earliest start and latest end for query pruning, creation-time bounds for finding past occurrences, and content block IDs for garbage collection. Pages have a 512-entry limit and a 1 MiB encoded budget.
+
+The per-source live cache expires after 30 seconds or at the next effective boundary, whichever comes first. A shared 64 MiB byte-weighted cache holds immutable content. Pinned manifest generations protect readers while startup and poll-time garbage collection reclaim unreferenced blocks. An uncertain manifest replacement fences further writes until reopen.
 
 An owned save task serializes mutations per source through durable and in-memory publication, so caller cancellation cannot abandon an installed manifest. Content preparation (reusing the source's `BlockStore`), page writes, validation, and atomic manifest replacement run in one blocking task off Tokio workers; live and historical queries likewise execute in a single blocking task each. Unchanged alert polls (including poll-time `recorded_at` bumps and NJT `updated_at` bumps without content change) skip disk writes while still refreshing `alerts_published` metrics. Live cache materialization after a write preserves committed `updated_at`/`recorded_at` clocks for unchanged alerts.
 

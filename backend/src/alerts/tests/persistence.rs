@@ -18,9 +18,9 @@ async fn seed(store: &Alerts) -> AlertDetails {
     let now = Timestamp::now();
     let created_at = now - SignedDuration::from_hours(1);
     let mut alert = AlertDetails {
-        id: AlertId::new(Source::NjtBus, "cache-test", created_at),
+        id: AlertId::new(Source::NjtBus, "cache-test", Some(created_at)),
         original_id: "cache-test".into(),
-        created_at,
+        created_at: Some(created_at),
         updated_at: now,
         recorded_at: now,
         translations: Vec::new(),
@@ -80,7 +80,7 @@ async fn replacement_removes_children_and_empty_poll_clears_live_but_keeps_decla
     let mut obsolete = alert.translations[0].clone();
     obsolete.language = "es".into();
     let future_period = ActivePeriod {
-        start_time: alert.created_at + SignedDuration::from_hours(72),
+        start_time: Some(alert.created_at.unwrap() + SignedDuration::from_hours(72)),
         end_time: None,
     };
     let original = alert.clone();
@@ -125,9 +125,9 @@ fn empty_period_alert(
     text: &str,
 ) -> AlertDetails {
     AlertDetails {
-        id: AlertId::new(Source::NjtBus, original_id, created_at),
+        id: AlertId::new(Source::NjtBus, original_id, Some(created_at)),
         original_id: original_id.into(),
-        created_at,
+        created_at: Some(created_at),
         updated_at: recorded_at,
         recorded_at,
         translations: vec![AlertTranslation {

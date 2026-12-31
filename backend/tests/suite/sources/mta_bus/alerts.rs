@@ -26,8 +26,8 @@ fn mercury_alert_preserves_detour_text_formats_and_routes() {
     assert!(!entities.is_empty());
     assert_eq!(alert.original_id, entity_id);
     assert_eq!(alert.recorded_at, observed_at);
-    assert!(alert.created_at.as_second() > 0);
-    assert!(alert.updated_at >= alert.created_at);
+    assert!(alert.created_at.unwrap().as_second() > 0);
+    assert!(alert.updated_at >= alert.created_at.unwrap());
     assert!(
         translations
             .iter()

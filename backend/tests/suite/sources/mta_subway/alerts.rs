@@ -26,8 +26,13 @@ fn mercury_alert_preserves_formats_periods_and_affected_routes() {
     assert!(!entities.is_empty());
     assert_eq!(alert.original_id, entity_id);
     assert_eq!(alert.recorded_at, observed_at);
-    assert!(alert.updated_at >= alert.created_at);
-    assert!(periods[0].start_time <= periods[0].end_time.unwrap_or(periods[0].start_time));
+    assert!(alert.updated_at >= alert.created_at.unwrap());
+    assert!(
+        periods[0]
+            .start_time
+            .zip(periods[0].end_time)
+            .is_none_or(|(start, end)| start < end)
+    );
     assert!(
         translations
             .iter()
