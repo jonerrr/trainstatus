@@ -15,6 +15,9 @@ pub const MAX_AGE_S: f64 = 120.0;
 const HISTORICAL_ANCHOR_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 pub const HISTORY_AGE_S: f64 = 240.0;
 pub const MAX_SPEED_MPS: f64 = 30.0;
+const BACKWARD_JITTER_M: f64 = 100.0;
+const MAX_FIX_SPEED_MPS: f64 = 45.0;
+const FIX_SPEED_SLACK_M: f64 = 50.0;
 pub const EXTRAPOLATION_S: f64 = 30.0;
 pub const EXTRAPOLATION_M: f64 = 300.0;
 pub const CORRECTION_BUDGET_S: f64 = 10.0;
@@ -163,17 +166,23 @@ pub fn accepted_fixes(
                 continue;
             };
             let mut candidates = projection_candidates(&point, geometry);
-            let prev_same_vehicle_s = accepted
+            let prev_same_vehicle = accepted
                 .last()
                 .filter(|p| p.vehicle_id == report.vehicle_id)
-                .map(|prev| {
-                    let dt = time - prev.knot.t_event;
-                    candidates.retain(|c| {
-                        c.0 + 5.0 >= prev.knot.s_m
-                            && c.0 - prev.knot.s_m <= MAX_SPEED_MPS * dt + 30.0
-                    });
-                    prev.knot.s_m
-                });
+                .map(|prev| (prev.knot.t_event, prev.knot.s_m));
+            let is_consistent = |distance: f64, prev_t: f64, prev_s: f64| {
+                let dt = time - prev_t;
+                distance + BACKWARD_JITTER_M >= prev_s
+                    && distance - prev_s <= MAX_FIX_SPEED_MPS * dt + FIX_SPEED_SLACK_M
+            };
+            if candidates.len() > 1
+                && let Some((prev_t, prev_s)) = prev_same_vehicle
+                && candidates
+                    .iter()
+                    .any(|c| is_consistent(c.0, prev_t, prev_s))
+            {
+                candidates.retain(|c| is_consistent(c.0, prev_t, prev_s));
+            }
             // Use an unambiguous, time-consistent visit occurrence to exclude other
             // loop branches. Never use the first matching stop ID as an occurrence.
             if candidates.len() > 1 {
@@ -187,13 +196,24 @@ pub fn accepted_fixes(
                     .collect();
                 if upcoming.len() == 1 {
                     let ceiling = upcoming[0].stop_distance_m;
-                    candidates.retain(|c| c.0 <= ceiling + 5.0);
+                    if candidates.iter().any(|c| c.0 <= ceiling + 5.0) {
+                        candidates.retain(|c| c.0 <= ceiling + 5.0);
+                    }
                 }
             }
-            let Some(distance) = resolve_candidates(trip, candidates, time) else {
+            let Some(raw_distance) = resolve_candidates(trip, candidates, time) else {
                 continue;
             };
-            let distance = prev_same_vehicle_s.map_or(distance, |prev_s| distance.max(prev_s));
+            let distance = match prev_same_vehicle {
+                Some((prev_t, prev_s)) if is_consistent(raw_distance, prev_t, prev_s) => {
+                    raw_distance.max(prev_s)
+                }
+                Some(_) => {
+                    accepted.clear();
+                    raw_distance
+                }
+                None => raw_distance,
+            };
             accepted.push(AcceptedFix {
                 knot: TrajectoryKnot::new(time, distance),
                 vehicle_id: report.vehicle_id.clone(),

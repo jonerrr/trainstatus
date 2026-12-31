@@ -100,7 +100,22 @@ pub async fn replay(options: Options) -> Result<Report> {
     Ok(replay_with_app(options).await?.0)
 }
 
+pub struct TrajectoryCommit<'a> {
+    pub source: Source,
+    pub measured: bool,
+    pub snapshot: &'a backend::operations::ingestor::SourceSnapshot,
+    pub previous: Option<&'a backend::trajectory::types::HotSnapshot>,
+    pub current: &'a backend::trajectory::types::HotSnapshot,
+}
+
 pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplication)> {
+    replay_with_trajectories(options, |_| {}).await
+}
+
+pub async fn replay_with_trajectories(
+    options: Options,
+    mut on_trajectory: impl FnMut(TrajectoryCommit<'_>),
+) -> Result<(Report, LocalApplication)> {
     ensure!(
         options.speed.is_finite() && options.speed > 0.0,
         "--speed must be a finite positive number"
@@ -409,7 +424,16 @@ pub async fn replay_with_app(options: Options) -> Result<(Report, LocalApplicati
                             counts.changed_visits += committed.changes.stop_times as u64;
                             counts.changed_positions += committed.changes.positions as u64;
                             if derive_inline {
-                                let hot = local.state.trajectories.derive(committed).await?;
+                                let previous = local.state.trajectories.live_snapshot(source).await;
+                                let hot =
+                                    local.state.trajectories.derive(committed.clone()).await?;
+                                on_trajectory(TrajectoryCommit {
+                                    source,
+                                    measured,
+                                    snapshot: &committed,
+                                    previous: previous.as_deref(),
+                                    current: &hot,
+                                });
                                 local.state.trajectories.publish_live(source, hot).await;
                             }
                         }

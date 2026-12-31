@@ -1,7 +1,9 @@
 use crate::trajectory::{
     continuity::reconcile,
     geometry::build_shape_geometry,
-    interpolation::{evaluate_motion, hermite, pchip_motion, validate_motion},
+    interpolation::{
+        bounded_prediction_motion, evaluate_motion, hermite, pchip_motion, validate_motion,
+    },
     types::{MotionInterval, Trajectory, TrajectoryConfig, TrajectoryKnot},
 };
 
@@ -179,4 +181,22 @@ fn braking_near_shape_end_holds_cleanly_without_overshoot_or_spike() {
     let (motion, _) = reconcile(delayed, &previous, &config, 120.0);
     validate_motion(&motion).unwrap();
     assert!(motion.iter().all(|m| m.max_speed_mps() <= 30.0));
+}
+
+#[test]
+fn bounded_prediction_motion_handles_small_spacings_at_unix_epoch_timestamps() {
+    let t0 = 1_798_639_603.0;
+    let max_speed = 25.0;
+    for ds in [0.02, 0.04, 0.07, 0.50] {
+        let knots = [
+            TrajectoryKnot::new(t0, 0.0),
+            TrajectoryKnot::new(t0 + 1e-4, ds),
+        ];
+        let motion = bounded_prediction_motion(&knots, max_speed, None).unwrap();
+        validate_motion(&motion).unwrap();
+        assert!(
+            motion.iter().all(|m| m.max_speed_mps() <= max_speed + 1e-6),
+            "ds={ds}: exceeded speed cap"
+        );
+    }
 }

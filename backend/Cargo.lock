@@ -913,6 +913,7 @@ dependencies = [
  "axum",
  "backend",
  "blake3",
+ "geo",
  "jiff",
  "prost",
  "serde",

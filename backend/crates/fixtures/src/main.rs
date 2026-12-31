@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr};
 use anyhow::{Context, Result};
 use backend::recording::{coverage::Coverage, format::SPOOL_VERSION_DIR, spool};
 use backend::source::Source;
-use fixtures::{self, daily, failures, replay};
+use fixtures::{self, audit, daily, failures, replay};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -31,6 +31,7 @@ async fn main() -> Result<()> {
 
     match command.as_str() {
         "inspect-recording" => inspect_recording(args),
+        "audit-trajectories" => audit_trajectories(args).await,
         "failures" => list_failures(args),
         "extract" => extract_event(args),
         "replay" => replay_recording(args).await,
@@ -223,6 +224,57 @@ async fn replay_recording(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+async fn audit_trajectories(args: Vec<String>) -> Result<()> {
+    let mut root = None;
+    let mut sources = Source::ALL.to_vec();
+    let mut from = None;
+    let mut minutes: i64 = 60;
+    let mut warmup_minutes: i64 = 10;
+    let mut historical_samples: usize = 12;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("{arg} requires a value"))?;
+        match arg.as_str() {
+            "--root" => root = Some(PathBuf::from(value)),
+            "--source" => sources = expand_sources(&value)?,
+            "--from" => from = Some(value.parse().context("invalid --from timestamp")?),
+            "--minutes" => {
+                minutes = value
+                    .parse()
+                    .context("expected integer minutes for --minutes")?;
+                anyhow::ensure!(minutes > 0, "--minutes must be positive");
+            }
+            "--warmup-minutes" => {
+                warmup_minutes = value
+                    .parse()
+                    .context("expected integer minutes for --warmup-minutes")?;
+                anyhow::ensure!(warmup_minutes >= 0, "--warmup-minutes must be nonnegative");
+            }
+            "--historical-samples" => {
+                historical_samples = value
+                    .parse()
+                    .context("expected nonnegative integer for --historical-samples")?;
+            }
+            _ => anyhow::bail!("unrecognized audit-trajectories argument: {arg}"),
+        }
+    }
+    let options = audit::Options {
+        root: root.context("--root is required for audit-trajectories")?,
+        sources,
+        from,
+        warmup: jiff::SignedDuration::from_mins(warmup_minutes),
+        duration: jiff::SignedDuration::from_mins(minutes),
+        historical_samples,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&audit::run(options).await?)?
+    );
+    Ok(())
+}
+
 fn inspect_recording(args: Vec<String>) -> Result<()> {
     anyhow::ensure!(
         args.iter().any(|arg| arg == "--root"),
@@ -301,6 +353,7 @@ fn print_usage() {
 
 Usage (from backend/):
   mise run fixtures:inspect-recording --root <dir> [--reindex]
+  mise run fixtures:audit-trajectories --root <dir> [--source <all|source>] [--from <RFC3339>] [--minutes <n>] [--warmup-minutes <n>] [--historical-samples <n>]
   mise run fixtures failures --root <dir> [--source <all|source>] [--from <RFC3339>] [--to <RFC3339>]
   mise run fixtures extract --root <dir> --event <uuid> --output <new-dir> [--warmup-from <RFC3339>]
   mise run fixtures:publish --root <dir> --repository <host/path> --date <YYYY-MM-DD>
@@ -313,6 +366,9 @@ Commands:
   inspect-recording
            Verify sealed v3 segments and referenced blobs, then print coverage as JSON.
            --root is required.
+  audit-trajectories
+           Replay a sealed recording with live trajectory derivation and report coverage,
+           continuity, physics, GPS agreement, and live-vs-historical parity as JSON.
   failures List failed, degraded, and cancelled attempts with durable event IDs, stage,
            repeat count, available inputs, and missing dependencies.
   extract  Export a single failure event by durable UUID into a minimal self-contained

@@ -417,6 +417,80 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
         );
     }
 }
+#[test]
+fn backward_drift_within_jitter_clamps_to_prev_with_zero_velocity() {
+    let source = Source::MtaBus;
+    let (mut trip, g) = fixture(source);
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 500.0),
+        report(&trip, &g, source, 1020, 440.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 2);
+    assert_eq!(fixes[1].knot.t_event, 1020.0);
+    assert!((fixes[1].knot.s_m - fixes[0].knot.s_m).abs() < 1e-9);
+    let mut knots = vec![];
+    let gps_fix = compensate(&trip, &g, source, &mut knots, None, None).unwrap();
+    assert_eq!(gps_fix.observed_at, 1020.0);
+    assert!(
+        (knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - fixes[0].knot.s_m).abs() < 0.1
+    );
+}
+
+#[test]
+fn highway_express_interval_stays_in_chain_while_extrapolation_caps_speed() {
+    let source = Source::NjtBus;
+    let (mut trip, _) = fixture_trip_for_long_gps_replay();
+    let g = build_shape_geometry(&trip.shape, 6538).unwrap();
+    trip.shape_key = g.path.key.clone();
+    trip.shape_length_m = g.length_m;
+    trip.as_of = jiff::Timestamp::from_second(1030).unwrap();
+    // 35 m/s over 20 s exceeds MAX_SPEED_MPS (30 m/s) but stays within MAX_FIX_SPEED_MPS (45 m/s).
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 0.0),
+        report(&trip, &g, source, 1020, 700.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 2);
+    let mut knots = vec![];
+    compensate(&trip, &g, source, &mut knots, None, None).unwrap();
+    let now_s = knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m;
+    assert!(
+        (now_s - (700.0 + MAX_SPEED_MPS * 10.0)).abs() < 0.5,
+        "extrapolation must cap speed at {MAX_SPEED_MPS} m/s, got s={now_s}"
+    );
+}
+
+#[test]
+fn large_discontinuity_resets_accepted_chain_to_new_fix() {
+    let source = Source::NjtBus;
+    let (mut trip, _) = fixture_trip_for_long_gps_replay();
+    let g = build_shape_geometry(&trip.shape, 6538).unwrap();
+    trip.shape_key = g.path.key.clone();
+    trip.shape_length_m = g.length_m;
+    trip.as_of = jiff::Timestamp::from_second(1050).unwrap();
+
+    // Backward jump > BACKWARD_JITTER_M (100 m) clears history and starts fresh.
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 2000.0),
+        report(&trip, &g, source, 1020, 1500.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].knot.t_event, 1020.0);
+    assert!((fixes[0].knot.s_m - 1500.0).abs() < 0.2);
+
+    // Forward jump > MAX_FIX_SPEED_MPS * dt + FIX_SPEED_SLACK_M clears history and starts fresh.
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 100.0),
+        report(&trip, &g, source, 1020, 2500.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].knot.t_event, 1020.0);
+    assert!((fixes[0].knot.s_m - 2500.0).abs() < 0.2);
+}
+
 fn fixture_trip_for_long_gps_replay() -> (TripSnapshot, ShapeGeometry) {
     let (mut trip, _) = fixture(Source::NjtBus);
     trip.shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.8, 40.7)]);

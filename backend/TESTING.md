@@ -66,6 +66,7 @@ Start with a fresh spool when deploying this format.
 
 ```sh
 mise run fixtures:inspect-recording --root /var/tmp/trainstatus-capture
+mise run fixtures:audit-trajectories --root /var/tmp/trainstatus-capture --source all --minutes 60
 mise run fixtures failures --root /var/tmp/trainstatus-capture --source all
 mise run fixtures extract --root /var/tmp/trainstatus-capture --event <uuid> --output /var/tmp/case-1 --warmup-from 2026-10-06T23:45:00Z
 ```

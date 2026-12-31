@@ -43,6 +43,11 @@ description = "Replay a sealed recording through the backend without provider cr
 env = { MTA_API_URL = "https://mta.invalid" }
 run = "cargo run --locked -p fixtures -- replay"
 
+[tasks."fixtures:audit-trajectories"]
+description = "Audit trajectory quality and live-vs-historical parity on a sealed recording"
+env = { MTA_API_URL = "https://mta.invalid" }
+run = "cargo run --release --locked -p fixtures -- audit-trajectories"
+
 [tasks."fixtures:publish"]
 description = "Publish the sealed fixture files for one UTC day with ORAS"
 env = { MTA_API_URL = "https://mta.invalid" }

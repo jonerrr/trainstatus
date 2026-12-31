@@ -121,6 +121,14 @@ pub fn validate_motion(motion: &[MotionInterval]) -> anyhow::Result<()> {
 /// only intervals leading to future predictions are subject to the speed bound.
 /// Intervals whose natural cubic already stays within `max_speed` retain their
 /// exact timestamps rather than being stretched to `1.5 * ds / max_speed`.
+fn advance_time(t: f64, min_duration: f64) -> f64 {
+    let mut next = t + min_duration;
+    while next - t < min_duration {
+        next = next.next_up();
+    }
+    next
+}
+
 pub fn bounded_prediction_motion(
     knots: &[TrajectoryKnot],
     max_speed: f64,
@@ -138,8 +146,9 @@ pub fn bounded_prediction_motion(
         }
         let ds = retimed[i].s_m - retimed[i - 1].s_m;
         let min_duration = (ds / max_speed).max(1e-3);
-        if retimed[i].t_event < retimed[i - 1].t_event + min_duration {
-            retimed[i].t_event = retimed[i - 1].t_event + min_duration;
+        let earliest = advance_time(retimed[i - 1].t_event, min_duration);
+        if retimed[i].t_event < earliest {
+            retimed[i].t_event = earliest;
         }
     }
     let build_bounded = |knots: &[TrajectoryKnot]| -> anyhow::Result<Vec<MotionInterval>> {
@@ -172,7 +181,7 @@ pub fn bounded_prediction_motion(
                 // Secant <= 2/3 of the cap guarantees the entire cubic derivative stays below the cap.
                 let min_duration =
                     (1.5 * (retimed[i + 1].s_m - retimed[i].s_m) / max_speed).max(1e-3);
-                let shifted = retimed[i].t_event + min_duration;
+                let shifted = advance_time(retimed[i].t_event, min_duration);
                 if shifted > retimed[i + 1].t_event {
                     let delta = shifted - retimed[i + 1].t_event;
                     for knot in &mut retimed[i + 1..] {

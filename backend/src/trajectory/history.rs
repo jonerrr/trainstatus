@@ -36,7 +36,6 @@ pub async fn load_historical_inputs(
         };
         let geometry = GeometryInputs {
             source,
-            historical: true,
             route_color: color,
             stops: &network.stops,
             shapes: &network.shapes,

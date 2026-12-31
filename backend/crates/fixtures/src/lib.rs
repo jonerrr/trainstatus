@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod audit;
 pub mod daily;
 pub mod failures;
 pub mod replay;

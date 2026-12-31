@@ -16,13 +16,12 @@ use crate::operations::types::{
 };
 use crate::source::Source;
 use anyhow::{Context, ensure};
-use geo::{Coord, Distance, Euclidean, LineString};
+use geo::{Coord, LineString};
 use jiff::Timestamp;
 
 /// A borrowed geometry view can come from a live revision or retained inputs.
 pub struct GeometryInputs<'a> {
     pub source: Source,
-    pub historical: bool,
     pub route_color: &'a str,
     pub stops: &'a std::collections::HashMap<String, crate::network::index::IndexedStop>,
     pub shapes: &'a crate::network::shape_index::ShapeIndex,
@@ -134,7 +133,6 @@ pub fn snapshot_from_persisted_trip(
 ) -> anyhow::Result<(TripSnapshot, Arc<ShapeGeometry>)> {
     let inputs = GeometryInputs {
         source: revision.source,
-        historical: false,
         route_color: &revision
             .routes
             .get(&trip.route_id)
@@ -191,12 +189,6 @@ pub fn snapshot_from_geometry(
             );
             let projected = project_point_wgs84_to_epsg(&point, proj_wgs84, proj_target)
                 .context("Stop projection failed")?;
-            if revision.historical {
-                ensure!(
-                    Euclidean.distance(&projected, &geometry.projected_line) <= 500.0,
-                    "Retained stop location is incompatible with the run shape"
-                );
-            }
             candidates.push(super::geometry::projection_candidates(
                 &projected, &geometry,
             ));
