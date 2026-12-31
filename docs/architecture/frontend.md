@@ -6,7 +6,7 @@ The [frontend image](../../frontend/Dockerfile) builds and runs on the same Humm
 
 ## API types
 
-Types are generated from the OpenAPI spec with `@hey-api/openapi-ts` into `src/lib/client`. After a backend contract change, run `cargo run --bin openapi` from `backend/` and then `pnpm openapi-ts --input <exported-json>` from `frontend/`. The export needs no running feeds, frontend or database. Never hand-write API types.
+Types are generated from the OpenAPI spec with `@hey-api/openapi-ts` into `src/lib/client`; see [commands](../../AGENTS.md#commands) for regeneration after a backend contract change. The export needs no running feeds, frontend or credentials. Never hand-write API types.
 
 ## Naming
 
@@ -56,20 +56,7 @@ Stop-row height estimates include the list's 16px padding and two 1px borders. S
 
 Trip-row status descriptions and countdowns share the same target call. An observed stop keeps its own countdown even when its prediction has passed (`Now` while stopped, otherwise `Due`); a missing matching call omits the countdown rather than borrowing another stop's prediction. Unassigned trains use their origin call. Otherwise, without an observed stop, the next upcoming call supplies both.
 
-Opening a trip transfer or stop nearby-route panel shows every available choice
-within its existing height-capped scroll area. Trip panels append later
-departures below a non-interactive labeled divider. Only the main plus/minus
-disclosure remains; there are no secondary expansion controls.
-
-Opening the transfer resource requests service for every candidate route
-discovered from the selected sources' same-stop and nearby-stop catalogs, not
-just routes already in memory. Rows update as catalog and service responses
-arrive, so the list may be partial during loading. Both panels use a consistent
-44px leading lane, including loading and empty-state messages and the
-later-departure group. The trip transfer rail
-aligns with the stop timeline's 22px centerline; nearby-route panels retain their
-outer inset. The later-departure label uses sentence case and a subtle trailing
-rule instead of a full-width section border.
+Opening a trip transfer or stop nearby-route panel shows every available choice within its existing height-capped scroll area, with only the main disclosure control and no secondary expansion controls. Opening the transfer resource requests service for every candidate route discovered from the selected sources' same-stop and nearby-stop catalogs, not just routes already in memory. Rows update as catalog and service responses arrive, so the list may be partial during loading. For visual layout, rail alignment and divider styling, see [DESIGN.md](../../DESIGN.md#typography-and-transit-diagrams).
 
 The Stops page searches the selected source. Exact route IDs filter to that route's stops (in stop-sequence order for subway routes). Otherwise, name matches appear first, followed by an exact stop-ID match if it is not already included; an ID never hides matching names.
 
@@ -85,6 +72,6 @@ Charts use each call's visit sequence for travel order, including repeated stops
 
 Trajectory rendering is described in [trajectories](trajectories.md).
 
-Stop layers are client GeoJSON from loaded current catalogs. Route layers use the selected sources' cached shape geometry and catalog route metadata (memoized across trajectory refreshes), including historical `?at=` geometry. Route polling stays enabled with route lines even when vehicle markers are hidden. Filters, highlights and hit targets remain shared map interactions. The backend serves the `basemap.pmtiles` MLT archive and pre-generated static glyph PBFs under `/api/map/`; MapLibre reads the PMTiles archive via HTTP `Range` requests with `pmtiles` (`dark-matter.json` lives in `frontend/src/lib/map/`). Neither basemap nor transit layers use Martin or SQL tiles.
+Stop layers are client GeoJSON from loaded current catalogs. Route layers use the selected sources' cached shape geometry and catalog route metadata (memoized across trajectory refreshes), including historical `?at=` geometry. Route polling stays enabled with route lines even when vehicle markers are hidden. Filters, highlights and hit targets remain shared map interactions. The backend serves the `basemap.pmtiles` MLT archive and pre-generated static glyph PBFs under `/api/map/`; MapLibre reads the PMTiles archive via HTTP `Range` requests with `pmtiles` (`dark-matter.json` lives in `frontend/src/lib/map/`).
 
 Map source filters derive from the layout's current selected sources, minus explicitly hidden sources. Newly available sources appear by default, removed sources leave every layer, and Reset restores the current layout selection rather than the initial page-load selection.

@@ -40,8 +40,8 @@ For map E2E on a machine with a GPU, run `pnpm test:e2e --headed --workers=1`. H
 
 ## Contracts worth knowing
 
-- Failures follow the two-UI error policy in [architecture/frontend.md](../docs/architecture/frontend.md): tests cover the shared indicator with Retry, retained values on refresh failure, and the shared error screen, not per-view variants.
+See [architecture/frontend.md](../docs/architecture/frontend.md) for the error-handling policy, stop search behavior and missing-entity UX, and [trajectories](../docs/architecture/trajectories.md) for motion policy (tested in backend fixtures; the frontend tests decoded geometry and the real marker renderer).
+
 - When shared links cold-load, assert modal content and the home readers together so Vitest's unhandled-error reporting catches `effect_update_depth_exceeded`.
-- Stop-ID searches can include name matches before the exact stop; route IDs take precedence. The stop list is virtualized, so mounted-row counts are not result counts. E2E navigation/pinning flows discover a uniquely searchable name prefix, and ID-search coverage scrolls to the appended exact match.
+- The stop list is virtualized, so mounted-row counts are not result counts. E2E navigation/pinning flows discover a uniquely searchable name prefix, and ID-search coverage scrolls to the appended exact match.
 - A valid-source shared link to a missing entity keeps its URL and opens the missing-entity message in the modal; it does not silently dismiss or navigate away.
-- Trajectory motion policy is tested in backend fixtures; the frontend tests decoded geometry and the real marker renderer. See [trajectories](../docs/architecture/trajectories.md).

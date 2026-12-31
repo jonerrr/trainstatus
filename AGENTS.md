@@ -18,14 +18,17 @@ See [README.md](README.md) for setup and environment variables.
 
 ## Read before working
 
-| Touching                   | Read first                                                                                               |
-| -------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Anything backend           | [docs/architecture/backend.md](docs/architecture/backend.md)                                             |
-| Anything under `frontend/` | [docs/architecture/frontend.md](docs/architecture/frontend.md), [frontend/AGENTS.md](frontend/AGENTS.md) |
-| Trajectories or the map    | [docs/architecture/trajectories.md](docs/architecture/trajectories.md)                                   |
-| Backend tests or storage   | [.agents/skills/backend-testing/SKILL.md](.agents/skills/backend-testing/SKILL.md)                       |
-| Frontend tests             | [.agents/skills/frontend-testing/SKILL.md](.agents/skills/frontend-testing/SKILL.md)                     |
-| UI, styling                | [DESIGN.md](DESIGN.md)                                                                                   |
+| Touching                    | Read first                                                                                               |
+| --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Anything backend            | [docs/architecture/backend.md](docs/architecture/backend.md)                                             |
+| Storage, persistence, WAL   | [docs/architecture/storage.md](docs/architecture/storage.md)                                             |
+| Anything under `frontend/`  | [docs/architecture/frontend.md](docs/architecture/frontend.md), [frontend/AGENTS.md](frontend/AGENTS.md) |
+| Trajectories or the map     | [docs/architecture/trajectories.md](docs/architecture/trajectories.md)                                   |
+| Capture, replay, benchmarks | [docs/capture-and-benchmarks.md](docs/capture-and-benchmarks.md)                                         |
+| Telemetry, metrics, OTLP    | [docs/telemetry.md](docs/telemetry.md)                                                                   |
+| Backend tests               | [.agents/skills/backend-testing/SKILL.md](.agents/skills/backend-testing/SKILL.md)                       |
+| Frontend tests              | [.agents/skills/frontend-testing/SKILL.md](.agents/skills/frontend-testing/SKILL.md)                     |
+| UI, styling                 | [DESIGN.md](DESIGN.md)                                                                                   |
 
 ## Core invariants
 
@@ -48,7 +51,7 @@ See [README.md](README.md) for setup and environment variables.
 - **Ask** before deciding anything meaningful: ambiguity, trade-offs, unexpected problems. Present options instead of silently choosing or working around.
 - Make routine, low-risk decisions yourself.
 - **No backward compatibility** unless asked: no shims, fallbacks or deprecated paths. Remove obsolete code and references when replacing something.
-- Development databases are disposable; prefer schema updates and a reset over migration compatibility. Ask before destructive operations.
+- Local development data directories are disposable; prefer schema updates and a reset over migration compatibility. Ask before destructive operations.
 - No speculative future-proofing or needless defensive code.
 - Favor maintainability over a small diff. Surface simplification opportunities, but ask before expanding scope.
 - Comments explain why, not what.
@@ -61,4 +64,4 @@ See [README.md](README.md) for setup and environment variables.
 
 ## Commits and PRs
 
-Conventional Commit subject for every commit and PR title: `<type>(<scope>): <imperative description>`, lowercase after the colon. Scopes: `backend`, `frontend`, `database`, `api`, `deps`; omit when none fits. Types: `feat` (user-visible), `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`. Mark breaking changes with `!` and explain in the body or a `BREAKING CHANGE:` footer. Squash merge; the PR title becomes the commit, and Release Please reads `feat` and `fix`. Add a commit body only when context is needed.
+Conventional Commit subject for every commit and PR title: `<type>(<scope>): <imperative description>`, lowercase after the colon. Scopes: `backend`, `frontend`, `api`, `deps`; omit when none fits. Types: `feat` (user-visible), `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`. Mark breaking changes with `!` and explain in the body or a `BREAKING CHANGE:` footer. Squash merge; the PR title becomes the commit, and Release Please reads `feat` and `fix`. Add a commit body only when context is needed.
