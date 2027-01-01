@@ -6,68 +6,70 @@
 ///
 /// This is critical for trajectory interpolation where distance must only
 /// increase over time.
-/// Stores precomputed cubic polynomial coefficients for each segment.
+/// Stores precomputed cubic polynomial derivative coefficients for each segment.
 ///
-/// For segment `i` (between x[i] and x[i+1]), the polynomial is evaluated as:
+/// For segment `i` (between x[i] and x[i+1]), the derivative is evaluated as:
 ///   s = (x_eval - x[i]) / h[i]      (normalized to [0, 1])
-///   y = c0[i] + c1[i]*s + c2[i]*s^2 + c3[i]*s^3
+///   dy/dx = (c1[i] + 2*c2[i]*s + 3*c3[i]*s^2) / h[i]
 pub struct PchipInterpolator {
     /// Breakpoints (sorted, ascending)
     x: Vec<f64>,
     /// Polynomial coefficients per segment (len = n-1 each)
-    c0: Vec<f64>,
     c1: Vec<f64>,
     c2: Vec<f64>,
     c3: Vec<f64>,
+}
+
+fn slopes_and_increments(x: &[f64], y: &[f64]) -> anyhow::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if x.len() != y.len() {
+        anyhow::bail!("x and y must have the same length");
+    }
+    let n = x.len();
+    if n < 2 {
+        anyhow::bail!("need at least 2 data points");
+    }
+    if !x.iter().all(|v| v.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+        anyhow::bail!("x and y values must be finite");
+    }
+
+    let mut h = Vec::with_capacity(n - 1);
+    let mut dk = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let hi = x[i + 1] - x[i];
+        if hi <= 0.0 {
+            anyhow::bail!(
+                "x values must be strictly increasing: x[{i}]={} >= x[{}]={}",
+                x[i],
+                i + 1,
+                x[i + 1]
+            );
+        }
+        h.push(hi);
+        dk.push((y[i + 1] - y[i]) / hi);
+    }
+
+    let d = PchipInterpolator::compute_derivatives(&h, &dk, n);
+    Ok((h, dk, d))
+}
+
+/// Compute Fritsch-Carlson PCHIP endpoint slopes without allocating cubic coefficients.
+pub fn pchip_slopes(x: &[f64], y: &[f64]) -> anyhow::Result<Vec<f64>> {
+    Ok(slopes_and_increments(x, y)?.2)
 }
 
 impl PchipInterpolator {
     /// Create a new PCHIP interpolator from matched x and y data.
     ///
     /// # Errors
-    /// Returns an error if `x.len() != y.len()` or `x.len() < 2`.
+    /// Returns an error if `x.len() != y.len()`, `x.len() < 2`, or values are non-finite.
     pub fn try_new(x: &[f64], y: &[f64]) -> anyhow::Result<Self> {
-        if x.len() != y.len() {
-            anyhow::bail!("x and y must have the same length");
-        }
-        let n = x.len();
-        if n < 2 {
-            anyhow::bail!("need at least 2 data points");
-        }
-
-        let mut h = Vec::with_capacity(n - 1);
-        let mut dk = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            let hi = x[i + 1] - x[i];
-            if hi <= 0.0 {
-                anyhow::bail!(
-                    "x values must be strictly increasing: x[{i}]={} >= x[{}]={}",
-                    x[i],
-                    i + 1,
-                    x[i + 1]
-                );
-            }
-            h.push(hi);
-            dk.push((y[i + 1] - y[i]) / hi);
-        }
-
-        // Compute derivatives at each point using Fritsch-Carlson method
-        let d = Self::compute_derivatives(&h, &dk, n);
-
-        // Convert to polynomial coefficients in Hermite form
-        // For each segment [x_i, x_{i+1}] of width h_i:
-        //   c0 = y[i]
-        //   c1 = d[i] * h[i]
-        //   c2 = 3*dk[i] - 2*d[i] - d[i+1]  (scaled by h[i] in the Hermite basis)
-        //   c3 = d[i] + d[i+1] - 2*dk[i]
-        let m = n - 1;
-        let mut c0 = Vec::with_capacity(m);
+        let (h, dk, d) = slopes_and_increments(x, y)?;
+        let m = x.len() - 1;
         let mut c1 = Vec::with_capacity(m);
         let mut c2 = Vec::with_capacity(m);
         let mut c3 = Vec::with_capacity(m);
 
         for i in 0..m {
-            c0.push(y[i]);
             c1.push(d[i] * h[i]);
             let c2_val = 3.0 * dk[i] * h[i] - 2.0 * d[i] * h[i] - d[i + 1] * h[i];
             let c3_val = d[i] * h[i] + d[i + 1] * h[i] - 2.0 * dk[i] * h[i];
@@ -77,7 +79,6 @@ impl PchipInterpolator {
 
         Ok(Self {
             x: x.to_vec(),
-            c0,
             c1,
             c2,
             c3,
@@ -132,53 +133,6 @@ impl PchipInterpolator {
         }
 
         val
-    }
-
-    /// Evaluate the interpolant at a single point.
-    ///
-    /// Returns `None` if `x_eval` is outside the interpolation domain.
-    pub fn evaluate(&self, x_eval: f64) -> Option<f64> {
-        if x_eval.is_nan() {
-            return None;
-        }
-        let n = self.x.len();
-
-        // Handle exact boundaries
-        if (x_eval - self.x[0]).abs() < 1e-12 {
-            return Some(self.c0[0]);
-        }
-        if (x_eval - self.x[n - 1]).abs() < 1e-12 {
-            // Evaluate at the end of the last segment
-            return Some(self.eval_segment(n - 2, 1.0));
-        }
-
-        // Out of bounds
-        if x_eval < self.x[0] || x_eval > self.x[n - 1] {
-            return None;
-        }
-
-        // Binary search for the segment
-        let seg = match self.x.binary_search_by(|v| v.partial_cmp(&x_eval).unwrap()) {
-            Ok(i) => {
-                // Exact match — clamp to valid segment range
-                i.min(n - 2)
-            }
-            Err(i) => {
-                // i is the insertion point; segment is i-1
-                (i - 1).min(n - 2)
-            }
-        };
-
-        let h = self.x[seg + 1] - self.x[seg];
-        let s = (x_eval - self.x[seg]) / h;
-
-        Some(self.eval_segment(seg, s))
-    }
-
-    /// Evaluate the polynomial at segment `seg` with normalized parameter `s` ∈ [0, 1].
-    #[inline]
-    fn eval_segment(&self, seg: usize, s: f64) -> f64 {
-        self.c0[seg] + s * (self.c1[seg] + s * (self.c2[seg] + s * self.c3[seg]))
     }
 
     /// Evaluate the derivative of the interpolant at a single point.

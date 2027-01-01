@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use super::{
     cache::TrajectoryCache,
-    geometry::{geom_to_linestring, shape_key_from_line},
-    types::{TrajectoryStop, TripSnapshot},
+    geometry::{ShapeGeometry, shape_key_from_line},
+    types::{TrajectoryStop, TripSnapshot, VehicleLocations},
+};
+use crate::geometry::{
+    dedup_consecutive_coords, geom_to_linestring, project_point_wgs84_to_epsg,
+    with_wgs84_projectors,
 };
 use crate::network::index::NetworkRevision;
 use crate::operations::types::{
@@ -10,16 +16,15 @@ use crate::operations::types::{
 };
 use crate::source::Source;
 use anyhow::{Context, ensure};
-use chrono::{DateTime, Utc};
-use geo::{Coord, Distance, Euclidean, LineString};
+use geo::{Coord, LineString};
+use jiff::Timestamp;
 
 /// A borrowed geometry view can come from a live revision or retained inputs.
 pub struct GeometryInputs<'a> {
     pub source: Source,
-    pub historical: bool,
     pub route_color: &'a str,
     pub stops: &'a std::collections::HashMap<String, crate::network::index::IndexedStop>,
-    pub shapes: &'a std::collections::HashMap<String, crate::geometry::Geom>,
+    pub shapes: &'a crate::network::shape_index::ShapeIndex,
 }
 
 fn connected(a: Coord<f64>, b: Coord<f64>) -> bool {
@@ -41,8 +46,7 @@ fn subway_leg_stations(id: &str) -> Option<(&str, &str)> {
 }
 
 fn append_segment(coords: &mut Vec<Coord<f64>>, segment: Vec<Coord<f64>>) {
-    // ST_MakeLine collapses an exactly repeated first LineString node. Distinct
-    // junction endpoints must both survive, including legitimate station gaps.
+    // One shared node is a junction; distinct endpoints preserve real station gaps.
     let shared = coords.last() == segment.first();
     coords.extend(segment.into_iter().skip(usize::from(shared)));
 }
@@ -63,9 +67,8 @@ fn trip_shape(trip: &TripRun, revision: &GeometryInputs<'_>) -> anyhow::Result<L
         .shape_ids
         .iter()
         .map(|id| {
-            let line =
-                geom_to_linestring(revision.shapes.get(id).context("Missing resolved shape")?)
-                    .context("Shape is not a LineString")?;
+            let shape = revision.shapes.get(id)?.context("Missing accepted shape")?;
+            let line = geom_to_linestring(&shape).context("Shape is not a LineString")?;
             ensure!(
                 line.0.len() >= 2 && line.0.iter().all(|c| c.x.is_finite() && c.y.is_finite()),
                 "Invalid shape coordinates"
@@ -88,7 +91,7 @@ fn trip_shape(trip: &TripRun, revision: &GeometryInputs<'_>) -> anyhow::Result<L
         for segment in segments {
             append_segment(&mut coords, segment);
         }
-        return Ok(LineString::new(coords));
+        return Ok(LineString::new(dedup_consecutive_coords(coords)));
     }
     if segments.len() > 1 {
         let first = &segments[0];
@@ -115,22 +118,21 @@ fn trip_shape(trip: &TripRun, revision: &GeometryInputs<'_>) -> anyhow::Result<L
         }
         append_segment(&mut coords, segment);
     }
-    Ok(LineString::new(coords))
+    Ok(LineString::new(dedup_consecutive_coords(coords)))
 }
 
 /// Build inputs entirely from a committed source snapshot and its pinned static
 /// revision. Stop projection uses the same meter-based geometry as interpolation.
-pub async fn snapshot_from_persisted_trip(
+pub fn snapshot_from_persisted_trip(
     trip: &TripRun,
     stop_times: Vec<StopVisit>,
     positions: Vec<VehicleObservation>,
     revision: &NetworkRevision,
     cache: &TrajectoryCache,
-    as_of: DateTime<Utc>,
-) -> anyhow::Result<TripSnapshot> {
+    as_of: Timestamp,
+) -> anyhow::Result<(TripSnapshot, Arc<ShapeGeometry>)> {
     let inputs = GeometryInputs {
         source: revision.source,
-        historical: false,
         route_color: &revision
             .routes
             .get(&trip.route_id)
@@ -139,63 +141,63 @@ pub async fn snapshot_from_persisted_trip(
         stops: &revision.stops,
         shapes: &revision.shapes,
     };
-    snapshot_from_geometry(trip, stop_times, positions, &inputs, cache, as_of).await
+    snapshot_from_geometry(
+        trip,
+        stop_times,
+        VehicleLocations::Live(positions),
+        &inputs,
+        cache,
+        as_of,
+    )
 }
 
-pub async fn snapshot_from_geometry(
+pub fn snapshot_from_geometry(
     trip: &TripRun,
     mut stop_times: Vec<StopVisit>,
-    positions: Vec<VehicleObservation>,
+    locations: VehicleLocations,
     revision: &GeometryInputs<'_>,
     cache: &TrajectoryCache,
-    as_of: DateTime<Utc>,
-) -> anyhow::Result<TripSnapshot> {
+    as_of: Timestamp,
+) -> anyhow::Result<(TripSnapshot, Arc<ShapeGeometry>)> {
     let shape = trip_shape(trip, revision)?;
     let shape_key = shape_key_from_line(&shape);
     let geometry = cache
         .get_shape_geometry(revision.source, &shape_key, &shape)
-        .await
         .context("Shape projection failed")?;
     ensure!(
         geometry.length_m.is_finite() && geometry.length_m > 0.0,
         "Invalid projected shape length"
     );
     stop_times.sort_by_key(|s| s.stop_sequence);
-    let (proj_wgs84, proj_target) = super::geometry::wgs84_to_epsg_projectors(
-        super::types::source_projected_epsg_code(revision.source),
-    )
-    .context("Stop projector initialization failed")?;
-    let mut candidates = Vec::with_capacity(stop_times.len());
-    let mut ids = Vec::with_capacity(stop_times.len());
-    let mut stop_records = Vec::with_capacity(stop_times.len());
-    for stop_time in stop_times {
-        ensure!(stop_time.trip_id == trip.id, "Stop belongs to another trip");
-        let stop = revision
-            .stops
-            .get(&stop_time.stop_id)
-            .context("Missing static stop")?;
-        let geo::Geometry::Point(point) = stop.geom.0 else {
-            anyhow::bail!("Stop geometry is not a point");
-        };
-        ensure!(
-            point.x().is_finite() && point.y().is_finite(),
-            "Non-finite stop point"
-        );
-        let projected =
-            super::geometry::project_point_wgs84_to_epsg(&point, &proj_wgs84, &proj_target)
-                .context("Stop projection failed")?;
-        if revision.historical {
+    let epsg = super::types::source_projected_epsg_code(revision.source);
+    let (candidates, ids, stop_records) = with_wgs84_projectors(epsg, |proj_wgs84, proj_target| {
+        let mut candidates = Vec::with_capacity(stop_times.len());
+        let mut ids = Vec::with_capacity(stop_times.len());
+        let mut stop_records = Vec::with_capacity(stop_times.len());
+        for stop_time in stop_times {
+            ensure!(stop_time.trip_id == trip.id, "Stop belongs to another trip");
+            let stop = revision
+                .stops
+                .get(&stop_time.stop_id)
+                .context("Missing static stop")?;
+            let geo::Geometry::Point(point) = stop.geom.0 else {
+                anyhow::bail!("Stop geometry is not a point");
+            };
             ensure!(
-                Euclidean.distance(&projected, &geometry.projected_line) <= 500.0,
-                "Retained stop location is incompatible with the run shape"
+                point.x().is_finite() && point.y().is_finite(),
+                "Non-finite stop point"
             );
+            let projected = project_point_wgs84_to_epsg(&point, proj_wgs84, proj_target)
+                .context("Stop projection failed")?;
+            candidates.push(super::geometry::projection_candidates(
+                &projected, &geometry,
+            ));
+            ids.push(stop_time.stop_id.clone());
+            stop_records.push((stop_time, &stop.data));
         }
-        candidates.push(super::geometry::projection_candidates(
-            &projected, &geometry,
-        ));
-        ids.push(stop_time.stop_id.clone());
-        stop_records.push((stop_time, &stop.data));
-    }
+        Ok::<_, anyhow::Error>((candidates, ids, stop_records))
+    })
+    .context("Stop projector initialization failed")??;
     let distances = super::geometry::ordered_stop_distances(&candidates, &ids);
     let mut stops = Vec::with_capacity(stop_records.len());
     for ((stop_time, stop_data), distance) in stop_records.into_iter().zip(distances) {
@@ -204,44 +206,51 @@ pub async fn snapshot_from_geometry(
         };
         stops.push(TrajectoryStop {
             stop_id: stop_time.stop_id,
-            arrival_unix: stop_time.arrival.timestamp() as f64,
-            departure_unix: stop_time.departure.timestamp() as f64,
+            arrival_unix: stop_time.arrival.as_second() as f64,
+            departure_unix: stop_time.departure.as_second() as f64,
             stop_distance_m: distance,
-            stop_time_data: stop_time.data,
+            platform_edges: stop_time.platform_edges,
             stop_data: stop_data.clone(),
         });
     }
-    for position in &positions {
-        if let Some(geom) = &position.geom {
-            let geo::Geometry::Point(point) = geom.0 else {
-                anyhow::bail!("Position geometry is not a point");
-            };
-            ensure!(
-                point.x().is_finite() && point.y().is_finite(),
-                "Non-finite position point"
-            );
+    if let VehicleLocations::Live(positions) = &locations {
+        for position in positions {
+            if let Some(geom) = &position.geom {
+                let geo::Geometry::Point(point) = geom.0 else {
+                    anyhow::bail!("Position geometry is not a point");
+                };
+                ensure!(
+                    point.x().is_finite() && point.y().is_finite(),
+                    "Non-finite position point"
+                );
+            }
         }
     }
     let consist = match &trip.data {
-        TripData::MtaSubway(data) => data.consist.as_ref(),
+        TripData::MtaSubway(data) => data
+            .consist
+            .as_ref()
+            .filter(|c| c.car_count > 0 && c.car_length_feet > 0),
         _ => None,
     };
-    Ok(TripSnapshot {
-        started_at: trip.created_at,
-        trip_id: trip.id,
-        route_id: trip.route_id.clone(),
-        route_color: revision.route_color.into(),
-        direction: trip.direction,
-        shape,
-        shape_key,
-        shape_length_m: geometry.length_m,
-        consist_length_m: consist.map(|c| c.car_count as f64 * c.car_length_feet as f64 * 0.3048),
-        consist_car_count: consist.map(|c| c.car_count as i16),
-        consist_car_length_m: consist.map(|c| c.car_length_feet as f32 * 0.3048),
-        stops,
-        positions,
-        // Live inputs have vehicle reports; history supplies a recorded GPS anchor.
-        recorded_anchor: None,
-        as_of,
-    })
+    Ok((
+        TripSnapshot {
+            started_at: trip.created_at,
+            trip_id: trip.id,
+            route_id: trip.route_id.clone(),
+            route_color: revision.route_color.into(),
+            direction: trip.direction,
+            shape,
+            shape_key,
+            shape_length_m: geometry.length_m,
+            consist_length_m: consist
+                .map(|c| c.car_count as f64 * c.car_length_feet as f64 * 0.3048),
+            consist_car_count: consist.map(|c| c.car_count as i16),
+            consist_car_length_m: consist.map(|c| c.car_length_feet as f32 * 0.3048),
+            stops,
+            locations,
+            as_of,
+        },
+        geometry,
+    ))
 }

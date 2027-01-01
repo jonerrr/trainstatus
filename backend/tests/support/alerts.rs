@@ -1,8 +1,5 @@
-use backend::{
-    feed::Alert,
-    fixtures::{self, FixtureKind},
-    source::Source,
-};
+use backend::{feed::Alert, source::Source};
+use fixtures::FixtureKind;
 
 pub fn fixture_alert_where<F>(source: Source, predicate: F) -> (String, Alert)
 where

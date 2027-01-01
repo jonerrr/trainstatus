@@ -1,13 +1,14 @@
-use chrono::{DateTime, Utc};
+use crate::operations::identity::RunId;
 use geo::{Coord, LineString};
-use uuid::Uuid;
+use jiff::Timestamp;
 
 use super::super::super::{
-    geometry::{ShapeGeometry, build_shape_geometry, distance_to_coord},
+    geometry::{ShapeGeometry, build_shape_geometry},
     interpolation::hermite,
     platform::select_platform,
-    render_units::{expand_render_units, source_render_config},
-    types::{GeneratedKnots, Trajectory, source_projected_epsg_code},
+    render_units::{build_trip_render, source_render_config},
+    tests::distance_to_coord,
+    types::{GeneratedKnots, Trajectory, VehicleLocations, source_projected_epsg_code},
 };
 use super::*;
 use crate::geometry::Geom;
@@ -15,10 +16,7 @@ use crate::network::types::stop::{
     CarMarker, EgressPoint, EgressType, MtaSubwayStopData, PlatformDirection, PlatformEdge,
     StopData, VerticalDirection,
 };
-use crate::operations::types::{
-    position::{MtaSubwayPositionData, PositionData, VehicleObservation},
-    trip::{MtaSubwayStopTimeData, StopTimeData},
-};
+use crate::operations::types::position::{MtaSubwayPositionData, PositionData, VehicleObservation};
 use crate::source::Source;
 
 #[test]
@@ -42,7 +40,7 @@ fn match_platform_edge_picks_best_candidate() {
 }
 
 #[test]
-fn expand_render_units_emits_one_row_per_subway_car() {
+fn build_trip_render_records_subway_car_count_and_length() {
     let (trip, shape_geom) = trip_with_anchor("EN_ROUTE", vec![], 220.0);
     let trajectory = Trajectory {
         generated_at: 100.0,
@@ -54,20 +52,14 @@ fn expand_render_units_emits_one_row_per_subway_car() {
         gps_fix: None,
     };
 
-    let units = expand_render_units(Source::MtaSubway, &trip, &trajectory);
+    let render = build_trip_render(Source::MtaSubway, &trip, &trajectory);
     let config = source_render_config(Source::MtaSubway);
 
-    assert_eq!(units.len(), 8);
-    assert_eq!(units[0].icon_key, config.primary_icon_key);
-    assert_eq!(units[1].icon_key, config.trailing_icon_key);
-    assert_eq!(units[0].unit_index, Some(0));
-    assert_eq!(units[0].unit_count, Some(8));
-    assert_eq!(units[0].length_m, 18.288);
-    assert!((units[1].offset_m - units[0].offset_m - 18.288).abs() < 1e-5);
-    assert!(std::sync::Arc::ptr_eq(
-        &units[0].trajectory,
-        &units[1].trajectory
-    ));
+    assert!(config.expand_consists);
+    assert_eq!(render.unit_count, 8);
+    assert_eq!(render.render_unit_count(), 8);
+    assert_eq!(render.length_m, 18.288);
+    assert_eq!(render.trajectory.trip_id, trip.trip_id.to_string());
 }
 
 #[test]
@@ -158,7 +150,7 @@ fn trajectory_platform_selection_respects_pinned_marker_data() {
         )],
         0.0,
     );
-    trip.positions.clear();
+    trip.locations = VehicleLocations::Live(vec![]);
     let builder = MtaSubwayBuilder;
     let first = builder.generate_knots(&trip, &shape).unwrap();
     if let StopData::MtaSubway(data) = &mut trip.stops[0].stop_data {
@@ -170,6 +162,73 @@ fn trajectory_platform_selection_respects_pinned_marker_data() {
     assert!(
         (marker(&second) - marker(&first) - 30.48).abs() < 0.01,
         "same platform ID with another revision's marker must recompute its match"
+    );
+}
+
+#[test]
+fn live_and_historical_anchors_share_observation_time_and_cross_track_filter() {
+    let (mut live, shape) = trip_with_anchor(
+        "EN_ROUTE",
+        vec![stop(
+            "STOP1",
+            200.0,
+            500.0,
+            vec!["platform-a"],
+            vec![platform_edge(
+                "platform-a",
+                328.084,
+                vec![car_marker(480.0, 164.042, PlatformDirection::North)],
+            )],
+        )],
+        300.0,
+    );
+    live.as_of = ts(130);
+    let VehicleLocations::Live(ref positions) = live.locations else {
+        panic!("expected live locations");
+    };
+    let Some(geo::Geometry::Point(point)) = positions[0].geom.as_ref().map(|g| &g.0) else {
+        panic!("expected point");
+    };
+    let mut historical = live.clone();
+    historical.locations =
+        VehicleLocations::Historical(Some(crate::operations::history::GpsSample {
+            observed_at: ts(100),
+            point: *point,
+        }));
+    let builder = MtaSubwayBuilder;
+    let live_knots = builder.generate_knots(&live, &shape).unwrap().knots;
+    let historical_knots = builder.generate_knots(&historical, &shape).unwrap().knots;
+    assert_eq!(live_knots, historical_knots);
+    assert!(live_knots.iter().any(|k| (k.t_event - 100.0).abs() < 1e-6));
+
+    // Points more than 100 m off the shape are rejected on both paths.
+    let mut offroute_live = live.clone();
+    let offroute_point = geo::Point::new(-73.985, 40.76);
+    if let VehicleLocations::Live(positions) = &mut offroute_live.locations {
+        positions[0].geom = Some(Geom(geo::Geometry::Point(offroute_point)));
+    }
+    let mut offroute_hist = historical.clone();
+    offroute_hist.locations =
+        VehicleLocations::Historical(Some(crate::operations::history::GpsSample {
+            observed_at: ts(100),
+            point: offroute_point,
+        }));
+    let mut no_anchor = live;
+    no_anchor.locations = VehicleLocations::Live(vec![]);
+    let fallback = builder.generate_knots(&no_anchor, &shape).unwrap().knots;
+    assert_eq!(
+        builder
+            .generate_knots(&offroute_live, &shape)
+            .unwrap()
+            .knots,
+        fallback
+    );
+    assert_eq!(
+        builder
+            .generate_knots(&offroute_hist, &shape)
+            .unwrap()
+            .knots,
+        fallback
     );
 }
 
@@ -198,7 +257,7 @@ fn trip_with_anchor(
     .unwrap();
     let anchor_position = VehicleObservation {
         vehicle_id: "train-1".into(),
-        trip_id: Some(Uuid::nil()),
+        trip_id: Some(RunId::ZERO),
         stop_id: None,
         updated_at: ts(100),
         data: PositionData::MtaSubway(MtaSubwayPositionData {
@@ -213,7 +272,7 @@ fn trip_with_anchor(
 
     let trip = TripSnapshot {
         started_at: ts(0),
-        trip_id: Uuid::nil(),
+        trip_id: RunId::ZERO,
         route_id: "A".into(),
         route_color: "#0039A6".into(),
         direction: 1,
@@ -224,8 +283,7 @@ fn trip_with_anchor(
         consist_car_count: Some(8),
         consist_car_length_m: Some(18.288),
         stops,
-        positions: vec![anchor_position],
-        recorded_anchor: None,
+        locations: VehicleLocations::Live(vec![anchor_position]),
         as_of: ts(100),
     };
 
@@ -244,14 +302,10 @@ fn stop(
         arrival_unix,
         departure_unix: arrival_unix,
         stop_distance_m,
-        stop_time_data: StopTimeData::MtaSubway(MtaSubwayStopTimeData {
-            scheduled_track: None,
-            actual_track: None,
-            platform_edges: hinted_platform_edges
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect(),
-        }),
+        platform_edges: hinted_platform_edges
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect(),
         stop_data: StopData::MtaSubway(MtaSubwayStopData {
             gtfs_stop_id: stop_id.into(),
             station_group_id: "group".into(),
@@ -291,6 +345,6 @@ fn car_marker(consist_length_ft: f32, position_ft: f32, direction: PlatformDirec
     }
 }
 
-fn ts(unix: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(unix, 0).unwrap()
+fn ts(unix: i64) -> Timestamp {
+    Timestamp::from_second(unix).unwrap()
 }

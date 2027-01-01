@@ -1,19 +1,19 @@
 use crate::network::dataset::NetworkDataset;
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, ensure};
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use geo::{LineString, Point};
-use proj4rs::Proj;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::integrations::valhalla::ValhallaManager;
-use crate::mta_oba_api_key;
+use crate::geometry::{
+    cumulative_distances, dedup_consecutive_coords, project_linestring_wgs84_to_epsg,
+    project_point_onto_line, project_point_wgs84_to_epsg, with_wgs84_projectors,
+};
+use crate::integrations::{
+    http, oba,
+    provider::{Input, Inputs},
+};
 use crate::network::types::route::MtaBusDirection;
 use crate::network::types::route::MtaBusRouteData;
 use crate::network::types::route::Route;
@@ -27,13 +27,7 @@ use crate::network::types::stop::RouteStopData;
 use crate::network::types::stop::Stop;
 use crate::network::types::stop::StopData;
 use crate::source::Source;
-use crate::sources::StaticAdapter;
 use crate::sources::mta_bus::AGENCIES;
-use crate::trajectory::geometry::cumulative_distances;
-use crate::trajectory::geometry::project_linestring_wgs84_to_epsg;
-use crate::trajectory::geometry::project_point_onto_line;
-use crate::trajectory::geometry::project_point_wgs84_to_epsg;
-use crate::trajectory::types::source_projected_epsg_code;
 
 const BUS_INFRASTRUCTURE_URL: &str = concat!(
     env!("MTA_API_URL"),
@@ -125,12 +119,6 @@ struct ObaStaticData {
 }
 
 #[derive(Deserialize)]
-struct ObaResponse<T> {
-    code: u16,
-    data: T,
-}
-
-#[derive(Deserialize)]
 struct ObaRouteList {
     list: Vec<ObaRoute>,
 }
@@ -163,34 +151,9 @@ struct HeliumBusStopRoute {
     shape_ids: Vec<String>,
 }
 
-pub struct MtaBusStatic {
-    _valhalla: Arc<ValhallaManager>,
-}
-
-impl MtaBusStatic {
-    pub fn new(valhalla: Arc<ValhallaManager>) -> Self {
-        Self {
-            _valhalla: valhalla,
-        }
-    }
-}
-
-#[async_trait]
-impl StaticAdapter for MtaBusStatic {
-    fn source(&self) -> Source {
-        Source::MtaBus
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(60 * 60 * 24 * 3) // 3 days
-    }
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
-        let client = crate::integrations::http::static_data();
-        let (infra, oba) =
-            tokio::try_join!(fetch_infrastructure(client), fetch_oba_static(client))?;
-        build_static_dataset(infra, oba)
-    }
+pub async fn collect(inputs: Inputs<'_>) -> anyhow::Result<NetworkDataset> {
+    let (infra, oba) = tokio::try_join!(fetch_infrastructure(inputs), fetch_oba_static(inputs))?;
+    build_static_dataset(infra, oba)
 }
 
 fn build_static_dataset(
@@ -383,9 +346,9 @@ fn build_static_dataset(
         }
     }
 
-    // A route's two directions each start their own sequence at 0, and the
-    // primary key collapses them into one row per (route, stop), so take the
-    // earliest position across every shape serving the stop.
+    // A route's directions each start their own sequence at 0. The route/stop
+    // aggregate combines directions, so take the earliest position across
+    // every shape serving the stop.
     for ((_, stop_id), route_stop) in route_stop_map.iter_mut() {
         let RouteStopData::MtaBus { shape_ids, .. } = &route_stop.data else {
             continue;
@@ -407,7 +370,6 @@ fn build_static_dataset(
             id: shape_id,
             source: Source::MtaBus,
             geom: geom.into(),
-            data: serde_json::Value::Null,
         })
         .collect();
     shapes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -418,6 +380,7 @@ fn build_static_dataset(
         stops,
         route_stops,
         shapes,
+        schedule_expanded_at: None,
         scheduled_trips: vec![],
         trip_patterns: HashMap::new(),
         stop_remap: HashMap::new(),
@@ -443,6 +406,7 @@ fn build_shape_lines(shapes: &HeliumBusShapes) -> HashMap<String, LineString> {
             }
         }
 
+        let coords = dedup_consecutive_coords(coords);
         if coords.len() >= 2 {
             lines.insert(shape_id.clone(), LineString::new(coords));
         }
@@ -461,71 +425,64 @@ fn shape_stop_orders<'a>(
     shape_to_stops: &HashMap<&'a str, Vec<String>>,
     stops: &[HeliumBusStop],
 ) -> HashMap<&'a str, HashMap<String, i16>> {
-    let epsg = source_projected_epsg_code(Source::MtaBus);
-    let (Ok(proj_wgs84), Ok(proj_target)) =
-        (Proj::from_epsg_code(4326), Proj::from_epsg_code(epsg))
-    else {
+    let Some(orders) = with_wgs84_projectors(6538, |proj_wgs84, proj_target| {
+        // Project every stop once up front — stops are shared across many shapes.
+        let stop_points: HashMap<String, Point<f64>> = stops
+            .iter()
+            .filter_map(|s| {
+                let point = Point::new(s.longitude, s.latitude);
+                let projected = project_point_wgs84_to_epsg(&point, proj_wgs84, proj_target)?;
+                Some((s.stop_id.to_string(), projected))
+            })
+            .collect();
+
+        let mut orders = HashMap::with_capacity(shape_to_stops.len());
+
+        for (&shape_id, stop_ids) in shape_to_stops {
+            let Some(line) = shape_lines.get(shape_id) else {
+                continue;
+            };
+            let Some(projected_line) =
+                project_linestring_wgs84_to_epsg(line, proj_wgs84, proj_target)
+            else {
+                continue;
+            };
+            let cum_dist = cumulative_distances(&projected_line);
+
+            let mut positions: Vec<(&str, f64)> = stop_ids
+                .iter()
+                .filter_map(|stop_id| {
+                    let point = stop_points.get(stop_id)?;
+                    let along = project_point_onto_line(point, &projected_line, &cum_dist)?;
+                    Some((stop_id.as_str(), along))
+                })
+                .collect();
+
+            // Ties (a shape passing the same point twice) break on stop id so the
+            // import stays deterministic across runs.
+            positions.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+            positions.dedup_by(|a, b| a.0 == b.0);
+
+            let sequences = positions
+                .into_iter()
+                .enumerate()
+                .map(|(i, (stop_id, _))| (stop_id.to_string(), i as i16))
+                .collect();
+            orders.insert(shape_id, sequences);
+        }
+
+        orders
+    }) else {
         tracing::error!(
             trainstatus.source = Source::MtaBus.as_str(),
-            epsg,
+            epsg = 6538u16,
             "Failed to build projections; stop sequences will be 0"
         );
         return HashMap::new();
     };
-
-    // Project every stop once up front — stops are shared across many shapes.
-    let stop_points: HashMap<String, Point<f64>> = stops
-        .iter()
-        .filter_map(|s| {
-            let point = Point::new(s.longitude, s.latitude);
-            let projected = project_point_wgs84_to_epsg(&point, &proj_wgs84, &proj_target)?;
-            Some((s.stop_id.to_string(), projected))
-        })
-        .collect();
-
-    let mut orders = HashMap::with_capacity(shape_to_stops.len());
-
-    for (&shape_id, stop_ids) in shape_to_stops {
-        let Some(line) = shape_lines.get(shape_id) else {
-            continue;
-        };
-        let Some(projected_line) =
-            project_linestring_wgs84_to_epsg(line, &proj_wgs84, &proj_target)
-        else {
-            continue;
-        };
-        let cum_dist = cumulative_distances(&projected_line);
-
-        let mut positions: Vec<(&str, f64)> = stop_ids
-            .iter()
-            .filter_map(|stop_id| {
-                let point = stop_points.get(stop_id)?;
-                let along = project_point_onto_line(point, &projected_line, &cum_dist)?;
-                Some((stop_id.as_str(), along))
-            })
-            .collect();
-
-        // Ties (a shape passing the same point twice) break on stop id so the
-        // import stays deterministic across runs.
-        positions.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(b.0))
-        });
-        positions.dedup_by(|a, b| a.0 == b.0);
-
-        let sequences = positions
-            .into_iter()
-            .enumerate()
-            .map(|(i, (stop_id, _))| (stop_id.to_string(), i as i16))
-            .collect();
-        orders.insert(shape_id, sequences);
-    }
-
     orders
 }
 
-#[cfg(feature = "fixture-capture")]
 pub fn build_static_dataset_from_fixtures(
     infrastructure: serde_json::Value,
     oba: serde_json::Value,
@@ -537,8 +494,8 @@ pub fn build_static_dataset_from_fixtures(
 }
 
 async fn fetch_oba<T: DeserializeOwned>(
-    client: &reqwest::Client,
-    method: &str,
+    inputs: Inputs<'_>,
+    method: &'static str,
     id: &str,
 ) -> anyhow::Result<T> {
     let mut url = reqwest::Url::parse("https://bustime.mta.info/api/where/")?;
@@ -547,33 +504,32 @@ async fn fetch_oba<T: DeserializeOwned>(
         .pop_if_empty()
         .push(method)
         .push(&format!("{id}.json"));
-    let response: ObaResponse<T> = crate::integrations::http::fetch(
-        client.get(url).query(&[
-            ("key", mta_oba_api_key()),
+    oba::fetch_json(inputs, Input::keyed(method, id), |providers| {
+        http::static_data().get(url).query(&[
+            ("key", providers.mta_oba_api_key.as_str()),
             ("version", "2"),
             ("includePolylines", "false"),
-        ]),
-        |response| async move { response.error_for_status()?.json().await },
-    )
-    .await?;
-    ensure!(
-        response.code == 200,
-        "OBA {method} {id} returned code {}",
-        response.code
-    );
-    Ok(response.data)
+        ])
+    })
+    .await
 }
 
-async fn fetch_oba_static(client: &reqwest::Client) -> anyhow::Result<ObaStaticData> {
+async fn fetch_oba_static(inputs: Inputs<'_>) -> anyhow::Result<ObaStaticData> {
+    let agency_lists = futures::future::try_join_all(
+        AGENCIES
+            .iter()
+            .copied()
+            .map(|agency| fetch_oba::<ObaRouteList>(inputs, "routes-for-agency", agency)),
+    )
+    .await?;
     let mut routes = Vec::new();
-    for agency in AGENCIES {
-        let response: ObaRouteList = fetch_oba(client, "routes-for-agency", agency).await?;
+    for response in agency_lists {
         routes.extend(response.list);
     }
     let route_ids: Vec<_> = routes.iter().map(|route| route.id.clone()).collect();
     let stops_by_route = stream::iter(route_ids)
         .map(|id| async move {
-            let stops: ObaStopsEntry = fetch_oba(client, "stops-for-route", &id).await?;
+            let stops: ObaStopsEntry = fetch_oba(inputs, "stops-for-route", &id).await?;
             Ok::<_, anyhow::Error>((id, stops.entry))
         })
         .buffer_unordered(4)
@@ -585,28 +541,13 @@ async fn fetch_oba_static(client: &reqwest::Client) -> anyhow::Result<ObaStaticD
     })
 }
 
-async fn fetch_infrastructure(client: &reqwest::Client) -> anyhow::Result<HeliumBusInfrastructure> {
-    crate::integrations::http::fetch(client.get(BUS_INFRASTRUCTURE_URL), |response| async move {
-        response.error_for_status()?.json().await
-    })
-    .await
-    .context("Failed to fetch bus infrastructure")
-}
-
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let client = crate::integrations::http::static_data();
-    let (infrastructure, oba) =
-        tokio::try_join!(fetch_infrastructure(client), fetch_oba_static(client))?;
-
-    let mut fixtures = BTreeMap::new();
-    fixtures.insert(
-        "infrastructure.json".to_string(),
-        serde_json::to_value(infrastructure)?,
-    );
-    fixtures.insert("oba.json".to_string(), serde_json::to_value(oba)?);
-
-    Ok(fixtures)
+async fn fetch_infrastructure(inputs: Inputs<'_>) -> anyhow::Result<HeliumBusInfrastructure> {
+    inputs
+        .json(Input::new("infrastructure"), |_| {
+            http::static_data().get(BUS_INFRASTRUCTURE_URL)
+        })
+        .await
+        .context("Failed to fetch bus infrastructure")
 }
 
 #[cfg(test)]

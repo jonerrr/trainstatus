@@ -44,9 +44,15 @@ test('cold-load modals for subway stops, routes, and trips', async ({ page }) =>
 	expect(route).toBeTruthy();
 	const trip = Object.entries(service.routes)
 		.flatMap(([routeId, { trips, calls }]) => {
-			const trip = trips.find((_, index) =>
-				calls.trip.some((trip, call) => trip === index && calls.arrival[call] > Date.now() / 1000)
-			);
+			const nowSec = Date.now() / 1000;
+			const trip = trips.find((_, index) => {
+				const start = calls.call_offsets[index];
+				const end = calls.call_offsets[index + 1];
+				for (let call = start; call < end; call++) {
+					if (calls.base_time + calls.arrival[call] > nowSec) return true;
+				}
+				return false;
+			});
 			return trip ? [{ routeId, trip }] : [];
 		})
 		.at(0);

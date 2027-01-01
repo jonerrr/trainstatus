@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { MapInteractionController, resolveMapTargets, type MapTarget } from './interactions';
+import { MapInteractionController, type MapTarget } from './interactions';
 import type { ActiveVehicle } from './trajectory';
 
 const trip: MapTarget = {
@@ -8,6 +8,12 @@ const trip: MapTarget = {
 	id: 'trip-1',
 	source: 'mta_subway',
 	routeId: 'A'
+};
+
+const stop: MapTarget = {
+	kind: 'stop',
+	id: 'A12',
+	source: 'mta_subway'
 };
 
 const route: MapTarget = {
@@ -32,33 +38,26 @@ function mockVehicle(overrides: Partial<ActiveVehicle> = {}): ActiveVehicle {
 	};
 }
 
-describe('resolveMapTargets', () => {
-	it('opens a single unique target directly', () => {
-		expect(resolveMapTargets([trip, { ...trip }])).toEqual([trip]);
+describe('MapInteractionController', () => {
+	it('returns no targets when nothing was picked', () => {
+		expect(new MapInteractionController().resolve({ x: 0, y: 0 }, [])).toEqual([]);
 	});
 
-	it('offers a chooser for overlapping targets in visual priority order', () => {
-		expect(resolveMapTargets([route, trip])).toEqual([trip, route]);
-	});
-
-	it('does nothing when no target was picked', () => {
-		expect(resolveMapTargets([])).toEqual([]);
-	});
-
-	it('combines MapLibre targets with deduplicated deck vehicle picks', () => {
+	it('combines MapLibre targets with deduplicated deck vehicle picks in priority order', () => {
 		const controller = new MapInteractionController();
 		controller.registerVehiclePicker({
 			pickClosest: vi.fn(() => mockVehicle()),
 			pick: vi.fn(() => [mockVehicle(), mockVehicle()])
 		});
 
-		expect(controller.resolve({ x: 20, y: 30 }, [route])).toEqual([
+		expect(controller.resolve({ x: 20, y: 30 }, [route, stop])).toEqual([
 			{
 				kind: 'trip',
 				id: 'trip-1',
 				source: 'mta_subway',
 				routeId: 'A'
 			},
+			stop,
 			route
 		]);
 	});

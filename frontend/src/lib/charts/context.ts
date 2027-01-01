@@ -1,4 +1,5 @@
-import type { ServiceTrip, Source } from '#lib/client/index.js';
+import type { Source } from '#lib/client/index.js';
+import type { DecodedTrip } from '#lib/data/decode.js';
 
 import type { ScalePoint, ScaleTime } from 'd3-scale';
 import { getLayerCakeContext } from 'layercake';
@@ -13,7 +14,7 @@ export type ChartPoint = {
 export type ChartSeries = {
 	source: Source;
 	routeId: string;
-	trip: ServiceTrip;
+	trip: DecodedTrip;
 	points: ChartPoint[];
 };
 

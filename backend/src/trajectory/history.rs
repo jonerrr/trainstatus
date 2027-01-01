@@ -1,26 +1,27 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::{
     cache::TrajectoryCache,
+    geometry::ShapeGeometry,
     snapshot::{GeometryInputs, snapshot_from_geometry},
-    types::TripSnapshot,
+    types::{TripSnapshot, VehicleLocations},
 };
-use crate::operations::history::History;
+use crate::operations::history::RetainedTrajectories;
 use crate::source::Source;
 
 /// Load retained inputs for the same snapshot builder and trajectory calculator
 /// used by live derivation. History supplies GPS anchors instead of current status.
-pub async fn load_historical_inputs(
-    history: &History,
+pub fn historical_inputs(
+    retained: RetainedTrajectories,
     cache: &TrajectoryCache,
     source: Source,
-    at: DateTime<Utc>,
-) -> anyhow::Result<Vec<TripSnapshot>> {
-    let retained = history.load_trajectories(source, at).await?;
+    at: Timestamp,
+) -> Vec<(TripSnapshot, Arc<ShapeGeometry>)> {
     let Some(network) = retained.network else {
-        return Ok(vec![]);
+        return vec![];
     };
     let mut visits: HashMap<_, Vec<_>> = HashMap::new();
     for visit in retained.service.stop_times {
@@ -34,7 +35,6 @@ pub async fn load_historical_inputs(
         };
         let geometry = GeometryInputs {
             source,
-            historical: true,
             route_color: color,
             stops: &network.stops,
             shapes: &network.shapes,
@@ -42,16 +42,13 @@ pub async fn load_historical_inputs(
         match snapshot_from_geometry(
             &trip,
             visits.remove(&trip.id).unwrap_or_default(),
-            vec![],
+            VehicleLocations::Historical(anchors.remove(&trip.id)),
             &geometry,
             cache,
             at,
-        )
-        .await
-        {
-            Ok(mut input) => {
-                input.recorded_anchor = anchors.remove(&trip.id);
-                inputs.push(input);
+        ) {
+            Ok((input, shape_geom)) => {
+                inputs.push((input, shape_geom));
             }
             Err(error) => {
                 tracing::debug!(
@@ -65,5 +62,5 @@ pub async fn load_historical_inputs(
             }
         }
     }
-    Ok(inputs)
+    inputs
 }

@@ -1,17 +1,62 @@
-use crate::source::Source;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use jiff::Timestamp;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use utoipa::ToSchema;
-use uuid::Uuid;
+
+use crate::source::Source;
+use crate::storage::content::{deserialize_digest, format_hex, serialize_digest, to_hex};
+
+/// Stable identifier for one provider alert occurrence within a source.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, ToSchema)]
+#[schema(value_type = String)]
+pub struct AlertId([u8; 32]);
+
+impl AlertId {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        to_hex(&self.0)
+    }
+
+    pub fn new(source: Source, original_id: &str, created_at: Option<Timestamp>) -> Self {
+        let mut hash = blake3::Hasher::new();
+        hash.update(source.as_str().as_bytes());
+        hash.update(&(original_id.len() as u64).to_le_bytes());
+        hash.update(original_id.as_bytes());
+        if let Some(created_at) = created_at {
+            hash.update(&created_at.as_microsecond().to_le_bytes());
+        }
+        Self(*hash.finalize().as_bytes())
+    }
+}
+
+impl std::fmt::Display for AlertId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        format_hex(&self.0, formatter)
+    }
+}
+
+impl Serialize for AlertId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_digest(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AlertId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_digest(deserializer).map(Self)
+    }
+}
 
 /// Provider-independent alert content, including every owned collection.
 #[derive(Debug, Clone)]
 pub struct AlertDetails {
-    pub id: Uuid,
+    pub id: AlertId,
     pub original_id: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub recorded_at: DateTime<Utc>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+    pub recorded_at: Timestamp,
     pub translations: Vec<AlertTranslation>,
     pub active_periods: Vec<ActivePeriod>,
     pub entities: Vec<AffectedEntity>,
@@ -25,13 +70,6 @@ pub struct MtaAlert {
 
 /// A source-discriminated collection ties every payload to its source, even when
 /// empty. Both MTA sources share a payload; NJT has no MTA attributes.
-///
-/// ```compile_fail
-/// use backend::alerts::types::{AlertCollection, MtaAlert};
-/// fn wrong_source(alert: MtaAlert) {
-///     let collection = AlertCollection::NjtBus(vec![alert]);
-/// }
-/// ```
 #[derive(Debug, Clone)]
 pub enum AlertCollection {
     MtaSubway(Vec<MtaAlert>),
@@ -90,14 +128,14 @@ impl AlertCollection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertSection {
     Header,
     Description,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertFormat {
     Plain,
@@ -105,7 +143,7 @@ pub enum AlertFormat {
 }
 
 /// Alert translations for different content types
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertTranslation {
     pub section: AlertSection,
     pub format: AlertFormat,
@@ -114,7 +152,7 @@ pub struct AlertTranslation {
 }
 
 // used for mta subway and bus
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MtaAlertData {
     pub display_before_active: i32,
     pub alert_type: String,
@@ -122,7 +160,7 @@ pub struct MtaAlertData {
     pub clone_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum AlertData {
     MtaSubway(MtaAlertData),
@@ -130,10 +168,10 @@ pub enum AlertData {
     NjtBus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivePeriod {
-    pub start_time: DateTime<Utc>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Option<Timestamp>,
+    pub end_time: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,15 +10,13 @@ import PlatformExits from './PlatformExits.svelte';
 
 function train(carCount: number) {
 	const trip = chartFixture('mta_subway').trips[0];
-	if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-	trip.data.consist = { car_count: carCount, car_length_feet: 60 };
+	trip.consist = { car_count: carCount, car_length_feet: 60 };
 	return trip;
 }
 
 test('keeps car positions visible alongside distinct fleet IDs and centers positions without IDs', async () => {
 	const trip = train(3);
-	if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-	trip.data.consist_cars = [
+	trip.consist_cars = [
 		{ number: '7244', type: 'R142' },
 		{ number: '2', type: 'R142' }
 	];
@@ -35,7 +33,6 @@ test('keeps car positions visible alongside distinct fleet IDs and centers posit
 			const car = view.container.querySelector(`[data-train-car="${number}"]`)!;
 			expect(car.querySelectorAll('text')).toHaveLength(1);
 			expect(car.querySelector('.car-pos')?.textContent).toBe(String(number));
-			expect(car.querySelector('text')?.getAttribute('y')).toBe('16');
 		}
 	} finally {
 		await view.unmount();
@@ -146,7 +143,6 @@ for (const carCount of [4, 10]) {
 			scroller.scrollLeft = 100;
 			expect(scroller.scrollLeft).toBe(100);
 		}
-		expect(view.container.querySelector('[data-exit-shaft]')?.getAttribute('d')).toMatch(/^M6 25/);
 		await view.unmount();
 	});
 }

@@ -7,8 +7,7 @@ import { render } from 'vitest-browser-svelte';
 import { page } from 'vitest/browser';
 
 import MapHarness from '../test/MapHarness.svelte';
-import { renderUnitTableFromIPC } from './trajectory';
-import { trajectoryFixture } from './trajectory-fixture';
+import { trajectoryTableFixture } from './trajectory-fixture';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -26,19 +25,17 @@ function tables({
 	return new Map([
 		[
 			source,
-			renderUnitTableFromIPC(
-				trajectoryFixture(['vehicle-1'], 200, {
-					source,
-					lengthM,
-					color,
-					positions: [
-						[0, -0.001],
-						[0, 0.001]
-					],
-					distances: [0, 200],
-					motion: [{ t0: 100, t1: 200, a: moving ? 0 : 100, b: moving ? 200 : 0, c: 0, d: 0 }]
-				})
-			)
+			trajectoryTableFixture(200, {
+				source,
+				lengthM,
+				color,
+				positions: [
+					[0, -0.001],
+					[0, 0.001]
+				],
+				distances: [0, 200],
+				motion: [{ t0: 100, t1: 200, a: moving ? 0 : 100, b: moving ? 200 : 0, c: 0, d: 0 }]
+			})
 		]
 	]);
 }

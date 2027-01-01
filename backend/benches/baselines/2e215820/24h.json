@@ -1,0 +1,404 @@
+{
+  "version": 1,
+  "profile": "24h",
+  "input": {
+    "from": "2026-12-25T20:00:00Z",
+    "segments_and_probes_blake3": "c4219b8d3a957112681a86a6897e7c350551075e50ef44e6017028af0a566c1e",
+    "to": "2026-12-26T20:00:00Z",
+    "trajectories": false,
+    "warmup_from": "2026-12-25T19:45:00Z"
+  },
+  "environment": {
+    "commit": "2e215820ab5401d114f673eb6df256b346f12306",
+    "cpu": "12th Gen Intel(R) Core(TM) i9-12900K",
+    "dirty": false,
+    "notes": "Single measurement on encrypted local filesystem; recorded profiles used temporary benchmark instrumentation.",
+    "platform": "Linux 7.3.11-300.fc45.x86_64 x86_64",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "threads": 24
+  },
+  "result": {
+    "from": "2026-12-25T20:00:00Z",
+    "input": {
+      "sources": ["mta_subway", "mta_bus", "njt_bus"]
+    },
+    "measurements": {
+      "checkpoint_ms": {
+        "max": 661.218,
+        "p50": 207.709,
+        "p95": 547.647,
+        "p99": 568.771,
+        "total": 31525.990000000013
+      },
+      "growth": [
+        {
+          "elapsed_seconds": 15,
+          "rss_kib": 510240,
+          "store_bytes": 97524467,
+          "write_bytes": 125018112
+        },
+        {
+          "elapsed_seconds": 30,
+          "rss_kib": 490712,
+          "store_bytes": 65657272,
+          "write_bytes": 270155776
+        },
+        {
+          "elapsed_seconds": 45,
+          "rss_kib": 521280,
+          "store_bytes": 100708245,
+          "write_bytes": 405811200
+        },
+        {
+          "elapsed_seconds": 60,
+          "rss_kib": 556216,
+          "store_bytes": 131806321,
+          "write_bytes": 544038912
+        },
+        {
+          "elapsed_seconds": 75,
+          "rss_kib": 566840,
+          "store_bytes": 99973221,
+          "write_bytes": 697430016
+        },
+        {
+          "elapsed_seconds": 90,
+          "rss_kib": 537704,
+          "store_bytes": 124340464,
+          "write_bytes": 836009984
+        },
+        {
+          "elapsed_seconds": 105,
+          "rss_kib": 543284,
+          "store_bytes": 154518931,
+          "write_bytes": 974708736
+        },
+        {
+          "elapsed_seconds": 120,
+          "rss_kib": 515908,
+          "store_bytes": 136642153,
+          "write_bytes": 1128992768
+        },
+        {
+          "elapsed_seconds": 135,
+          "rss_kib": 509856,
+          "store_bytes": 157855064,
+          "write_bytes": 1269207040
+        },
+        {
+          "elapsed_seconds": 150,
+          "rss_kib": 496068,
+          "store_bytes": 164180942,
+          "write_bytes": 1412788224
+        },
+        {
+          "elapsed_seconds": 165,
+          "rss_kib": 465000,
+          "store_bytes": 164729862,
+          "write_bytes": 1560674304
+        },
+        {
+          "elapsed_seconds": 180,
+          "rss_kib": 429240,
+          "store_bytes": 150504652,
+          "write_bytes": 1718202368
+        },
+        {
+          "elapsed_seconds": 195,
+          "rss_kib": 384684,
+          "store_bytes": 155328593,
+          "write_bytes": 1867341824
+        },
+        {
+          "elapsed_seconds": 210,
+          "rss_kib": 370976,
+          "store_bytes": 159073958,
+          "write_bytes": 1976758272
+        },
+        {
+          "elapsed_seconds": 225,
+          "rss_kib": 395168,
+          "store_bytes": 171053685,
+          "write_bytes": 2070867968
+        },
+        {
+          "elapsed_seconds": 240,
+          "rss_kib": 455512,
+          "store_bytes": 183491874,
+          "write_bytes": 2170978304
+        },
+        {
+          "elapsed_seconds": 255,
+          "rss_kib": 496076,
+          "store_bytes": 202834579,
+          "write_bytes": 2279313408
+        },
+        {
+          "elapsed_seconds": 270,
+          "rss_kib": 526684,
+          "store_bytes": 204584940,
+          "write_bytes": 2397421568
+        },
+        {
+          "elapsed_seconds": 285,
+          "rss_kib": 539884,
+          "store_bytes": 231410556,
+          "write_bytes": 2512228352
+        },
+        {
+          "elapsed_seconds": 300,
+          "rss_kib": 562052,
+          "store_bytes": 254060086,
+          "write_bytes": 2629300224
+        },
+        {
+          "elapsed_seconds": 315,
+          "rss_kib": 588360,
+          "store_bytes": 250561485,
+          "write_bytes": 2747666432
+        },
+        {
+          "elapsed_seconds": 330,
+          "rss_kib": 589044,
+          "store_bytes": 267028263,
+          "write_bytes": 2867646464
+        },
+        {
+          "elapsed_seconds": 345,
+          "rss_kib": 598220,
+          "store_bytes": 283527125,
+          "write_bytes": 2987372544
+        },
+        {
+          "elapsed_seconds": 360,
+          "rss_kib": 590204,
+          "store_bytes": 245317552,
+          "write_bytes": 3112849408
+        },
+        {
+          "elapsed_seconds": 375,
+          "rss_kib": 585880,
+          "store_bytes": 254457232,
+          "write_bytes": 3235880960
+        },
+        {
+          "elapsed_seconds": 390,
+          "rss_kib": 625168,
+          "store_bytes": 259397155,
+          "write_bytes": 3362525184
+        },
+        {
+          "elapsed_seconds": 405,
+          "rss_kib": 611140,
+          "store_bytes": 271615679,
+          "write_bytes": 3489079296
+        },
+        {
+          "elapsed_seconds": 420,
+          "rss_kib": 1136344,
+          "store_bytes": 323957826,
+          "write_bytes": 3588247552
+        },
+        {
+          "elapsed_seconds": 435,
+          "rss_kib": 823124,
+          "store_bytes": 325125321,
+          "write_bytes": 3695112192
+        },
+        {
+          "elapsed_seconds": 450,
+          "rss_kib": 816240,
+          "store_bytes": 334380473,
+          "write_bytes": 3827453952
+        }
+      ],
+      "maintenance_count": 132,
+      "maintenance_ms": {
+        "max": 1001.33,
+        "p50": 315.785,
+        "p95": 792.289,
+        "p99": 880.672,
+        "total": 47300.01799999999
+      },
+      "retire_ms": {
+        "max": 451.282,
+        "p50": 100.019,
+        "p95": 311.901,
+        "p99": 379.164,
+        "total": 15774.024999999998
+      }
+    },
+    "peak_rss_kib": 1276200,
+    "realtime_commits_per_second": 18.744176842578604,
+    "reopen_ms": 4800.571124,
+    "replay": {
+      "alerts_applied": 4310,
+      "cancelled_polls": 0,
+      "changed_positions": 5900479,
+      "changed_trips": 8239291,
+      "changed_visits": 110049125,
+      "degraded_polls": 279,
+      "elapsed_seconds": 463.986877131,
+      "empty_polls_applied": 934,
+      "failed_polls": 27,
+      "last_realtime_commit_at": "2026-12-26T19:59:54.152821Z",
+      "measured_seconds": 453.367468274,
+      "missing_static": 0,
+      "realtime_applied": 8498,
+      "rejected_polls": 0,
+      "retry_outcomes": {
+        "changed_outcome": 0,
+        "insufficient_context": 0,
+        "recovered": 0,
+        "still_failing": 0
+      },
+      "static_imports": 1
+    },
+    "replay_process_write_bytes": 3954368512,
+    "sources": {
+      "mta_bus": {
+        "commits": 2821,
+        "early": {
+          "anchors": 1969,
+          "at": "2026-12-25T20:00:14.727106067Z",
+          "first_ms": 412.108669,
+          "repeat_ms": 369.31914,
+          "sample_run": "002a20a47b21ae6732032a314ee399097c3e406dc22a5956195707eaf18a1885",
+          "samples": 2,
+          "trips": 10011,
+          "visits": 309632
+        },
+        "ingest_ms": {
+          "p50": 61.060442,
+          "p95": 97.025848,
+          "p99": 467.615852
+        },
+        "mid": {
+          "anchors": 242,
+          "at": "2026-12-26T08:03:13.476421448Z",
+          "first_ms": 146.150047,
+          "repeat_ms": 126.17868,
+          "sample_run": "009861b5e1fad2df78731ea1d1089cfc577c46eb9e736c01038d6d4b12954b33",
+          "samples": 9,
+          "trips": 3490,
+          "visits": 117823
+        },
+        "recent": {
+          "anchors": 2172,
+          "at": "2026-12-26T19:59:44.26441196Z",
+          "first_ms": 88.57036599999999,
+          "repeat_ms": 79.16274299999999,
+          "sample_run": "0019996871f1cc4fefb5c99c7c702f2fc98e96ecd6201c9e5dae8bae1400b42a",
+          "samples": 9,
+          "trips": 4327,
+          "visits": 111743
+        }
+      },
+      "mta_subway": {
+        "commits": 2835,
+        "early": {
+          "anchors": 452,
+          "at": "2026-12-25T20:00:27.68645664Z",
+          "first_ms": 77.542119,
+          "repeat_ms": 66.184437,
+          "sample_run": "004a04de8f4c521a08f08db33dd6e929a9589cf33f5aa478191c64c4a8de0a97",
+          "samples": 10,
+          "trips": 1552,
+          "visits": 43644
+        },
+        "ingest_ms": {
+          "p50": 24.643635,
+          "p95": 32.982095,
+          "p99": 94.380961
+        },
+        "mid": {
+          "anchors": 201,
+          "at": "2026-12-26T08:00:18.608188342Z",
+          "first_ms": 36.958498,
+          "repeat_ms": 32.834165,
+          "sample_run": "00f46a92061492c984beaf31010127dc59507850e7aa5115f8f10c4ff69a1159",
+          "samples": 10,
+          "trips": 797,
+          "visits": 23242
+        },
+        "recent": {
+          "anchors": 471,
+          "at": "2026-12-26T19:59:33.779263725Z",
+          "first_ms": 12.006609999999998,
+          "repeat_ms": 9.710955,
+          "sample_run": "00092c52dd07c1a5acd835b5b8e9cef342860f369a298eb6aa62a5cc26c092e8",
+          "samples": 1,
+          "trips": 553,
+          "visits": 16418
+        }
+      },
+      "njt_bus": {
+        "commits": 2842,
+        "early": {
+          "anchors": 527,
+          "at": "2026-12-25T20:00:04.254345519Z",
+          "first_ms": 123.727632,
+          "repeat_ms": 114.21396,
+          "sample_run": "005dbe5f3953bf8004a441e41d586cd4f29bdf4bd2c01849ded38d9ca3f4f19e",
+          "samples": 10,
+          "trips": 2184,
+          "visits": 123811
+        },
+        "ingest_ms": {
+          "p50": 24.420287,
+          "p95": 43.811550999999994,
+          "p99": 125.878425
+        },
+        "mid": {
+          "anchors": 43,
+          "at": "2026-12-26T07:59:48.517188368Z",
+          "first_ms": 42.201614,
+          "repeat_ms": 37.812474,
+          "sample_run": "0b9c727c470eec9422bcdd4a308fb027e838ffd59f9de513081b9136d4258de6",
+          "samples": 10,
+          "trips": 792,
+          "visits": 48116
+        },
+        "recent": {
+          "anchors": 750,
+          "at": "2026-12-26T19:59:54.152821013Z",
+          "first_ms": 23.310672,
+          "repeat_ms": 20.809075,
+          "sample_run": "005f3b4fcc7528c791526d3c441e7ae27aeec6c6310062044422d760dc6688a0",
+          "samples": 10,
+          "trips": 874,
+          "visits": 44546
+        }
+      }
+    },
+    "steady_rss_kib": 800940,
+    "store_bytes": 337122328,
+    "store_bytes_by_path": {
+      ".storage.lock": 0,
+      "alerts/mta_bus": 792877,
+      "alerts/mta_subway": 353646,
+      "alerts/njt_bus": 11002,
+      "network/blobs": 18413795,
+      "network/current.trst": 120,
+      "network/publications": 1535,
+      "network/shapes": 15698065,
+      "operations/mta_bus/archive": 391,
+      "operations/mta_bus/blocks": 165843365,
+      "operations/mta_bus/checkpoint": 996477,
+      "operations/mta_bus/journal": 33892009,
+      "operations/mta_subway/archive": 394,
+      "operations/mta_subway/blocks": 40349072,
+      "operations/mta_subway/checkpoint": 170884,
+      "operations/mta_subway/journal": 6375329,
+      "operations/njt_bus/archive": 394,
+      "operations/njt_bus/blocks": 40202565,
+      "operations/njt_bus/checkpoint": 224160,
+      "operations/njt_bus/journal": 13796248,
+      "trajectory": 0
+    },
+    "to": "2026-12-26T20:00:00Z",
+    "warmup_from": "2026-12-25T19:45:00Z",
+    "workload": "recording",
+    "write_amplification": 11.729773389557277
+  }
+}

@@ -41,7 +41,7 @@ export function sourcesCookie(cookies: string): string | undefined {
 /**
  * Serializes sources for storage in a cookie or localStorage.
  */
-export function serializeSources(sources: Source[]): string {
+function serializeSources(sources: Source[]): string {
 	return sources.join(',');
 }
 
@@ -49,7 +49,7 @@ export function serializeSources(sources: Source[]): string {
  * Client-side reactive mirror of source preferences.
  * Uses LocalStorage for persistence and syncs to cookies on change.
  */
-export class SourcePreferences {
+class SourcePreferences {
 	#storage = new LocalStorage<Source[]>(COOKIE_NAME, defaultSources);
 
 	get current() {

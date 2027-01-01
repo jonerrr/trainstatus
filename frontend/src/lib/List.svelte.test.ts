@@ -28,21 +28,22 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 			for (const stop of fixture.stops) stop.name = 'Grand Central-42 St';
 			for (const trip of fixture.trips) {
 				trip.vehicle_id = '5842';
-				if (trip.data.source === 'mta_subway') {
-					trip.data.consist = { car_count: 10, car_length_feet: 60 };
-					trip.data.consist_cars = [{ number: '7244', type: 'R142A' }];
-				} else if (trip.data.source === 'mta_bus') {
-					trip.data.deviation = 180;
+				if (trip.source === 'mta_subway') {
+					trip.consist = { car_count: 10, car_length_feet: 60 };
+					trip.consist_cars = [{ number: '7244', type: 'R142A' }];
+				} else if (trip.source === 'mta_bus') {
+					trip.deviation = 180;
 					trip.status = {
 						updated_at: chartNow / 1000,
 						stop_id: 'b',
-						data: { source: 'mta_bus', status: 'approaching', passengers: 25, capacity: 50 }
+						status: 'approaching',
+						occupancy: { kind: 'count', passengers: 25, capacity: 50 }
 					};
 				} else {
 					trip.status = {
 						updated_at: chartNow / 1000,
 						stop_id: 'b',
-						data: { source: 'njt_bus', occupancy_status: 'StandingRoomOnly' }
+						occupancy: { kind: 'status', status: 'StandingRoomOnly' }
 					};
 				}
 			}
@@ -111,6 +112,11 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] as const) {
 						.element(view.getByRole('img', { name: 'Standing room' }).first())
 						.toBeVisible();
 				}
+				expect(
+					view.container.querySelector(
+						'.list-item > button button, .list-item > button [role="button"]'
+					)
+				).toBeNull();
 				assertRowGeometry();
 
 				viewport.scrollTop = calculateTripHeight() * 12.5;

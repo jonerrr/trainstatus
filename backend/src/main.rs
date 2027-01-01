@@ -1,6 +1,6 @@
 use axum::{ServiceExt, extract::Request};
 use backend::VERSION;
-use std::{env::var, process::ExitCode};
+use std::process::ExitCode;
 use tokio::signal;
 
 // Use jemalloc instead of the system allocator to curb RSS growth from glibc
@@ -30,23 +30,62 @@ async fn main() -> ExitCode {
 
 async fn run() -> anyhow::Result<()> {
     tracing::info!(name: "trainstatus.started", version = VERSION, "Starting Train Status API");
-    let application = backend::app::build().await?;
+    let config = backend::config::AppConfig::from_env()?;
+    let address = config.server.address.clone();
+    let api_prefix = config.server.api_prefix.clone();
+    let listener = tokio::net::TcpListener::bind(&address).await?;
+    let application = backend::app::build(config).await?;
 
-    let app = backend::app::http_service(application.state.clone());
-
-    let listener =
-        tokio::net::TcpListener::bind(var("ADDRESS").unwrap_or_else(|_| "127.0.0.1:3055".into()))
-            .await?;
+    let app = backend::app::http_service(application.state.clone(), &api_prefix);
+    let readiness = application.state.readiness.clone();
     tracing::info!(name: "trainstatus.listening", address = %listener.local_addr()?, "Listening");
 
-    axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!(name: "trainstatus.stopping", "Stopping Train Status API");
-            application.shutdown();
-        })
-        .await?;
-    Ok(())
+    let (drain, drained) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
+            .with_graceful_shutdown(async move {
+                let _ = drained.await;
+            }),
+    );
+    tokio::pin!(server);
+    let result = tokio::select! {
+        served = &mut server => {
+            served?;
+            application.shutdown().await;
+            return Ok(());
+        }
+        _ = shutdown_signal() => Ok(()),
+        error = application.fatal_error() => {
+            tracing::error!(
+                name: "trainstatus.fatal",
+                { error.message = %format_args!("{error:#}") },
+                "Unrecoverable failure; exiting so the process can be restarted"
+            );
+            Err(error)
+        }
+    };
+    tracing::info!(name: "trainstatus.stopping", "Stopping Train Status API");
+    readiness.mark_shutting_down();
+    let _ = drain.send(());
+    const NORMAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const FATAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let drain_timeout = if result.is_err() {
+        FATAL_DRAIN_TIMEOUT
+    } else {
+        NORMAL_DRAIN_TIMEOUT
+    };
+    match tokio::time::timeout(drain_timeout, server).await {
+        Ok(served) if result.is_ok() => served?,
+        Ok(_) => {}
+        Err(_) => {
+            tracing::warn!(
+                name: "trainstatus.drain_timeout",
+                "HTTP server drain timed out; continuing shutdown"
+            );
+        }
+    }
+    application.shutdown().await;
+    result
 }
 
 async fn shutdown_signal() {

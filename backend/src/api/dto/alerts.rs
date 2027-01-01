@@ -1,25 +1,42 @@
-use crate::alerts::types::{AlertData, AlertTranslation};
+use crate::alerts::types::{Alert, AlertData, AlertFormat, AlertId, AlertSection};
+use crate::source::Source;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use uuid::Uuid;
 
-/// API response for alerts - flattened with all related data
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct AlertsResponse {
+    pub source: Source,
+    /// Requested historical time in Unix seconds. Absent for live reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    pub alerts: Vec<ApiAlert>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct AlertText {
+    pub text: String,
+    /// True when `text` contains HTML markup rather than plain text. Omitted when false.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub html: bool,
+}
+
+/// Flattened alert representation for passenger display.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiAlert {
-    pub id: Uuid,
-    pub original_id: String,
-    pub data: AlertData,
-    pub translations: Vec<AlertTranslation>,
-    /// Unix timestamp in seconds.
-    pub created_at: i64,
+    pub id: AlertId,
+    /// Provider-supplied alert category when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<AlertText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<AlertText>,
     /// Unix timestamp in seconds.
     pub updated_at: i64,
-    /// Unix timestamp in seconds of the earliest active period.
-    pub start_time: i64,
-    /// Unix timestamp in seconds. Absent while any active period has no end.
+    /// Unix timestamp in seconds. Absent without declared periods or while any period has no end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_time: Option<i64>,
-    /// Entities affected by alert
+    /// Entities affected by alert, ordered by ascending `sort_order`.
     pub entities: Vec<ApiAlertEntity>,
 }
 
@@ -35,40 +52,44 @@ pub struct ApiAlertEntity {
     pub stop_id: Option<String>,
 }
 
-impl From<&crate::alerts::types::Alert> for ApiAlert {
-    fn from(alert: &crate::alerts::types::Alert) -> Self {
+fn select_text(alert: &Alert, section: AlertSection) -> Option<AlertText> {
+    alert
+        .translations
+        .iter()
+        .filter(|t| t.section == section)
+        .min_by_key(|t| (t.language != "en", t.format != AlertFormat::Html))
+        .map(|t| AlertText {
+            text: t.text.clone(),
+            html: t.format == AlertFormat::Html,
+        })
+}
+
+impl From<&Alert> for ApiAlert {
+    fn from(alert: &Alert) -> Self {
+        let mut entities: Vec<_> = alert
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                Some(ApiAlertEntity {
+                    route_id: entity.route_id.clone()?,
+                    sort_order: entity.sort_order,
+                    stop_id: entity.stop_id.clone(),
+                })
+            })
+            .collect();
+        entities.sort_by_key(|entity| entity.sort_order);
+        let alert_type = match &alert.data {
+            AlertData::MtaSubway(data) | AlertData::MtaBus(data) if !data.alert_type.is_empty() => {
+                Some(data.alert_type.clone())
+            }
+            _ => None,
+        };
         Self {
             id: alert.id,
-            original_id: alert.original_id.clone(),
-            data: alert.data.clone(),
-            translations: [
-                crate::alerts::types::AlertSection::Header,
-                crate::alerts::types::AlertSection::Description,
-            ]
-            .into_iter()
-            .filter_map(|section| {
-                alert
-                    .translations
-                    .iter()
-                    .filter(|t| t.section == section)
-                    .min_by_key(|t| {
-                        (
-                            t.format != crate::alerts::types::AlertFormat::Html,
-                            t.language != "en",
-                        )
-                    })
-                    .cloned()
-            })
-            .collect(),
-            created_at: alert.created_at.timestamp(),
-            updated_at: alert.updated_at.timestamp(),
-            start_time: alert
-                .active_periods
-                .iter()
-                .map(|p| p.start_time)
-                .min()
-                .expect("selected alerts have an active period")
-                .timestamp(),
+            alert_type,
+            header: select_text(alert, AlertSection::Header),
+            description: select_text(alert, AlertSection::Description),
+            updated_at: alert.updated_at.as_second(),
             end_time: if alert.active_periods.iter().any(|p| p.end_time.is_none()) {
                 None
             } else {
@@ -77,19 +98,9 @@ impl From<&crate::alerts::types::Alert> for ApiAlert {
                     .iter()
                     .filter_map(|p| p.end_time)
                     .max()
-                    .map(|end| end.timestamp())
+                    .map(|end| end.as_second())
             },
-            entities: alert
-                .entities
-                .iter()
-                .filter_map(|entity| {
-                    Some(ApiAlertEntity {
-                        route_id: entity.route_id.clone()?,
-                        sort_order: entity.sort_order,
-                        stop_id: entity.stop_id.clone(),
-                    })
-                })
-                .collect(),
+            entities,
         }
     }
 }

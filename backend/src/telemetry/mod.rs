@@ -10,7 +10,7 @@ pub mod metrics;
 #[cfg(test)]
 mod tests;
 
-use std::{sync::OnceLock, time::Duration};
+use std::{env, sync::OnceLock, time::Duration};
 
 use opentelemetry::{
     InstrumentationScope, KeyValue, metrics::MeterProvider as _, trace::TracerProvider as _,
@@ -22,7 +22,8 @@ use opentelemetry_sdk::{
     resource::{EnvResourceDetector, Resource, TelemetryResourceDetector},
     trace::SdkTracerProvider,
 };
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing::Instrument;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, filter_fn},
@@ -50,6 +51,7 @@ pub struct TelemetryGuard {
     tracer_provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger_provider: Option<SdkLoggerProvider>,
+    shutdown_called: bool,
 }
 
 /// Whether trace export was enabled by the first [`init`] call in this process.
@@ -57,14 +59,52 @@ pub fn trace_export_enabled() -> bool {
     TRACE_EXPORT_ENABLED.get().copied().unwrap_or(false)
 }
 
+struct TelemetryConfig {
+    traces: bool,
+    metrics: bool,
+    logs: bool,
+    service_name: Option<String>,
+}
+
+impl TelemetryConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let nonempty = |key: &str| get(key).is_some_and(|raw| !raw.trim().is_empty());
+        let signal_enabled = |exporter_key: &str, endpoint_key: &str| {
+            if get("OTEL_SDK_DISABLED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                || get(exporter_key).is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            {
+                return false;
+            }
+            nonempty("OTEL_EXPORTER_OTLP_ENDPOINT") || nonempty(endpoint_key)
+        };
+        Self {
+            traces: signal_enabled("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+            metrics: signal_enabled(
+                "OTEL_METRICS_EXPORTER",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            ),
+            logs: signal_enabled("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+            service_name: get("OTEL_SERVICE_NAME").and_then(|raw| {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+        }
+    }
+}
+
 /// Read runtime configuration, construct optional OTLP providers, and install subscriber layers.
 pub async fn init() -> TelemetryGuard {
-    let traces = crate::otel_traces_enabled();
-    let metrics = crate::otel_metrics_enabled();
-    let logs = crate::otel_logs_enabled();
+    let config = TelemetryConfig::from_env();
+    let traces = config.traces;
+    let metrics = config.metrics;
+    let logs = config.logs;
 
     let (providers, failed_signals) = if traces || metrics || logs {
-        let resource = build_resource();
+        let resource = build_resource(config.service_name);
         tokio::task::spawn_blocking(move || build_providers(traces, metrics, logs, resource))
             .await
             .unwrap_or_else(|_| {
@@ -72,7 +112,9 @@ pub async fn init() -> TelemetryGuard {
                 let enabled = [(traces, "traces"), (metrics, "metrics"), (logs, "logs")];
                 let failed = enabled
                     .into_iter()
-                    .filter_map(|(on, name)| on.then_some(name))
+                    .filter_map(|(on, name)| {
+                        on.then_some((name, "initialization task panicked".to_owned()))
+                    })
                     .collect();
                 (Providers::default(), failed)
             })
@@ -83,11 +125,11 @@ pub async fn init() -> TelemetryGuard {
     let _ = TRACE_EXPORT_ENABLED.set(providers.tracer.is_some());
 
     install_subscriber(providers.tracer.as_ref(), providers.logger.as_ref());
-    for signal in failed_signals {
+    for (signal, error) in failed_signals {
         tracing::warn!(
             name: "telemetry.exporter.init_failed",
             target: "telemetry",
-            { trainstatus.telemetry.signal = signal },
+            { trainstatus.telemetry.signal = signal, error.message = %error },
             "telemetry exporter failed to initialize for this signal"
         );
     }
@@ -99,57 +141,76 @@ pub async fn init() -> TelemetryGuard {
         tracer_provider: providers.tracer,
         meter_provider: providers.meter,
         logger_provider: providers.logger,
+        shutdown_called: false,
     }
 }
 
 impl TelemetryGuard {
-    /// Flush pending telemetry on blocking threads; log warning-only diagnostics on errors.
-    pub async fn force_flush(&self) {
-        let tracer = self.tracer_provider.clone();
-        let meter = self.meter_provider.clone();
-        let logger = self.logger_provider.clone();
-
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(provider) = meter.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("metrics", "flush", err);
-            }
-            if let Some(provider) = tracer.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("traces", "flush", err);
-            }
-            if let Some(provider) = logger.as_ref()
-                && let Err(err) = provider.force_flush()
-            {
-                warn_provider_operation("logs", "flush", err);
-            }
-        })
-        .await;
+    /// Shut down meter, tracer, and logger in parallel under one shared 5s deadline.
+    pub async fn shutdown(mut self) {
+        self.shutdown_called = true;
+        let meter = self.meter_provider.take();
+        let tracer = self.tracer_provider.take();
+        let logger = self.logger_provider.take();
+        let _ =
+            tokio::task::spawn_blocking(move || shutdown_providers(meter, tracer, logger)).await;
     }
+}
 
-    /// Shut down meter, then tracer, then logger on blocking threads with bounded waits.
-    pub async fn shutdown(self) {
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(provider) = self.meter_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("metrics", "shutdown", err);
-            }
-            if let Some(provider) = self.tracer_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("traces", "shutdown", err);
-            }
-            if let Some(provider) = self.logger_provider.as_ref()
-                && let Err(err) = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-            {
-                warn_provider_operation("logs", "shutdown", err);
-            }
-        })
-        .await;
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if self.shutdown_called {
+            return;
+        }
+        let meter = self.meter_provider.take();
+        let tracer = self.tracer_provider.take();
+        let logger = self.logger_provider.take();
+        if meter.is_none() && tracer.is_none() && logger.is_none() {
+            return;
+        }
+        // Avoid blocking directly on an async worker thread during unwind.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("telemetry-shutdown".into())
+                .spawn(move || shutdown_providers(meter, tracer, logger));
+        } else {
+            shutdown_providers(meter, tracer, logger);
+        }
     }
+}
+
+fn shutdown_providers(
+    meter: Option<SdkMeterProvider>,
+    tracer: Option<SdkTracerProvider>,
+    logger: Option<SdkLoggerProvider>,
+) {
+    let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
+    std::thread::scope(|scope| {
+        if let Some(provider) = meter.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("metrics", "shutdown", err);
+                }
+            });
+        }
+        if let Some(provider) = tracer.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("traces", "shutdown", err);
+                }
+            });
+        }
+        if let Some(provider) = logger.as_ref() {
+            scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Err(err) = provider.shutdown_with_timeout(remaining) {
+                    warn_provider_operation("logs", "shutdown", err);
+                }
+            });
+        }
+    });
 }
 
 fn build_providers(
@@ -157,7 +218,7 @@ fn build_providers(
     metrics: bool,
     logs: bool,
     resource: Resource,
-) -> (Providers, Vec<&'static str>) {
+) -> (Providers, Vec<(&'static str, String)>) {
     let mut providers = Providers::default();
     let mut failed = Vec::new();
 
@@ -174,7 +235,7 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("traces"),
+            Err(err) => failed.push(("traces", err.to_string())),
         }
     }
 
@@ -191,7 +252,7 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("metrics"),
+            Err(err) => failed.push(("metrics", err.to_string())),
         }
     }
 
@@ -208,14 +269,14 @@ fn build_providers(
                         .build(),
                 );
             }
-            Err(_) => failed.push("logs"),
+            Err(err) => failed.push(("logs", err.to_string())),
         }
     }
 
     (providers, failed)
 }
 
-fn build_resource() -> Resource {
+fn build_resource(service_name: Option<String>) -> Resource {
     let mut builder = Resource::builder_empty()
         .with_service_name("trainstatus-backend")
         .with_attribute(KeyValue::new(SERVICE_VERSION, crate::VERSION))
@@ -226,7 +287,7 @@ fn build_resource() -> Resource {
         .with_detector(Box::new(TelemetryResourceDetector))
         .with_detector(Box::new(EnvResourceDetector::new()));
 
-    if let Some(service_name) = crate::otel_service_name() {
+    if let Some(service_name) = service_name {
         builder = builder.with_service_name(service_name);
     }
 
@@ -336,13 +397,6 @@ pub fn operation_error_type(error: &anyhow::Error) -> std::borrow::Cow<'static, 
         if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
             return crate::integrations::http::error_type(error);
         }
-        if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
-            return error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .map(|code| std::borrow::Cow::Owned(code.into_owned()))
-                .unwrap_or(std::borrow::Cow::Borrowed("database"));
-        }
     }
     "operation_failed".into()
 }
@@ -355,8 +409,6 @@ pub async fn operation<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    use tracing::Instrument;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
     let name = operation.as_str();
     let root = matches!(
         operation,

@@ -61,9 +61,9 @@
 	</a>
 {/snippet}
 
-<!-- Mobile: six equal columns. Larger screens, md+: fixed left sidebar. -->
+<!-- Mobile: six equal columns. Larger screens, md+: left sidebar. -->
 <nav
-	class="fixed bottom-0 z-30 flex h-16 w-full flex-col border-t border-border-default bg-surface-1 text-center text-sm md:top-0 md:left-0 md:h-full md:w-20 md:border-t-0 md:border-r"
+	class="z-30 flex h-[calc(4rem+env(safe-area-inset-bottom,0px))] shrink-0 flex-col border-t border-border-default bg-surface-1 pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] text-center text-sm md:h-auto md:w-[calc(5rem+env(safe-area-inset-left,0px))] md:border-t-0 md:border-r md:pt-[env(safe-area-inset-top,0px)] md:pr-0"
 >
 	{#if !page.state.modal}<div class="shrink-0 md:hidden"><UpdateIndicator /></div>{/if}
 	<div
@@ -117,7 +117,6 @@
 
 	@media (min-width: 768px) {
 		.nav-button {
-			min-width: 5rem;
 			flex: none;
 			padding: 0.5rem;
 			font-size: 0.875rem;
@@ -146,8 +145,16 @@
 	@media (min-width: 1024px) {
 		.nav-button {
 			width: 100%;
-			min-width: 0;
 			padding-block: 1rem;
+		}
+	}
+
+	/* A cutout and gesture inset can leave a landscape phone with less than 400px. */
+	@media (min-width: 768px) and (max-height: 480px) {
+		.nav-button {
+			gap: 0;
+			padding-block: 0.25rem;
+			line-height: 1rem;
 		}
 	}
 </style>

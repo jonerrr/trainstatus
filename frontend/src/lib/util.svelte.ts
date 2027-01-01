@@ -1,56 +1,37 @@
-import type {
-	CatalogRoute,
-	CatalogStop,
-	CatalogStopRoute,
-	ServiceTrip,
-	Source
-} from '#lib/client/index.js';
-import type { Call } from '#lib/data/decode.js';
+import { SvelteSet } from 'svelte/reactivity';
+
+import type { CatalogStopRoute, Source } from '#lib/client/index.js';
+import type { Call, DecodedRoute, DecodedStop, DecodedTrip } from '#lib/data/decode.js';
 import { calculateTextHeight } from '#lib/text-measurement.js';
 
 /** Shared direction headsign for a trip or a static stop membership. */
 export function busHeadsign(
-	route: CatalogRoute | undefined,
+	route: DecodedRoute | undefined,
 	direction: number
 ): string | undefined {
-	if (route?.data.source !== 'mta_bus') return undefined;
-
-	return route.data.directions.find((d) => d.direction_id === direction)?.headsign;
+	return route?.directions?.find((d) => d.direction_id === direction)?.headsign;
 }
 
 /** Resolve destinations identically in trip cards and stop arrivals. */
 export function tripHeadsign(
-	trip: ServiceTrip,
-	route: CatalogRoute | undefined,
+	trip: DecodedTrip,
+	route: DecodedRoute | undefined,
 	calls: readonly Call[] = [],
-	stops?: ReadonlyMap<string, CatalogStop>
+	stops?: ReadonlyMap<string, DecodedStop>
 ): string {
-	if (trip.data.source === 'mta_bus') {
-		return busHeadsign(route, trip.direction) || 'Unknown';
-	}
+	if (trip.headsign) return trip.headsign;
 
-	if (trip.data.source === 'njt_bus') {
-		const headsign = trip.data.headsign;
+	const routeHeadsign = busHeadsign(route, trip.direction);
+	if (routeHeadsign) return routeHeadsign;
+
+	// Static route-stop labels may describe the opposite direction or a
+	// different branch. Only use labels on this trip in its own direction.
+	for (const call of calls) {
+		const routeStop = stops?.get(call.stopId)?.routes.find((rs) => rs.route_id === call.routeId);
+		const headsign = routeStop?.directions?.find(
+			(d) => d.direction_id === trip.direction && d.headsign
+		)?.headsign;
 		if (headsign) return headsign;
-
-		// Static route-stop labels may describe the opposite direction or a
-		// different branch. Only use labels on this trip in its own direction.
-		for (const call of calls) {
-			const routeStop = stops
-				?.get(call.stopId)
-				?.routes.find(
-					(rs) =>
-						rs.route_id === call.routeId &&
-						rs.data.source === 'njt_bus' &&
-						rs.data.directions.some((d) => d.direction_id === trip.direction && d.headsign)
-				);
-			if (routeStop?.data.source === 'njt_bus') {
-				const headsign = routeStop.data.directions.find(
-					(d) => d.direction_id === trip.direction
-				)?.headsign;
-				if (headsign) return headsign;
-			}
-		}
 	}
 
 	const lastStop = calls[calls.length - 1];
@@ -60,7 +41,7 @@ export function tripHeadsign(
 /** Title shared by trip modals and map cards when a headsign is missing. */
 export function tripDestinationTitle(
 	destination: string | undefined,
-	route?: CatalogRoute
+	route?: DecodedRoute
 ): string {
 	return destination && destination !== 'Unknown'
 		? destination
@@ -155,8 +136,8 @@ export const mainRouteStops = (
 ): CatalogStopRoute[] => {
 	return routeStops.filter(
 		(route) =>
-			route.data.source !== 'mta_subway' ||
-			(['full_time', 'part_time'].includes(route.data.stop_type) &&
+			route.ext?.source !== 'mta_subway' ||
+			(['full_time', 'part_time'].includes(route.ext.stop_type) &&
 				(!route.route_id.endsWith('X') || !activeRoutes || activeRoutes.has(route.route_id)))
 	);
 };
@@ -164,8 +145,8 @@ export const mainRouteStops = (
 const ROUTE_ROW_HEIGHT = 54;
 // Trip/Button reserves 68px including the occupancy meter; List adds p-2 and two 1px borders.
 const TRIP_ROW_HEIGHT = 68 + 16 + 2;
-// p-2 on the stop row (8px top + 8px bottom)
-const STOP_ROW_PADDING = 16;
+// List row padding and its two 1px borders.
+const STOP_ROW_PADDING = 18;
 // One bus route: icon row plus its first direction label and ETA row
 const BUS_ROUTE_HEIGHT = 56;
 const BUS_EXTRA_LABEL_HEIGHT = 24;
@@ -191,8 +172,8 @@ const STOP_NAME_MAX_WIDTH = 300;
 // Headsigns inside the 2-column grid get roughly half the container width
 const HEADSIGN_MAX_WIDTH = 140;
 
-export function calculateStopHeight(item: CatalogStop) {
-	// 16px total padding (p-2 = 8px top + 8px bottom)
+export function calculateStopHeight(item: DecodedStop) {
+	// List padding and borders.
 	let height = STOP_ROW_PADDING;
 
 	// Stop name — may wrap on narrow screens
@@ -203,36 +184,33 @@ export function calculateStopHeight(item: CatalogStop) {
 		STOP_NAME_LINE_HEIGHT
 	);
 
-	if (item.data.source === 'mta_bus' || item.data.source === 'njt_bus') {
-		// Reserve every static label even when the next trip shows only one direction.
-		height += item.routes.reduce((total, route) => {
-			const labels =
-				route.data.source === 'mta_bus'
-					? route.data.direction_ids.length
-					: route.data.source === 'njt_bus'
-						? route.data.directions.length
-						: 1;
-			return total + BUS_ROUTE_HEIGHT + (Math.max(1, labels) - 1) * BUS_EXTRA_LABEL_HEIGHT;
-		}, 0);
-	} else if (item.data.source === 'mta_subway') {
+	if (item.ext?.source === 'mta_subway') {
 		// Two direction columns — measure the taller headsign
 		const northH = calculateTextHeight(
-			item.data.north_headsign,
+			item.ext.north_headsign,
 			HEADSIGN_FONT,
 			HEADSIGN_MAX_WIDTH,
 			HEADSIGN_LINE_HEIGHT
 		);
 		const southH = calculateTextHeight(
-			item.data.south_headsign,
+			item.ext.south_headsign,
 			HEADSIGN_FONT,
 			HEADSIGN_MAX_WIDTH,
 			HEADSIGN_LINE_HEIGHT
 		);
 		height += Math.max(northH, southH);
 
-		// Route arrival rows (24px each)
-		const mainRoutes = mainRouteStops(item.routes);
-		height += mainRoutes.length * SUBWAY_ARRIVAL_ROW_HEIGHT;
+		// Each direction renders the same unique static routes; predictions can add more.
+		const routeCount = new SvelteSet(
+			mainRouteStops(item.routes, new SvelteSet()).map((route) => route.route_id)
+		).size;
+		height += 4 + routeCount * SUBWAY_ARRIVAL_ROW_HEIGHT + Math.max(0, routeCount - 1) * 4;
+	} else {
+		// Reserve every static label even when the next trip shows only one direction.
+		height += item.routes.reduce((total, route) => {
+			const labels = route.directions?.length ?? 0;
+			return total + BUS_ROUTE_HEIGHT + (Math.max(1, labels) - 1) * BUS_EXTRA_LABEL_HEIGHT;
+		}, 0);
 	}
 
 	return height;
@@ -249,6 +227,6 @@ export function skeletonRowHeight(type: 'stop' | 'route' | 'trip', source?: Sour
 	if (type === 'trip') return calculateTripHeight();
 	const base = STOP_ROW_PADDING + STOP_NAME_LINE_HEIGHT;
 	return source === 'mta_subway'
-		? base + HEADSIGN_LINE_HEIGHT + SUBWAY_ARRIVAL_ROW_HEIGHT
+		? base + 4 + HEADSIGN_LINE_HEIGHT + SUBWAY_ARRIVAL_ROW_HEIGHT
 		: base + BUS_ROUTE_HEIGHT;
 }

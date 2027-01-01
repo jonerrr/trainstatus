@@ -8,7 +8,7 @@ import type { PathnameWithSearchOrHash } from '$app/types';
 const SHELL_PREFIX = 'shell-';
 const SHELL = `${SHELL_PREFIX}${version}`;
 // Catalogs survive deployments with the same schema; bump on breaking catalog changes.
-const CATALOGS = 'catalogs-v3';
+const CATALOGS = 'catalogs-v4';
 
 // Manifest paths are relative to the base path, not app route IDs.
 // `resolve` prefixes the base so they match `url.pathname`.

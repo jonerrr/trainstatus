@@ -10,7 +10,7 @@
 	}
 </script>
 
-<script lang="ts" generics="T extends CatalogStop | CatalogRoute | TripItem">
+<script lang="ts" generics="T extends DecodedStop | DecodedRoute | TripItem">
 	import type { Snippet } from 'svelte';
 
 	import { cubicInOut } from 'svelte/easing';
@@ -19,7 +19,7 @@
 	import { browser } from '$app/env';
 	import { page } from '$app/state';
 
-	import type { CatalogRoute, CatalogStop } from '#lib/client/index.js';
+	import type { DecodedRoute, DecodedStop } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import ListSkeleton from '#lib/ListSkeleton.svelte';
 	import Pin from '#lib/Pin.svelte';
@@ -217,7 +217,7 @@
 			const trip = data as TripItem;
 			openModal({ type, source: trip.source, routeId: trip.routeId, id: trip.tripId });
 		} else {
-			const source = (data as CatalogStop | CatalogRoute).data.source;
+			const source = (data as DecodedStop | DecodedRoute).source;
 			openModal({ type, source, id: data.id });
 		}
 	}
@@ -358,9 +358,9 @@
 							onclick={() => open(data)}
 						>
 							{#if type === 'stop'}
-								<StopButton data={data as CatalogStop} />
+								<StopButton data={data as DecodedStop} />
 							{:else if type === 'route'}
-								<RouteButton data={data as CatalogRoute} />
+								<RouteButton data={data as DecodedRoute} />
 							{:else if type === 'trip'}
 								{const trip = $derived(data as TripItem)}
 								<TripButton source={trip.source} routeId={trip.routeId} tripId={trip.tripId} />

@@ -19,10 +19,8 @@ function fixture(direction: 1 | 3 = 1) {
 	const { stops, trips } = chartFixture('mta_subway');
 	const stop = stops[0];
 	const trip = trips[0];
-	if (stop.data.source !== 'mta_subway' || trip.data.source !== 'mta_subway')
-		throw new Error('Expected subway');
 	trip.direction = direction;
-	trip.data.consist = { car_count: 8, car_length_feet: 60 };
+	trip.consist = { car_count: 8, car_length_feet: 60 };
 	const edge: PlatformEdge = {
 		id: 'edge',
 		length_ft: 600,
@@ -44,7 +42,7 @@ function fixture(direction: 1 | 3 = 1) {
 		],
 		egress_points: [point(90), point(510)]
 	};
-	stop.data.platform_edges = [edge];
+	stop.platform_edges = [edge];
 	return { stop, trip, edge };
 }
 
@@ -61,8 +59,7 @@ for (const direction of [1, 3] as const) {
 
 test('short trains use their own stopping board and clamp exits beyond the train to its ends', () => {
 	const { stop, trip, edge } = fixture();
-	if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-	trip.data.consist = { car_count: 4, car_length_feet: 60 };
+	trip.consist = { car_count: 4, car_length_feet: 60 };
 	edge.car_markers.push({
 		direction: 'NORTH',
 		position_ft: 180,
@@ -87,11 +84,10 @@ test('unknown, unmatched and multiple platform assignments render nothing', () =
 
 test('missing consists, wrong length boards and conflicting stopping positions render nothing', () => {
 	const { stop, trip, edge } = fixture();
-	if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-	const consist = trip.data.consist;
-	trip.data.consist = null;
+	const consist = trip.consist;
+	trip.consist = null;
 	expect(arrivalExits(stop, trip, ['edge'])).toBeNull();
-	trip.data.consist = consist;
+	trip.consist = consist;
 	edge.car_markers.push({ ...edge.car_markers[0], is_opto: true, position_ft: 100 });
 	expect(arrivalExits(stop, trip, ['edge'])).toBeNull();
 	edge.car_markers.pop();
@@ -132,8 +128,7 @@ test('unsupported sources have no exit guidance', () => {
 
 test('Borough Hall combines equivalent destinations at one position and keeps separate elevator locations', () => {
 	const { stop, trip, edge } = fixture();
-	if (trip.data.source !== 'mta_subway') throw new Error('Expected subway');
-	trip.data.consist = { car_count: 10, car_length_feet: 51 };
+	trip.consist = { car_count: 10, car_length_feet: 51 };
 	edge.length_ft = 531;
 	edge.car_markers = [
 		{ marked_as: '10', is_opto: false, consist_length_ft: 510, position_ft: 0, direction: 'NORTH' }
@@ -181,9 +176,11 @@ test('Borough Hall combines equivalent destinations at one position and keeps se
 
 function transferFixture(direction: 1 | 3 = 1) {
 	const f = fixture(direction);
-	const target = { ...f.stop, id: 'connecting-stop', data: { ...f.stop.data } };
-	if (target.data.source !== 'mta_subway') throw new Error('Expected subway');
-	target.data.platform_edges = [{ ...f.edge, id: 'connecting-platform', egress_points: [] }];
+	const target = {
+		...f.stop,
+		id: 'connecting-stop',
+		platform_edges: [{ ...f.edge, id: 'connecting-platform', egress_points: [] }]
+	};
 	f.edge.egress_points[0].street_exits = [];
 	f.edge.egress_points[0].transfer_paths = [
 		{ to_platform_edge: 'connecting-platform', accessible: true }

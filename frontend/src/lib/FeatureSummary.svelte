@@ -15,7 +15,6 @@
 		'flex min-w-0 gap-3 text-left',
 		feature.subtitle || feature.detail ? 'items-start' : 'items-center'
 	]}
-	data-feature-summary
 >
 	{#if feature.route}
 		<Icon route={feature.route} width={28} height={28} {link} {showAlerts} />

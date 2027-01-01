@@ -1,4 +1,5 @@
 fn main() -> anyhow::Result<()> {
-    println!("{}", backend::api::openapi().to_pretty_json()?);
+    let api_prefix = backend::config::api_prefix_from_env()?;
+    println!("{}", backend::api::openapi(&api_prefix).to_pretty_json()?);
     Ok(())
 }

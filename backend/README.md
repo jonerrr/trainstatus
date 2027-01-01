@@ -1,29 +1,28 @@
 # Backend
 
-## Structure
-
-`sources/` decodes providers into owner domain types; `integrations/` wraps GTFS-RT/OBA and Valhalla. `network/` owns imports, restore, schedules, transfers and catalog revisions. `operations/` owns stable run identity, visits, observations, explicit GPS samples, atomic ingestion and shared retained-history materialization. `alerts/` owns notices and current/retained applicability. `trajectory/` owns geometry, interpolation, continuity and Arrow output.
-
-PostgreSQL is durable latest-record storage. Live reads use immutable committed source snapshots shared by `Arc`; only explicit historical reads access retained SQL rows. Network revisions pair routing inputs with exact catalog JSON/ETags and publish all affected catalogs together. Historical trajectories use retained shape assets and eligible recorded GPS anchors. No realtime generations, prediction versions or encoded API/map artifacts are persisted.
-
-Vehicle observations with the same provider timestamp may update passenger/status metadata and run linkage. Coordinates retain the first accepted fix at that timestamp; only a newer report replaces them. Recorded GPS samples remain first-wins per run and timestamp.
-
-SQLx macros check describable persistence queries at compile time using the committed `.sqlx/` cache and `sqlx.toml` type overrides. Complex aggregate/spatial projections remain runtime queries. See [testing and metadata commands](TESTING.md).
-
-`api/dto/` defines wire representations and borrowed encoders; domain types and private SQL rows are separate. `app.rs` constructs owners, starts workers and stops them during shutdown. This architecture assumes one ingestion writer per source in one process.
+[Backend architecture](../docs/architecture/backend.md) · [Storage and recovery](../docs/architecture/storage.md) · [Testing](TESTING.md) · [Capture & benchmarks](../docs/capture-and-benchmarks.md) · [Telemetry](../docs/telemetry.md)
 
 ## Config
 
-| Environment Variable    | Usage                                                                                            | Required | Default                    |
-| ----------------------- | ------------------------------------------------------------------------------------------------ | -------- | -------------------------- |
-| `DATABASE_URL`          | PostgreSQL connection URL used to create the sqlx pool and run migrations on startup.            | Yes      | None                       |
-| `ADDRESS`               | Bind address for the Axum HTTP server listener.                                                  | No       | `127.0.0.1:3055`           |
-| `MTA_OBA_API_KEY`       | API key for MTA Bus Time OBA endpoints used by the MTA bus source.                               | Yes      | None                       |
-| `NJT_USERNAME`          | NJ Transit API username used to authenticate and fetch access tokens.                            | Yes      | None                       |
-| `NJT_PASSWORD`          | NJ Transit API password used to authenticate and fetch access tokens.                            | Yes      | None                       |
-| `VALHALLA_TILE_EXTRACT` | Path to Valhalla tiles.tar extract for in-process route snapping (via `valhalla`).               | No       | `/data/valhalla_tiles.tar` |
-| `API_PREFIX`            | Base URL prefix for API routes and docs routes (`/v1`, `/docs`, `/openapi.json`).                | No       | `/api`                     |
-| `DEBUG_RT_DATA`         | If set (to any value), writes raw realtime payloads and decoded debug output to `./debug_data/`. | No       | Disabled (unset)           |
+All runtime application settings are loaded once at startup by `config::AppConfig::from_env()` and prefixed with `TRAINSTATUS_`. Provider credentials are validated eagerly at server startup; offline tooling (`fixtures`, `openapi`), tests, and benchmarks do not require them. `backend/src/bin/openapi.rs` reads only `TRAINSTATUS_API_PREFIX` (`config::api_prefix_from_env`) so schema export needs no credentials. Capture settings stay fail-open (invalid capture configuration disables capture rather than preventing startup).
 
-<!-- | `READ_ONLY`            | If set, the backend will not update any realtime or static data        | No       | -->
-<!-- | `FORCE_UPDATE`         | If set, static data will update on startup                             | No       | -->
+| Environment Variable             | Usage                                                                                     | Required        | Default                 |
+| -------------------------------- | ----------------------------------------------------------------------------------------- | --------------- | ----------------------- |
+| `TRAINSTATUS_ADDRESS`            | Bind address for the Axum HTTP server listener.                                           | No              | `127.0.0.1:3055`        |
+| `TRAINSTATUS_API_PREFIX`         | Base URL prefix for API routes and docs routes (`/v1`, `/docs`, `/openapi.json`, `/map`). | No              | `/api`                  |
+| `TRAINSTATUS_DATA_DIR`           | Root directory for durable local storage (operations, network, alerts, and journals).     | No              | `data`                  |
+| `TRAINSTATUS_BASEMAP_PMTILES`    | Path to the Planetiler MLT PMTiles archive served at `/api/map/basemap.pmtiles`.          | No              | `/data/basemap.pmtiles` |
+| `TRAINSTATUS_MAP_GLYPHS_DIR`     | Path to pre-generated static SDF glyph stacks served at `/api/map/glyphs/`.               | No              | `/assets/glyphs`        |
+| `TRAINSTATUS_MTA_OBA_API_KEY`    | API key for MTA Bus Time OBA endpoints used by the MTA bus source.                        | Yes (server)    | None                    |
+| `TRAINSTATUS_NJT_USERNAME`       | NJ Transit API username used to authenticate and fetch access tokens.                     | Yes (server)    | None                    |
+| `TRAINSTATUS_NJT_PASSWORD`       | NJ Transit API password used to authenticate and fetch access tokens.                     | Yes (server)    | None                    |
+| `TRAINSTATUS_ARCHIVE_DIR`        | Optional root directory for immutable cold day-pack archives (`native/<source>/<date>/`). | No              | None (disabled)         |
+| `TRAINSTATUS_HOT_RETENTION_DAYS` | Agency-local days on SSD before transfer to cold storage (`>= 1`, archive enabled only).  | No              | `7`                     |
+| `TRAINSTATUS_COLD_CACHE_OPEN`    | Maximum number of open cold day-pack `ArchiveStore` handles in the LRU cache (`>= 1`).    | No              | `32`                    |
+| `TRAINSTATUS_CAPTURE_MODE`       | Integrated fixture capture mode: `off`, `failures`, or `all`.                             | No              | `off`                   |
+| `TRAINSTATUS_CAPTURE_DIR`        | Directory for capture spool output (must be separate from the data and archive roots).    | When capture on | None                    |
+| `TRAINSTATUS_CAPTURE_MAX_GIB`    | Maximum disk budget for the capture spool in GiB (`> 0`).                                 | No              | `64`                    |
+
+Setting `TRAINSTATUS_HOT_RETENTION_DAYS` or `TRAINSTATUS_COLD_CACHE_OPEN` without `TRAINSTATUS_ARCHIVE_DIR` fails startup so retention settings cannot silently do nothing. With `TRAINSTATUS_ARCHIVE_DIR` unset, all history stays on SSD. When enabled, hourly maintenance moves inactive partitions to the archive once they reach the retention age. Cold history is immutable and retained indefinitely. Start with an empty, dedicated archive directory. The server pairs it with one data root and rejects unpaired history. Back up both together as described in [backup and recovery](../docs/architecture/storage.md#restart-and-failure-boundaries). Once a partition has moved, the server requires the archive configuration on restart and refuses to start unless that directory holds each source's newest archived day.
+
+`MTA_API_URL` is a compile-time build variable (`env!("MTA_API_URL")`), not a runtime setting. Standard `OTEL_*` and `RUST_LOG` variables are read directly by `telemetry/mod.rs`; see [telemetry](../docs/telemetry.md).

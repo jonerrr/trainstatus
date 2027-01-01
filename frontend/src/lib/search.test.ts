@@ -13,16 +13,11 @@ function stop(id: string, name: string): CatalogStop {
 		lon: 0,
 		routes: [],
 		nearby_stops: [],
-		data: {
+		station_group_id: id,
+		ext: {
 			source: 'mta_subway',
-			bubble_id: id,
-			gtfs_stop_id: id,
-			is_major: false,
-			line: '',
 			north_headsign: '',
-			platform_edges: [],
-			south_headsign: '',
-			station_group_id: id
+			south_headsign: ''
 		}
 	};
 }
@@ -38,16 +33,19 @@ describe('searchStops', () => {
 	});
 
 	it('returns the stop whose name matches', () => {
-		expect(searchStops(catalog, 'Ditmars')).toEqual([astoria]);
+		expect(searchStops(catalog, 'Ditmars')).toEqual([{ ...astoria, source: 'mta_subway' }]);
 	});
 
 	it('returns every stop when the term is empty', () => {
-		expect(searchStops(catalog, '   ')).toEqual([timesSquare, astoria]);
+		expect(searchStops(catalog, '   ')).toEqual([
+			{ ...timesSquare, source: 'mta_subway' },
+			{ ...astoria, source: 'mta_subway' }
+		]);
 	});
 
 	it('indexes a replacement catalog independently', () => {
 		const replacement = decodeCatalog({ source: 'mta_subway', routes: [], stops: [timesSquare] });
 		expect(searchStops(replacement, 'Ditmars')).toEqual([]);
-		expect(searchStops(catalog, 'Ditmars')).toEqual([astoria]);
+		expect(searchStops(catalog, 'Ditmars')).toEqual([{ ...astoria, source: 'mta_subway' }]);
 	});
 });

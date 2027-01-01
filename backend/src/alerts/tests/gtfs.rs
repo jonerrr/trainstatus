@@ -50,16 +50,21 @@ fn mta_translation_language_and_format_are_shared_across_sections() {
 }
 
 #[test]
-fn periods_require_a_valid_start_and_preserve_open_ends() {
+fn empty_gtfs_active_period_yields_no_declared_windows() {
+    let alert = Alert {
+        active_period: vec![],
+        ..Default::default()
+    };
+    assert!(active_periods(&alert).is_empty());
+}
+
+#[test]
+fn periods_preserve_valid_one_sided_and_closed_windows() {
     let alert = Alert {
         active_period: vec![
             TimeRange {
                 start: None,
-                end: Some(200),
-            },
-            TimeRange {
-                start: Some(i64::MAX as u64),
-                end: None,
+                end: Some(100),
             },
             TimeRange {
                 start: Some(100),
@@ -73,9 +78,50 @@ fn periods_require_a_valid_start_and_preserve_open_ends() {
         ..Default::default()
     };
     let periods = active_periods(&alert);
-    assert_eq!(periods.len(), 2);
-    assert_eq!(periods[0].start_time.timestamp(), 100);
-    assert!(periods[0].end_time.is_none());
-    assert_eq!(periods[1].start_time.timestamp(), 200);
-    assert_eq!(periods[1].end_time.unwrap().timestamp(), 300);
+    assert_eq!(periods.len(), 3);
+    assert_eq!(periods[0].start_time, None);
+    assert_eq!(periods[0].end_time.unwrap().as_second(), 100);
+    assert_eq!(periods[1].start_time.unwrap().as_second(), 100);
+    assert_eq!(periods[1].end_time, None);
+    assert_eq!(periods[2].start_time.unwrap().as_second(), 200);
+    assert_eq!(periods[2].end_time.unwrap().as_second(), 300);
+}
+
+#[test]
+fn invalid_empty_inverted_and_unbounded_ranges_are_discarded() {
+    let alert = Alert {
+        active_period: vec![
+            TimeRange {
+                start: Some(i64::MAX as u64 + 1),
+                end: None,
+            },
+            TimeRange {
+                start: None,
+                end: Some(i64::MAX as u64 + 1),
+            },
+            // Invalid supplied bounds must not turn into valid one-sided periods.
+            TimeRange {
+                start: Some(100),
+                end: Some(i64::MAX as u64),
+            },
+            TimeRange {
+                start: Some(u64::MAX),
+                end: Some(200),
+            },
+            TimeRange {
+                start: Some(100),
+                end: Some(100),
+            },
+            TimeRange {
+                start: Some(300),
+                end: Some(200),
+            },
+            TimeRange {
+                start: None,
+                end: None,
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(active_periods(&alert).is_empty());
 }

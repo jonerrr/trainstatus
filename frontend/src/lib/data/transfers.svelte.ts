@@ -1,7 +1,8 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- maps only deduplicate request keys
    during derivation; bindings observe native snapshots. */
-import type { CatalogStop, Source } from '#lib/client/index.js';
+import type { Source } from '#lib/client/index.js';
 
+import type { DecodedStop } from './decode.js';
 import {
 	boardingOptions,
 	compareTransfers,
@@ -13,7 +14,7 @@ import {
 import { getTransitData, type Read, type Resource } from './store.svelte.js';
 
 interface TransferQuery {
-	stop: CatalogStop;
+	stop: DecodedStop;
 	incoming?: IncomingTrip;
 	sources: readonly Source[];
 	at: number | undefined;
@@ -29,7 +30,8 @@ export function createTransfers(query: () => TransferQuery): Resource<TransferRe
 	const { stop, incoming, sources, at, now, open } = $derived(query());
 	const catalogsResource = transit.catalogs(() =>
 		sources.filter(
-			(source) => source === stop.data.source || stop.nearby_stops.some((s) => s.source === source)
+			(source) =>
+				source === stop.source || (stop.nearby_stops ?? []).some((s) => s.source === source)
 		)
 	);
 	const catalogReads = $derived(catalogsResource.current);
@@ -40,8 +42,8 @@ export function createTransfers(query: () => TransferQuery): Resource<TransferRe
 			? [
 					...new Map(
 						options.map((o) => [
-							JSON.stringify([o.route.data.source, o.route.id]),
-							{ source: o.route.data.source, routeId: o.route.id, at }
+							JSON.stringify([o.route.source, o.route.id]),
+							{ source: o.route.source, routeId: o.route.id, at }
 						])
 					).values()
 				]

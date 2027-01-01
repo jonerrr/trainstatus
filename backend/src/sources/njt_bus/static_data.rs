@@ -1,9 +1,12 @@
+use crate::integrations::{
+    http,
+    provider::{Input, Inputs},
+};
 use crate::network::dataset::NetworkDataset;
 use crate::utils::normalization::{normalize_title, normalize_whitespace};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io::Cursor,
-    time::Duration,
 };
 
 use crate::network::expansion::expand_gtfs;
@@ -16,115 +19,75 @@ use crate::network::types::stop::Stop;
 use crate::network::types::stop::StopData;
 use crate::network::types::stop::{NjtBusStopData, NjtBusStopDirection};
 use crate::source::Source;
-use crate::sources::StaticAdapter;
+use crate::utils::clock::Clock;
 use anyhow::Context;
-use async_trait::async_trait;
 use geo::Point;
+use gtfs_structures::{Gtfs, GtfsReader};
 use tracing::warn;
 
 use super::patterns::{self, PatternDataset, PatternFeature};
 
 const NJT_DEFAULT_COLOR: &str = "1A2B57";
 const NJT_GTFS_URL: &str = "https://pcsdata.njtransit.com/api/GTFSG2/getGTFS";
-pub struct NjtBusStatic;
+pub async fn collect(inputs: Inputs<'_>, clock: &Clock) -> anyhow::Result<NetworkDataset> {
+    let gtfs = fetch_gtfs(inputs, GtfsReader::default()).await?;
 
-#[async_trait]
-impl StaticAdapter for NjtBusStatic {
-    fn source(&self) -> Source {
-        Source::NjtBus
-    }
+    // Collapse parent/child gate stops that share a public `stop_code` into a
+    // single canonical stop, and build the `child_stop_id -> canonical_id`
+    // remap used to rewrite route_stops, cached trips, and realtime feeds.
+    let (stops, stop_remap) = collapse_stops(&gtfs);
+    let expanded_at = clock.now();
+    let scheduled_trips = expand_gtfs(&gtfs, expanded_at, &Source::NjtBus.timezone(), |template| {
+        prepare_schedule_template(template, &stop_remap);
+    });
 
-    fn refresh_interval(&self) -> Duration {
-        Duration::from_secs(60 * 60 * 24) // 24 hours
-    }
-
-    async fn collect(&self) -> anyhow::Result<NetworkDataset> {
-        let token = super::get_token()
-            .await
-            .context("NJT authentication failed")?;
-
-        let gtfs_bytes = download_gtfs(&token)
-            .await
-            .context("NJT GTFS download failed")?;
-
-        // Parse GTFS in a blocking task
-        let gtfs = tokio::task::spawn_blocking(move || {
-            // GIS supplies geometry; retain trip shape IDs without parsing the
-            // large, unused GTFS shapes.txt coordinate table.
-            gtfs_structures::GtfsReader::default()
-                .read_shapes(false)
-                .raw()
-                .read_from_reader(Cursor::new(gtfs_bytes))
-                .and_then(gtfs_structures::Gtfs::try_from)
-        })
+    let features = patterns::fetch_patterns(inputs)
         .await
-        .context("GTFS parse task panicked")?
-        .context("Failed to parse NJT GTFS")?;
+        .context("Failed to fetch NJT operating patterns")?;
+    let (gtfs, patterns) = tokio::task::spawn_blocking(move || {
+        let patterns = patterns::build_patterns(&gtfs, features);
+        (gtfs, patterns)
+    })
+    .await
+    .context("NJT pattern matching task panicked")?;
+    anyhow::ensure!(
+        !patterns.shapes.is_empty(),
+        "No valid NJT operating patterns; retaining previous import"
+    );
+    let mut dataset = build_static_dataset(&gtfs, patterns, scheduled_trips, stops, &stop_remap);
+    dataset.schedule_expanded_at = Some(expanded_at);
 
-        let mut scheduled_trips = expand_gtfs(Source::NjtBus, &gtfs);
+    Ok(dataset)
+}
 
-        // Collapse parent/child gate stops that share a public `stop_code` into a
-        // single canonical stop, and build the `child_stop_id -> canonical_id`
-        // remap used to rewrite route_stops, cached trips, and realtime feeds.
-        let (stops, stop_remap) = collapse_stops(&gtfs);
-
-        // Rewrite cached trip stop ids so any consumer joining to `static.stop`
-        // resolves to the canonical (collapsed) stop.
-        for trip in scheduled_trips.iter_mut() {
-            for st in trip.stop_times.iter_mut() {
-                if let Some(canonical) = stop_remap.get(&st.stop_id) {
-                    st.stop_id = canonical.clone();
-                }
-            }
-        }
-
-        let features = patterns::fetch_patterns()
-            .await
-            .context("Failed to fetch NJT operating patterns")?;
-        let (gtfs, patterns) = tokio::task::spawn_blocking(move || {
-            let patterns = patterns::build_patterns(&gtfs, features);
-            (gtfs, patterns)
-        })
+async fn fetch_gtfs(inputs: Inputs<'_>, reader: GtfsReader) -> anyhow::Result<Gtfs> {
+    let bytes = super::download(inputs, "gtfs", http::static_data(), NJT_GTFS_URL)
         .await
-        .context("NJT pattern matching task panicked")?;
+        .context("NJT GTFS download failed")?;
+    let parsed = tokio::task::spawn_blocking(move || {
+        // GIS supplies geometry, so retain GTFS shape IDs without parsing coordinates.
+        let raw = reader
+            .read_shapes(false)
+            .raw()
+            .read_from_reader(Cursor::new(bytes))?;
+        // The reader skips even the presence check when timetable parsing is disabled.
         anyhow::ensure!(
-            !patterns.shapes.is_empty(),
-            "No valid NJT operating patterns; retaining previous import"
+            raw.files
+                .iter()
+                .any(|file| std::path::Path::new(file).ends_with("stop_times.txt")),
+            "missing NJT stop_times.txt"
         );
-        let dataset = build_static_dataset(&gtfs, patterns, scheduled_trips, stops, &stop_remap);
-
-        Ok(dataset)
+        Ok::<_, anyhow::Error>(Gtfs::try_from(raw)?)
+    })
+    .await
+    .context("GTFS parse task panicked")?;
+    match parsed {
+        Ok(gtfs) => Ok(gtfs),
+        Err(error) => {
+            inputs.mark_malformed(Input::new("gtfs"));
+            Err(error).context("Failed to parse NJT GTFS")
+        }
     }
-}
-
-// ── GTFS download ─────────────────────────────────────────────────────────────
-
-async fn download_gtfs(token: &str) -> anyhow::Result<Vec<u8>> {
-    let form = reqwest::multipart::Form::new().text("token", token.to_owned());
-
-    let bytes = crate::integrations::http::fetch(
-        crate::integrations::http::static_data()
-            .post(NJT_GTFS_URL)
-            .multipart(form),
-        |response| async move { response.error_for_status()?.bytes().await },
-    )
-    .await?;
-
-    Ok(bytes.to_vec())
-}
-
-#[cfg(feature = "fixture-capture")]
-pub async fn capture_fixtures() -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let token = super::get_token().await?;
-    let gtfs_zip = download_gtfs(&token).await?;
-    let patterns = patterns::fetch_patterns().await?;
-    Ok(std::collections::BTreeMap::from([
-        ("gtfs.zip".to_string(), gtfs_zip),
-        (
-            "operating_patterns.json".to_string(),
-            serde_json::to_vec(&patterns)?,
-        ),
-    ]))
 }
 
 pub struct PatternStaticBuild {
@@ -134,7 +97,7 @@ pub struct PatternStaticBuild {
 
 /// Pure fixture seam shared with the production import.
 pub fn build_static_dataset_from_patterns(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &Gtfs,
     features: Vec<PatternFeature>,
 ) -> PatternStaticBuild {
     let patterns = patterns::build_patterns(gtfs, features);
@@ -152,8 +115,9 @@ pub fn build_static_dataset_from_patterns(
 
 // ── Build routes ──────────────────────────────────────────────────────────────
 
-fn build_routes(gtfs: &gtfs_structures::Gtfs) -> Vec<Route> {
-    gtfs.routes
+fn build_routes(gtfs: &Gtfs) -> Vec<Route> {
+    let mut routes: Vec<Route> = gtfs
+        .routes
         .values()
         .map(|r| {
             let color = r
@@ -179,21 +143,32 @@ fn build_routes(gtfs: &gtfs_structures::Gtfs) -> Vec<Route> {
                 data: RouteData::NjtBus,
             }
         })
-        .collect()
+        .collect();
+    routes.sort_by(|a, b| a.id.cmp(&b.id));
+    routes
+}
+
+pub fn prepare_schedule_template(
+    template: &mut crate::network::schedule::TripTemplate,
+    stop_remap: &HashMap<String, String>,
+) {
+    template.headsign = normalize_headsign(&template.route_id, &template.headsign);
+    for stop in &mut template.stop_times {
+        if let Some(canonical) = stop_remap.get(&stop.stop_id) {
+            stop.stop_id.clone_from(canonical);
+        }
+    }
 }
 
 fn build_static_dataset(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &Gtfs,
     patterns: PatternDataset,
-    mut scheduled_trips: Vec<crate::network::schedule::ScheduledTrip>,
+    scheduled_trips: Vec<crate::network::schedule::ScheduledTrip>,
     stops: Vec<Stop>,
     stop_remap: &HashMap<String, String>,
 ) -> NetworkDataset {
-    for trip in &mut scheduled_trips {
-        trip.headsign = normalize_headsign(&trip.route_id, &trip.headsign);
-    }
-
-    let PatternDataset { shapes, trips } = patterns;
+    let PatternDataset { mut shapes, trips } = patterns;
+    shapes.sort_by(|a, b| a.id.cmp(&b.id));
 
     NetworkDataset {
         source: Source::NjtBus,
@@ -201,6 +176,7 @@ fn build_static_dataset(
         stops,
         route_stops: build_route_stops(gtfs, stop_remap),
         shapes,
+        schedule_expanded_at: None,
         scheduled_trips,
         trip_patterns: trips,
         stop_remap: stop_remap.clone(),
@@ -218,7 +194,7 @@ fn build_static_dataset(
 /// representative id per group and remap every other member to it. Returns the
 /// canonical stops plus a `child_stop_id -> representative_id` remap (identity
 /// members are omitted).
-fn collapse_stops(gtfs: &gtfs_structures::Gtfs) -> (Vec<Stop>, HashMap<String, String>) {
+fn collapse_stops(gtfs: &Gtfs) -> (Vec<Stop>, HashMap<String, String>) {
     // Group members by public stop_code (fall back to id, matching legacy behavior).
     let mut groups: HashMap<String, Vec<&gtfs_structures::Stop>> = HashMap::new();
     for s in gtfs.stops.values() {
@@ -264,20 +240,38 @@ fn collapse_stops(gtfs: &gtfs_structures::Gtfs) -> (Vec<Stop>, HashMap<String, S
 
     // Defensive: the validator and `StopStore::save_all` key stops on the
     // uppercased id, so a case-insensitive collision would bail the whole import.
-    // Drop such duplicates here (keep the first) rather than crash.
-    let mut seen: HashSet<String> = HashSet::new();
+    // Drop such duplicates deterministically (keep the smallest id) and repoint
+    // any remap entries referencing the dropped id to the kept canonical stop.
+    stops.sort_by(|a, b| stop_id_sort_key(&a.id).cmp(&stop_id_sort_key(&b.id)));
+    let mut kept_by_upper: HashMap<String, String> = HashMap::new();
+    let mut dropped_repoint: HashMap<String, String> = HashMap::new();
     stops.retain(|s| {
-        if seen.insert(s.id.to_uppercase()) {
-            true
-        } else {
+        let upper = s.id.to_uppercase();
+        if let Some(kept) = kept_by_upper.get(&upper) {
             warn!(
                 trainstatus.source = Source::NjtBus.as_str(),
                 trainstatus.stop.id = %s.id,
+                canonical_stop_id = %kept,
                 "Dropping NJT stop with case-insensitive duplicate id"
             );
+            dropped_repoint.insert(s.id.clone(), kept.clone());
             false
+        } else {
+            kept_by_upper.insert(upper, s.id.clone());
+            true
         }
     });
+    if !dropped_repoint.is_empty() {
+        for target in remap.values_mut() {
+            if let Some(kept) = dropped_repoint.get(target.as_str()) {
+                *target = kept.clone();
+            }
+        }
+        for (dropped, kept) in dropped_repoint {
+            remap.insert(dropped, kept);
+        }
+        remap.retain(|k, v| k != v);
+    }
 
     (stops, remap)
 }
@@ -324,10 +318,7 @@ struct Accumulator {
     headsigns: BTreeMap<Option<i16>, HashMap<String, usize>>,
 }
 
-fn build_route_stops(
-    gtfs: &gtfs_structures::Gtfs,
-    stop_remap: &HashMap<String, String>,
-) -> Vec<RouteStop> {
+fn build_route_stops(gtfs: &Gtfs, stop_remap: &HashMap<String, String>) -> Vec<RouteStop> {
     let mut memberships: HashMap<(String, String), Accumulator> = HashMap::new();
     for trip in gtfs.trips.values() {
         let direction = trip.direction_id.map(|d| d as i16);
@@ -353,7 +344,7 @@ fn build_route_stops(
             }
         }
     }
-    memberships
+    let mut route_stops: Vec<RouteStop> = memberships
         .into_iter()
         .map(|((route_id, stop_id), entry)| RouteStop {
             route_id,
@@ -378,7 +369,9 @@ fn build_route_stops(
                     .collect(),
             },
         })
-        .collect()
+        .collect();
+    route_stops.sort_by(|a, b| (&a.route_id, &a.stop_id).cmp(&(&b.route_id, &b.stop_id)));
+    route_stops
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

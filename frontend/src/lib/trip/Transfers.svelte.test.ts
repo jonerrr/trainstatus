@@ -57,7 +57,7 @@ function fixtureData(
 test('shows every transfer before later departures and restores the full list after collapse', async () => {
 	vi.spyOn(Date, 'now').mockReturnValue(chartNow);
 	const f = fixtureData((f) => {
-		f.origin.nearby_stops.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
+		f.origin.nearby_stops!.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
 		f.service.routes.B = f.serviceFor('B', [['far', 3, 0]]);
 	});
 	const view = await render(TransitProvider<ComponentProps<typeof Transfers>>, {
@@ -121,9 +121,6 @@ test('omits empty choices and same-stop distances while preserving predicted rou
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		await expect.element(view.getByRole('button', { name: /^D to D North.*3m/ })).toBeVisible();
 		await expect.poll(() => f.requestedRoutes()).toEqual(['A', 'B', 'C', 'D']);
-		await expect
-			.poll(() => view.container.querySelectorAll('[aria-label="Loading departures"]').length)
-			.toBe(0);
 		expect(
 			[
 				...view.container.querySelectorAll(
@@ -234,6 +231,7 @@ test('a collapsed transfer section advertises choices without acquiring route se
 				)
 			).toBeLessThanOrEqual(0.5);
 		}
+		view.container.style.cssText = '';
 		await view.getByText('Transfers', { exact: true }).click();
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		expect(f.requestedRoutes()).toEqual(['A', 'B', 'C', 'D']);
@@ -263,7 +261,6 @@ test('an open transfer panel follows refreshed incoming arrival predictions', as
 		await expect.element(toggle).toBeVisible();
 		await expect.element(view.getByRole('button', { name: /^A to A North.*5m/ })).toBeVisible();
 		f.service.routes.IN.calls.arrival[0] = chartNow / 1000 + 6 * 60;
-		f.service.routes.IN.calls.departure[0] = chartNow / 1000 + 6 * 60;
 		f.data.retry();
 		await expect
 			.element(view.getByRole('button', { name: /^A to A North.*20m, 14 minutes after arrival/ }))

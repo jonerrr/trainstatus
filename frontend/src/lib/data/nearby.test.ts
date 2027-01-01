@@ -7,11 +7,8 @@ import { decodeCatalog, decodeRoute } from './decode.js';
 import {
 	boardingDistance,
 	boardingOptions,
-	compareDepartures,
 	compareTransfers,
-	departureOptions,
-	optionStops,
-	serviceKey
+	departureOptions
 } from './nearby.js';
 
 function setup() {
@@ -42,10 +39,9 @@ describe('nearby boarding choices', () => {
 		const f = setup();
 		f.origin.routes.push({
 			route_id: 'A',
-			stop_sequence: 0,
-			data: { source: 'mta_bus', direction_ids: [0] }
+			directions: [{ direction_id: 0 }]
 		});
-		f.near.routes[0].data = { source: 'mta_bus', direction_ids: [0, 1] };
+		f.near.routes[0].directions = [{ direction_id: 0 }, { direction_id: 1 }];
 		const options = boardingOptions(f.origin, f.catalogs);
 		expect(options.filter((o) => o.route.id === 'A').map((o) => o.direction)).toEqual([1]);
 		expect(options.some((o) => o.route.id === 'B')).toBe(true);
@@ -56,10 +52,10 @@ describe('nearby boarding choices', () => {
 		subway.route.id = 'A';
 		subway.stops[0].id = 'near';
 		subway.stops[0].routes[0].route_id = 'A';
-		f.origin.nearby_stops.push({ source: 'mta_subway', stop_id: 'near', distance_m: 25 });
+		f.origin.nearby_stops!.push({ source: 'mta_subway', stop_id: 'near', distance_m: 25 });
 		const options = boardingOptions(f.origin, [...f.catalogs, decodeCatalog(subway.catalog)]);
 		expect(
-			options.filter((o) => o.route.id === 'A').map((o) => [o.route.data.source, o.direction])
+			options.filter((o) => o.route.id === 'A').map((o) => [o.route.source, o.direction])
 		).toEqual([
 			['mta_bus', 0],
 			['mta_subway', 1],
@@ -71,7 +67,7 @@ describe('nearby boarding choices', () => {
 				routeId: 'A'
 			})
 				.filter((o) => o.route.id === 'A')
-				.map((o) => [o.route.data.source, o.direction])
+				.map((o) => [o.route.source, o.direction])
 		).toEqual([
 			['mta_subway', 1],
 			['mta_subway', 3]
@@ -79,20 +75,19 @@ describe('nearby boarding choices', () => {
 	});
 	it('preserves unknown alternatives without inferring their direction or duplicating known badges', () => {
 		const f = setup();
-		f.far.routes[0].data = { source: 'mta_bus', direction_ids: [] };
-		f.far.routes[1].data = { source: 'mta_bus', direction_ids: [] };
+		f.far.routes[0].directions = [];
+		f.far.routes[1].directions = [];
 		const options = boardingOptions(f.origin, f.catalogs);
 		const a = options.find((o) => o.route.id === 'A')!;
 		expect(a.direction).toBe(0);
 		expect(a.unknownStops.map((s) => s.stop.id)).toEqual(['far']);
-		expect(optionStops(a).map((s) => s.stop.id)).toEqual(['near', 'far']);
 		expect(options.find((o) => o.route.id === 'B')?.direction).toBeNull();
 	});
 	it('resolves equal-distance stops deterministically regardless of candidate order', () => {
 		const f = setup();
-		f.origin.nearby_stops[1].distance_m = 20;
+		f.origin.nearby_stops![1].distance_m = 20;
 		const before = boardingOptions(f.origin, f.catalogs)[0].stops.map((s) => s.stop.id);
-		f.origin.nearby_stops.reverse();
+		f.origin.nearby_stops!.reverse();
 		expect(boardingOptions(f.origin, f.catalogs)[0].stops.map((s) => s.stop.id)).toEqual(before);
 	});
 });
@@ -100,7 +95,7 @@ describe('nearby boarding choices', () => {
 describe('nearby departures', () => {
 	it('orders transfers by actual boarding stop distance, then arrival rather than departure', () => {
 		const f = setup();
-		f.origin.nearby_stops.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
+		f.origin.nearby_stops!.find((s) => s.stop_id === f.third.id)!.distance_m = 30;
 		const options = boardingOptions(f.origin, f.catalogs, f.incoming);
 		const departures = departureOptions(options, f.reads, f.incoming, f.catalogs, chartNow);
 		const a = departures.find((o) => o.route.id === 'A')!;
@@ -118,7 +113,7 @@ describe('nearby departures', () => {
 	});
 	it('keeps distinct equally distant boarding stops together with deterministic ordering', () => {
 		const f = setup();
-		f.origin.nearby_stops.find((s) => s.stop_id === f.third.id)!.distance_m = 40;
+		f.origin.nearby_stops!.find((s) => s.stop_id === f.third.id)!.distance_m = 40;
 		const options = boardingOptions(f.origin, f.catalogs, f.incoming);
 		const departures = departureOptions(options, f.reads, f.incoming, f.catalogs, chartNow);
 		const before = [...departures].sort(compareTransfers).map((o) => o.route.id);
@@ -135,8 +130,7 @@ describe('nearby departures', () => {
 			const f = chartFixture('mta_subway');
 			const origin = f.stops[0];
 			const sibling = f.stops[1];
-			if (sibling.data.source !== 'mta_subway') throw new Error('Expected subway');
-			sibling.data.station_group_id = origin.id;
+			sibling.station_group_id = origin.id;
 			const connection = { ...f.route, id: 'X' };
 			f.catalog.routes.push(connection);
 			for (const stop of f.stops) stop.routes.push({ ...stop.routes[0], route_id: 'X' });
@@ -165,7 +159,7 @@ describe('nearby departures', () => {
 		const f = setup();
 		f.origin.routes.push({
 			...f.near.routes[0],
-			data: { source: 'mta_bus', direction_ids: [0, 1] }
+			directions: [{ direction_id: 0 }, { direction_id: 1 }]
 		});
 		expect(
 			boardingOptions(f.origin, f.catalogs, f.incoming)
@@ -181,12 +175,6 @@ describe('nearby departures', () => {
 		expect(a.boarding.stop.id).toBe('far');
 		expect(a.call?.departure).toBe(chartNow + 5 * 60_000);
 		expect(a.next?.boarding.stop.id).toBe('near');
-		expect([...departures].sort(compareDepartures).map((o) => o.route.id)).toEqual([
-			'D',
-			'A',
-			'C',
-			'B'
-		]);
 	});
 	it('restricts results to requested routes and omits empty predictions', () => {
 		const f = setup();
@@ -203,8 +191,8 @@ describe('nearby departures', () => {
 	it('excludes the current route in every direction, including unknown memberships', () => {
 		const f = setup();
 		f.incoming = { ...f.incoming, routeId: 'A' };
-		f.near.routes[0].data = { source: 'mta_bus', direction_ids: [0, 1] };
-		f.far.routes[0].data = { source: 'mta_bus', direction_ids: [] };
+		f.near.routes[0].directions = [{ direction_id: 0 }, { direction_id: 1 }];
+		f.far.routes[0].directions = [];
 		expect(boardingOptions(f.origin, f.catalogs, f.incoming).some((o) => o.route.id === 'A')).toBe(
 			false
 		);
@@ -220,8 +208,8 @@ describe('nearby departures', () => {
 	});
 	it('lets a real call establish an unknown stop’s direction without rewriting its catalog', () => {
 		const f = setup();
-		f.near.routes[0].data = { source: 'mta_bus', direction_ids: [] };
-		f.far.routes[0].data = { source: 'mta_bus', direction_ids: [] };
+		f.near.routes[0].directions = [];
+		f.far.routes[0].directions = [];
 		const read = f.reads.find((r) => r.routeId === 'A')!;
 		read.value = decodeRoute(
 			'mta_bus',
@@ -241,16 +229,17 @@ describe('nearby departures', () => {
 		expect(
 			result
 				.filter((o) => o.route.id === 'A')
-				.map((o) => o.key)
+				.map((o) => o.direction)
 				.sort()
-		).toEqual([serviceKey('mta_bus', 'A', 0), serviceKey('mta_bus', 'A', 1)].sort());
-		expect(f.near.routes[0].data.direction_ids).toEqual([]);
+		).toEqual([0, 1]);
+		expect(f.near.routes[0].directions).toEqual([]);
 	});
 	it('retains dwell departures after arrival, and uses the supplied historical reference rather than the wall clock', () => {
 		const f = setup();
 		const read = f.reads.find((r) => r.routeId === 'A')!;
 		const service = f.serviceFor('A', [['near', 2, 0]]);
 		service.calls.arrival[0] = chartNow / 1000;
+		service.calls.dwell = [120];
 		read.value = decodeRoute('mta_bus', 'A', service);
 		const options = boardingOptions(f.origin, f.catalogs, f.incoming);
 		expect(
@@ -266,7 +255,7 @@ describe('nearby departures', () => {
 
 it('uses stop identity rather than coincident coordinates for the Here label', () => {
 	const f = setup();
-	f.origin.nearby_stops[0].distance_m = 0;
+	f.origin.nearby_stops![0].distance_m = 0;
 	const nearby = boardingOptions(f.origin, f.catalogs)[0].stops[0];
 	expect(boardingDistance(nearby.distanceM, nearby.sameStop, 'en-CA')).toBe('<10 m');
 	f.origin.routes.push(f.near.routes[0]);
@@ -289,7 +278,7 @@ it('formats nearby distances using the locale’s regional units without false p
 
 it('returns only the revealed direction when a known direction has no calls', () => {
 	const f = setup();
-	f.far.routes[0].data = { source: 'mta_bus', direction_ids: [] };
+	f.far.routes[0].directions = [];
 	const read = f.reads.find((r) => r.routeId === 'A')!;
 	read.value = decodeRoute('mta_bus', 'A', f.serviceFor('A', [['far', 5, 1]]));
 	const result = departureOptions(

@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "profile": "1h",
+  "input": {
+    "from": "2026-12-25T20:00:00Z",
+    "segments_and_probes_blake3": "318f12395310f60c16ba310ce7b58e87dbc43ade198051707360be8bb0770109",
+    "to": "2026-12-25T21:00:00Z",
+    "trajectories": false,
+    "warmup_from": "2026-12-25T19:45:00Z"
+  },
+  "environment": {
+    "commit": "2e215820ab5401d114f673eb6df256b346f12306",
+    "cpu": "12th Gen Intel(R) Core(TM) i9-12900K",
+    "dirty": false,
+    "notes": "Single measurement on encrypted local filesystem; recorded profiles used temporary benchmark instrumentation.",
+    "platform": "Linux 7.3.11-300.fc45.x86_64 x86_64",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "threads": 24
+  },
+  "result": {
+    "from": "2026-12-25T20:00:00Z",
+    "input": {
+      "sources": ["mta_subway", "mta_bus", "njt_bus"]
+    },
+    "measurements": {
+      "checkpoint_ms": {
+        "max": 369.018,
+        "p50": 120.384,
+        "p95": 369.018,
+        "p99": 369.018,
+        "total": 1172.82
+      },
+      "growth": [
+        {
+          "elapsed_seconds": 15,
+          "rss_kib": 501564,
+          "store_bytes": 96411595,
+          "write_bytes": 124174336
+        },
+        {
+          "elapsed_seconds": 30,
+          "rss_kib": 546148,
+          "store_bytes": 106095022,
+          "write_bytes": 252960768
+        }
+      ],
+      "maintenance_count": 6,
+      "maintenance_ms": {
+        "max": 369.472,
+        "p50": 120.878,
+        "p95": 369.472,
+        "p99": 369.472,
+        "total": 1197.897
+      },
+      "retire_ms": {
+        "max": 24.306,
+        "p50": 0.047,
+        "p95": 24.306,
+        "p99": 24.306,
+        "total": 25.077
+      }
+    },
+    "peak_rss_kib": 858336,
+    "realtime_commits_per_second": 16.173416685157953,
+    "reopen_ms": 2436.339515,
+    "replay": {
+      "alerts_applied": 180,
+      "cancelled_polls": 0,
+      "changed_positions": 338568,
+      "changed_trips": 479951,
+      "changed_visits": 6305458,
+      "degraded_polls": 0,
+      "elapsed_seconds": 32.594553568,
+      "empty_polls_applied": 60,
+      "failed_polls": 1,
+      "last_realtime_commit_at": "2026-12-25T20:59:57.86359Z",
+      "measured_seconds": 21.887768484,
+      "missing_static": 0,
+      "realtime_applied": 354,
+      "rejected_polls": 0,
+      "retry_outcomes": {
+        "changed_outcome": 0,
+        "insufficient_context": 0,
+        "recovered": 0,
+        "still_failing": 0
+      },
+      "static_imports": 0
+    },
+    "replay_process_write_bytes": 286371840,
+    "sources": {
+      "mta_bus": {
+        "commits": 117,
+        "early": {
+          "anchors": 1969,
+          "at": "2026-12-25T20:00:14.727106067Z",
+          "first_ms": 118.485239,
+          "repeat_ms": 102.218948,
+          "sample_run": "002a20a47b21ae6732032a314ee399097c3e406dc22a5956195707eaf18a1885",
+          "samples": 2,
+          "trips": 5865,
+          "visits": 146979
+        },
+        "ingest_ms": {
+          "p50": 74.63844,
+          "p95": 86.698615,
+          "p99": 355.87642400000004
+        },
+        "mid": {
+          "anchors": 1984,
+          "at": "2026-12-25T20:30:04.186563097Z",
+          "first_ms": 100.306183,
+          "repeat_ms": 94.758588,
+          "sample_run": "00160f549cdc12e51d38f48dec595c32a824425ab56b1981f47ecb613b3892b3",
+          "samples": 8,
+          "trips": 4835,
+          "visits": 130242
+        },
+        "recent": {
+          "anchors": 1786,
+          "at": "2026-12-25T20:59:52.774579558Z",
+          "first_ms": 62.412614999999995,
+          "repeat_ms": 57.544579,
+          "sample_run": "0029603ca04aa2183d36b8a307e9535da0cb803e84d75535ac7e313ec6b70ed1",
+          "samples": 8,
+          "trips": 3598,
+          "visits": 95343
+        }
+      },
+      "mta_subway": {
+        "commits": 118,
+        "early": {
+          "anchors": 452,
+          "at": "2026-12-25T20:00:27.68645664Z",
+          "first_ms": 17.808482,
+          "repeat_ms": 13.620616,
+          "sample_run": "004a04de8f4c521a08f08db33dd6e929a9589cf33f5aa478191c64c4a8de0a97",
+          "samples": 10,
+          "trips": 834,
+          "visits": 24306
+        },
+        "ingest_ms": {
+          "p50": 26.097738999999997,
+          "p95": 31.952347,
+          "p99": 34.437957
+        },
+        "mid": {
+          "anchors": 469,
+          "at": "2026-12-25T20:30:45.926160781Z",
+          "first_ms": 14.457387,
+          "repeat_ms": 12.378677,
+          "sample_run": "0037ba8822c530242430bb6d532d6d283ddb7e9d6ad24adb0b39839b4cff16ba",
+          "samples": 8,
+          "trips": 685,
+          "visits": 20301
+        },
+        "recent": {
+          "anchors": 471,
+          "at": "2026-12-25T20:59:57.863590939Z",
+          "first_ms": 9.41967,
+          "repeat_ms": 8.586727,
+          "sample_run": "0037ba8822c530242430bb6d532d6d283ddb7e9d6ad24adb0b39839b4cff16ba",
+          "samples": 7,
+          "trips": 531,
+          "visits": 16088
+        }
+      },
+      "njt_bus": {
+        "commits": 119,
+        "early": {
+          "anchors": 527,
+          "at": "2026-12-25T20:00:04.254345519Z",
+          "first_ms": 25.951664,
+          "repeat_ms": 23.326611,
+          "sample_run": "005dbe5f3953bf8004a441e41d586cd4f29bdf4bd2c01849ded38d9ca3f4f19e",
+          "samples": 10,
+          "trips": 1049,
+          "visits": 55203
+        },
+        "ingest_ms": {
+          "p50": 26.623581,
+          "p95": 31.531178,
+          "p99": 87.781257
+        },
+        "mid": {
+          "anchors": 530,
+          "at": "2026-12-25T20:29:55.513456708Z",
+          "first_ms": 19.057455,
+          "repeat_ms": 18.109377,
+          "sample_run": "005dbe5f3953bf8004a441e41d586cd4f29bdf4bd2c01849ded38d9ca3f4f19e",
+          "samples": 10,
+          "trips": 835,
+          "visits": 42892
+        },
+        "recent": {
+          "anchors": 533,
+          "at": "2026-12-25T20:59:45.861639052Z",
+          "first_ms": 12.693846,
+          "repeat_ms": 12.352679,
+          "sample_run": "00744e15e2e8577766a5cd613a0d8436881815e81a42992fdde20f5269da3754",
+          "samples": 10,
+          "trips": 613,
+          "visits": 30692
+        }
+      }
+    },
+    "steady_rss_kib": 496292,
+    "store_bytes": 79328282,
+    "store_bytes_by_path": {
+      ".storage.lock": 0,
+      "alerts/mta_bus": 290823,
+      "alerts/mta_subway": 223374,
+      "alerts/njt_bus": 0,
+      "network/blobs": 17673706,
+      "network/current.trst": 124,
+      "network/publications": 1524,
+      "network/shapes": 15698065,
+      "operations/mta_bus/archive": 0,
+      "operations/mta_bus/blocks": 16063732,
+      "operations/mta_bus/checkpoint": 647213,
+      "operations/mta_bus/journal": 14305991,
+      "operations/mta_subway/archive": 0,
+      "operations/mta_subway/blocks": 4873915,
+      "operations/mta_subway/checkpoint": 121300,
+      "operations/mta_subway/journal": 2562763,
+      "operations/njt_bus/archive": 230,
+      "operations/njt_bus/blocks": 3573514,
+      "operations/njt_bus/checkpoint": 127226,
+      "operations/njt_bus/journal": 3164782,
+      "trajectory": 0
+    },
+    "to": "2026-12-25T21:00:00Z",
+    "warmup_from": "2026-12-25T19:45:00Z",
+    "workload": "recording",
+    "write_amplification": 3.609958929905982
+  }
+}

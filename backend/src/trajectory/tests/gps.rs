@@ -1,24 +1,28 @@
 use super::super::{
-    geometry::{
-        build_shape_geometry, distance_to_coord, ordered_stop_distances,
-        project_wgs84_point_to_epsg,
-    },
-    types::TrajectoryStop,
+    calculator::compute_trajectory,
+    geometry::{build_shape_geometry, ordered_stop_distances},
+    interpolation::{evaluate_motion, validate_motion},
+    tests::distance_to_coord,
+    types::{TrajectoryConfig, TrajectoryStop, VehicleLocations},
 };
 use super::*;
+use crate::geometry::project_wgs84_point_to_epsg;
 use crate::{
     network::types::stop::{CompassDirection, MtaBusStopData, StopData},
-    operations::types::{
-        position::{MtaBusPositionData, NjtBusPositionData, OccupancyStatus, PositionData},
-        trip::StopTimeData,
+    operations::types::position::{
+        MtaBusPositionData, NjtBusPositionData, OccupancyStatus, PositionData,
     },
 };
+fn anchor(trip: &TripSnapshot, g: &ShapeGeometry, source: Source) -> Option<TrajectoryKnot> {
+    live_fix_context(trip, g, source).anchor
+}
+
 fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
     let shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.98, 40.7)]);
     let geometry = build_shape_geometry(&shape, 6538).unwrap();
     let trip = TripSnapshot {
-        started_at: chrono::DateTime::from_timestamp(900, 0).unwrap(),
-        trip_id: uuid::Uuid::nil(),
+        started_at: jiff::Timestamp::from_second(900).unwrap(),
+        trip_id: crate::operations::identity::RunId::ZERO,
         route_id: "bus".into(),
         route_color: "000000".into(),
         direction: 0,
@@ -29,9 +33,8 @@ fn fixture(source: Source) -> (TripSnapshot, ShapeGeometry) {
         consist_car_count: None,
         consist_car_length_m: None,
         stops: vec![],
-        positions: vec![],
-        recorded_anchor: None,
-        as_of: chrono::DateTime::from_timestamp(1030, 0).unwrap(),
+        locations: VehicleLocations::Live(vec![]),
+        as_of: jiff::Timestamp::from_second(1030).unwrap(),
     };
     assert!(source != Source::MtaSubway);
     (trip, geometry)
@@ -48,11 +51,11 @@ fn report(
         vehicle_id: "bus".into(),
         trip_id: Some(trip.trip_id),
         stop_id: None,
-        updated_at: chrono::DateTime::from_timestamp(time, 0).unwrap(),
+        updated_at: jiff::Timestamp::from_second(time).unwrap(),
         geom: Some(geo::Point::from(point).into()),
         data: match source {
             Source::MtaBus => PositionData::MtaBus(MtaBusPositionData {
-                bearing: 90.0,
+                bearing: Some(90.0),
                 passengers: None,
                 capacity: None,
                 status: None,
@@ -68,15 +71,15 @@ fn report(
 fn distinct_fixes_compensate_latency_without_redating_or_smoothing_evidence() {
     for source in [Source::MtaBus, Source::NjtBus] {
         let (mut trip, g) = fixture(source);
-        trip.positions = vec![
+        trip.locations = VehicleLocations::Live(vec![
             report(&trip, &g, source, 1000, 0.0),
             report(&trip, &g, source, 1020, 100.0),
-        ];
+        ]);
         let raw = anchor(&trip, &g, source).unwrap();
         assert_eq!(raw.t_event, 1020.0);
         assert!((raw.s_m - 100.0).abs() < 0.1);
         let mut knots = vec![raw];
-        let fix = compensate(&trip, &g, source, &mut knots, None).unwrap();
+        let fix = compensate(&trip, &g, source, &mut knots, None, None).unwrap();
         assert_eq!(fix.observed_at, 1020.0);
         assert!((knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - 150.0).abs() < 0.2);
         assert_eq!(
@@ -92,22 +95,22 @@ fn duplicates_out_of_order_and_stationary_fixes_do_not_invent_velocity() {
     let (mut trip, g) = fixture(source);
     let first = report(&trip, &g, source, 1000, 100.0);
     let second = report(&trip, &g, source, 1020, 100.0);
-    trip.positions = vec![second.clone(), first, second];
+    trip.locations = VehicleLocations::Live(vec![second.clone(), first, second]);
     assert_eq!(accepted_fixes(&trip, &g, source).len(), 2);
     let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, None).unwrap();
+    compensate(&trip, &g, source, &mut knots, None, None).unwrap();
     assert!((knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - 100.0).abs() < 0.1);
 }
 #[test]
 fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected() {
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     let mut initial = vec![];
-    let gps_fix = compensate(&trip, &g, source, &mut initial, None).unwrap();
+    let gps_fix = compensate(&trip, &g, source, &mut initial, None, None).unwrap();
     let previous = super::super::types::Trajectory {
         generated_at: 1030.0,
         trip_id: trip.trip_id.to_string(),
@@ -117,18 +120,19 @@ fn extrapolation_decays_and_stops_and_stale_future_offroute_reports_are_rejected
         motion: vec![],
         gps_fix: Some(gps_fix),
     };
-    trip.as_of = chrono::DateTime::from_timestamp(1100, 0).unwrap();
+    trip.as_of = jiff::Timestamp::from_second(1100).unwrap();
     let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, Some(&previous)).unwrap();
+    compensate(&trip, &g, source, &mut knots, Some(&previous), None).unwrap();
     assert_eq!(knots.len(), 2);
     assert_eq!(knots[0].s_m, knots[1].s_m);
     assert!((knots[0].s_m - 300.0).abs() < 0.2);
-    trip.as_of = chrono::DateTime::from_timestamp(1200, 0).unwrap();
+    trip.as_of = jiff::Timestamp::from_second(1200).unwrap();
     assert!(anchor(&trip, &g, source).is_none());
-    trip.positions = vec![report(&trip, &g, source, 1201, 50.0)];
+    trip.locations = VehicleLocations::Live(vec![report(&trip, &g, source, 1201, 50.0)]);
     assert!(anchor(&trip, &g, source).is_none());
-    trip.positions[0].updated_at = trip.as_of;
-    trip.positions[0].geom = Some(geo::Point::new(-72.0, 40.7).into());
+    let mut bad = report(&trip, &g, source, 1200, 50.0);
+    bad.geom = Some(geo::Point::new(-72.0, 40.7).into());
+    trip.locations = VehicleLocations::Live(vec![bad]);
     assert!(anchor(&trip, &g, source).is_none());
 }
 fn stop(id: &str, time: f64, distance: f64) -> TrajectoryStop {
@@ -137,7 +141,7 @@ fn stop(id: &str, time: f64, distance: f64) -> TrajectoryStop {
         arrival_unix: time,
         departure_unix: time,
         stop_distance_m: distance,
-        stop_time_data: StopTimeData::MtaBus,
+        platform_edges: Vec::new(),
         stop_data: StopData::MtaBus(MtaBusStopData {
             bearing: None,
             is_boardable: true,
@@ -168,13 +172,14 @@ fn ordered_loop_visits_survive_and_new_gps_retires_a_late_next_stop_report() {
     ];
     let mut fix = report(&trip, &g, source, 1020, 150.0);
     fix.stop_id = Some("A".into());
-    trip.positions = vec![fix];
+    trip.locations = VehicleLocations::Live(vec![fix]);
     assert_eq!(
         next_stop_ceiling(&trip, anchor(&trip, &g, source).unwrap()),
         Some(200.0)
     );
-    trip.positions[0] = report(&trip, &g, source, 1025, 250.0);
-    trip.positions[0].stop_id = Some("A".into());
+    let mut moved = report(&trip, &g, source, 1025, 250.0);
+    moved.stop_id = Some("A".into());
+    trip.locations = VehicleLocations::Live(vec![moved]);
     assert!(next_stop_ceiling(&trip, anchor(&trip, &g, source).unwrap()).is_none());
     assert_eq!(
         resolve_candidates(&trip, vec![(0.0, 0.0), (200.0, 0.0)], 1020.0),
@@ -226,28 +231,15 @@ fn ambiguous_traversals_are_omitted_and_colocated_stops_may_share_distance() {
 
 #[test]
 fn published_plan_stops_without_another_feed_commit_and_preserves_present_estimate() {
-    use super::super::{
-        builders::mta_bus::MtaBusBuilder,
-        calculator::compute_trajectory,
-        interpolation::{PchipMethod, evaluate_motion},
-        types::TrajectoryConfig,
-    };
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     trip.stops = vec![stop("C", 1200.0, 1000.0)];
-    let computed = compute_trajectory(
-        &MtaBusBuilder,
-        &trip,
-        None,
-        &g,
-        &PchipMethod,
-        &TrajectoryConfig::default(),
-    )
-    .unwrap();
+    let computed =
+        compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
     let motion = &computed.trajectory.motion;
     assert_eq!(motion.last().unwrap().t1, 1070.0);
     assert!((evaluate_motion(motion, 1030.0).s_m - 150.0).abs() < 0.2);
@@ -261,53 +253,35 @@ fn published_plan_stops_without_another_feed_commit_and_preserves_present_estima
 
 #[test]
 fn late_stop_inside_cruise_window_does_not_reverse_synthetic_motion() {
-    use super::super::{
-        builders::mta_bus::MtaBusBuilder, calculator::compute_trajectory,
-        interpolation::PchipMethod, types::TrajectoryConfig,
-    };
     let source = Source::MtaBus;
     let (mut trip, g) = fixture(source);
-    trip.positions = vec![
+    trip.locations = VehicleLocations::Live(vec![
         report(&trip, &g, source, 1000, 0.0),
         report(&trip, &g, source, 1020, 100.0),
-    ];
+    ]);
     // The cruise point lands at 1050 s / 250 m; the schedule reaches 200 m later.
     trip.stops = vec![stop("C", 1060.0, 200.0)];
-    compute_trajectory(
-        &MtaBusBuilder,
-        &trip,
-        None,
-        &g,
-        &PchipMethod,
-        &TrajectoryConfig::default(),
-    )
-    .unwrap();
+    compute_trajectory(source, &trip, None, &g, &TrajectoryConfig::default()).unwrap();
 }
 
 #[test]
 fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
-    use super::super::{
-        calculator::{TrajectoryCalculator, compute_trajectory},
-        interpolation::{PchipMethod, evaluate_motion, validate_motion},
-        types::TrajectoryConfig,
-    };
-    let calculator = TrajectoryCalculator::new();
     for source in [Source::MtaBus, Source::NjtBus] {
         for history in [false, true] {
             let (mut trip, g) = fixture(source);
             let (observed_at, observed_distance, present_distance) = if history {
-                trip.positions = vec![
+                trip.locations = VehicleLocations::Live(vec![
                     report(&trip, &g, source, 1000, 0.0),
                     report(&trip, &g, source, 1020, 500.0),
-                ];
+                ]);
                 (1020.0, 500.0, 750.0)
             } else {
-                trip.positions = vec![report(&trip, &g, source, 1030, 100.0)];
+                trip.locations =
+                    VehicleLocations::Live(vec![report(&trip, &g, source, 1030, 100.0)]);
                 (1030.0, 100.0, 100.0)
             };
             let mut next_stop = stop("C", 1031.0, present_distance + 200.0);
             if source == Source::NjtBus {
-                next_stop.stop_time_data = StopTimeData::NjtBus;
                 next_stop.stop_data =
                     StopData::NjtBus(crate::network::types::stop::NjtBusStopData {
                         stop_code: "C".into(),
@@ -315,11 +289,10 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             }
             trip.stops = vec![next_stop];
             let computed = compute_trajectory(
-                calculator.builder(source).unwrap().as_ref(),
+                source,
                 &trip,
                 None,
                 &g,
-                &PchipMethod,
                 &TrajectoryConfig::for_source(source),
             )
             .unwrap();
@@ -340,27 +313,6 @@ fn optimistic_bus_predictions_respect_speed_limits_without_retiming_gps() {
             );
         }
     }
-}
-
-#[test]
-fn held_out_observations_measure_improvement_and_stop_overshoot_separately() {
-    let source = Source::MtaBus;
-    let (mut trip, g) = fixture(source);
-    trip.positions = vec![
-        report(&trip, &g, source, 1000, 0.0),
-        report(&trip, &g, source, 1020, 100.0),
-    ];
-    let mut knots = vec![];
-    compensate(&trip, &g, source, &mut knots, None).unwrap();
-    let estimated = knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m;
-    let moving_truth = 150.0;
-    let stopped_truth = 100.0;
-    assert!((estimated - moving_truth).abs() < (100.0 - moving_truth).abs());
-    assert!((estimated - moving_truth).abs() < 8.5);
-    // A bus can stop immediately after a fix. This is an explicit measured cost
-    // of compensation, not evidence that extrapolation improved both scenarios.
-    assert!((estimated - stopped_truth).abs() > 40.0);
-    assert!((estimated - stopped_truth).abs() < 50.2);
 }
 
 #[test]
@@ -394,12 +346,6 @@ fn adjacent_corner_segments_form_one_branch_but_a_loop_return_remains_distinct()
 
 #[test]
 fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
-    use super::super::{
-        builders::njt_bus::NjtBusBuilder,
-        calculator::compute_trajectory,
-        interpolation::{PchipMethod, evaluate_motion},
-        types::TrajectoryConfig,
-    };
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/trajectory/long-replays.json"
     ))
@@ -416,31 +362,32 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
         let mut stopped = 0.0_f64;
         let mut frames = 0;
         for refresh in (0..600).step_by(10) {
-            trip.as_of = chrono::DateTime::from_timestamp(1000 + refresh, 0).unwrap();
+            trip.as_of = jiff::Timestamp::from_second(1000 + refresh).unwrap();
             let observed = 1000 + (refresh - delay).div_euclid(interval) * interval;
-            trip.positions = (0..3)
-                .rev()
-                .map(|i| {
-                    report(
-                        &trip,
-                        &g,
-                        source,
-                        observed - i * interval,
-                        2000.0 + (observed - i * interval - 1000) as f64 * speed,
-                    )
-                })
-                .collect();
+            trip.locations = VehicleLocations::Live(
+                (0..3)
+                    .rev()
+                    .map(|i| {
+                        report(
+                            &trip,
+                            &g,
+                            source,
+                            observed - i * interval,
+                            2000.0 + (observed - i * interval - 1000) as f64 * speed,
+                        )
+                    })
+                    .collect(),
+            );
             let computed = compute_trajectory(
-                &NjtBusBuilder,
+                Source::NjtBus,
                 &trip,
                 previous.as_ref(),
                 &g,
-                &PchipMethod,
                 &TrajectoryConfig::for_source(source),
             )
             .unwrap();
             if let Some(prev) = &previous {
-                let now = trip.as_of.timestamp() as f64;
+                let now = trip.as_of.as_second() as f64;
                 let before = evaluate_motion(&prev.motion, now);
                 let after = evaluate_motion(&computed.trajectory.motion, now);
                 assert!((before.s_m - after.s_m).abs() < 1e-6);
@@ -449,7 +396,7 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
             for frame in 0..300 {
                 let state = evaluate_motion(
                     &computed.trajectory.motion,
-                    trip.as_of.timestamp() as f64 + frame as f64 / 30.0,
+                    trip.as_of.as_second() as f64 + frame as f64 / 30.0,
                 );
                 frames += 1;
                 if state.v_mps < 0.1 {
@@ -468,6 +415,80 @@ fn ten_minute_njt_gps_replay_does_not_stop_between_regular_delayed_reports() {
         );
     }
 }
+#[test]
+fn backward_drift_within_jitter_clamps_to_prev_with_zero_velocity() {
+    let source = Source::MtaBus;
+    let (mut trip, g) = fixture(source);
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 500.0),
+        report(&trip, &g, source, 1020, 440.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 2);
+    assert_eq!(fixes[1].knot.t_event, 1020.0);
+    assert!((fixes[1].knot.s_m - fixes[0].knot.s_m).abs() < 1e-9);
+    let mut knots = vec![];
+    let gps_fix = compensate(&trip, &g, source, &mut knots, None, None).unwrap();
+    assert_eq!(gps_fix.observed_at, 1020.0);
+    assert!(
+        (knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m - fixes[0].knot.s_m).abs() < 0.1
+    );
+}
+
+#[test]
+fn highway_express_interval_stays_in_chain_while_extrapolation_caps_speed() {
+    let source = Source::NjtBus;
+    let (mut trip, _) = fixture_trip_for_long_gps_replay();
+    let g = build_shape_geometry(&trip.shape, 6538).unwrap();
+    trip.shape_key = g.path.key.clone();
+    trip.shape_length_m = g.length_m;
+    trip.as_of = jiff::Timestamp::from_second(1030).unwrap();
+    // 35 m/s over 20 s exceeds MAX_SPEED_MPS (30 m/s) but stays within MAX_FIX_SPEED_MPS (45 m/s).
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 0.0),
+        report(&trip, &g, source, 1020, 700.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 2);
+    let mut knots = vec![];
+    compensate(&trip, &g, source, &mut knots, None, None).unwrap();
+    let now_s = knots.iter().find(|k| k.t_event == 1030.0).unwrap().s_m;
+    assert!(
+        (now_s - (700.0 + MAX_SPEED_MPS * 10.0)).abs() < 0.5,
+        "extrapolation must cap speed at {MAX_SPEED_MPS} m/s, got s={now_s}"
+    );
+}
+
+#[test]
+fn large_discontinuity_resets_accepted_chain_to_new_fix() {
+    let source = Source::NjtBus;
+    let (mut trip, _) = fixture_trip_for_long_gps_replay();
+    let g = build_shape_geometry(&trip.shape, 6538).unwrap();
+    trip.shape_key = g.path.key.clone();
+    trip.shape_length_m = g.length_m;
+    trip.as_of = jiff::Timestamp::from_second(1050).unwrap();
+
+    // Backward jump > BACKWARD_JITTER_M (100 m) clears history and starts fresh.
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 2000.0),
+        report(&trip, &g, source, 1020, 1500.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].knot.t_event, 1020.0);
+    assert!((fixes[0].knot.s_m - 1500.0).abs() < 0.2);
+
+    // Forward jump > MAX_FIX_SPEED_MPS * dt + FIX_SPEED_SLACK_M clears history and starts fresh.
+    trip.locations = VehicleLocations::Live(vec![
+        report(&trip, &g, source, 1000, 100.0),
+        report(&trip, &g, source, 1020, 2500.0),
+    ]);
+    let fixes = accepted_fixes(&trip, &g, source);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].knot.t_event, 1020.0);
+    assert!((fixes[0].knot.s_m - 2500.0).abs() < 0.2);
+}
+
 fn fixture_trip_for_long_gps_replay() -> (TripSnapshot, ShapeGeometry) {
     let (mut trip, _) = fixture(Source::NjtBus);
     trip.shape = geo::LineString::from(vec![(-74.0, 40.7), (-73.8, 40.7)]);

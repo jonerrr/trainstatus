@@ -2,8 +2,14 @@ use crate::source::Source;
 use bytes::Bytes;
 use std::sync::Arc;
 
+pub type CatalogEncoder = fn(
+    Source,
+    &[super::types::route::Route],
+    &[super::types::stop::Stop],
+) -> anyhow::Result<CatalogResponse>;
+
 /// Exact catalog bytes prepared with the network transaction.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CatalogResponse {
     pub body: Bytes,
     pub etag: String,
@@ -18,17 +24,19 @@ impl CatalogResponse {
 
 #[derive(Clone)]
 pub struct CatalogReader {
-    index: crate::network::index::NetworkIndex,
+    index: super::index::NetworkIndex,
 }
 
 impl CatalogReader {
-    pub fn new(index: crate::network::index::NetworkIndex) -> Self {
+    pub fn new(index: super::index::NetworkIndex) -> Self {
         Self { index }
     }
-    pub async fn response(&self, source: Source) -> anyhow::Result<Arc<CatalogResponse>> {
+    pub fn is_initialized(&self, source: Source) -> bool {
+        self.index.get(source).is_some()
+    }
+    pub async fn response(&self, source: Source) -> Option<Arc<CatalogResponse>> {
         self.index
             .get(source)
             .and_then(|revision| revision.catalog.clone())
-            .ok_or_else(|| anyhow::anyhow!("Network has not been initialized"))
     }
 }

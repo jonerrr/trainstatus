@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { CatalogRoute } from '#lib/client/index.js';
+	import type { DecodedRoute } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import { routeAlerts } from '#lib/route/alerts.js';
 	import Icon from '#lib/route/Icon.svelte';
@@ -7,7 +7,7 @@
 	import { getCurrentTime } from '#lib/url-params.svelte.js';
 
 	interface Props {
-		data: CatalogRoute;
+		data: DecodedRoute;
 	}
 
 	let { data }: Props = $props();
@@ -17,7 +17,7 @@
 
 	// Rows render as their alerts arrive; a suspending read per row would batch them.
 	const alertsResource = transit.alerts(() => ({
-		source: data.data.source,
+		source: data.source,
 		at: currentTime.value
 	}));
 	const alertsRead = $derived(alertsResource.current);
@@ -33,13 +33,8 @@
 	{:else if !alerts}
 		<Skeleton lines={1} class="w-24" height="h-6" />
 	{:else if alerts.length}
-		{const alertData = $derived(alerts[0].data)}
 		<div class="font-semibold">
-			{#if 'alert_type' in alertData}
-				{alertData.alert_type}
-			{:else}
-				Alert
-			{/if}
+			{alerts[0].alert_type || 'Alert'}
 		</div>
 		{#if alerts.length > 1}
 			<div class="rounded-none bg-border-default p-1 text-primary">

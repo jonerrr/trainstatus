@@ -1,4 +1,4 @@
-import type { ApiAlert } from '#lib/client/index.js';
+import type { AlertsResponse, AlertText, ApiAlert } from '#lib/client/index.js';
 import icons from '#lib/icons.js';
 
 export interface AlertsData {
@@ -17,16 +17,19 @@ function parseHtml(html: string) {
 	});
 }
 
+function decodeText(text: AlertText | null | undefined): AlertText | null | undefined {
+	if (!text?.html) return text;
+	return { ...text, text: parseHtml(text.text) };
+}
+
 /** Index alerts by route and render inline subway icons; timestamps stay in Unix seconds. */
-export function decodeAlerts(body: ApiAlert[]): AlertsData {
+export function decodeAlerts(body: AlertsResponse): AlertsData {
 	const byRoute = new Map<string, ApiAlert[]>();
-	const alerts = body.map((alert): ApiAlert => {
-		const decoded = {
+	const alerts = body.alerts.map((alert): ApiAlert => {
+		const decoded: ApiAlert = {
 			...alert,
-			translations: alert.translations.map((t) => ({
-				...t,
-				text: t.format === 'html' ? parseHtml(t.text) : t.text
-			}))
+			header: decodeText(alert.header),
+			description: decodeText(alert.description)
 		};
 		for (const routeId of new Set(alert.entities.map((entity) => entity.route_id))) {
 			let list = byRoute.get(routeId);

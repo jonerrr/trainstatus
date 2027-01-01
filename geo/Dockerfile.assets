@@ -1,5 +1,22 @@
+FROM quay.io/hummingbird/rust:1-builder@sha256:ae07b9e15a0811ff0c348d358c8666278c5f55f4a6b7ef1a6313ea47c3795928 AS glyphs-builder
+
+RUN dnf install -y freetype-devel pkgconf-pkg-config && dnf clean all
+
+RUN cargo install --locked build_pbf_glyphs
+
+WORKDIR /build
+COPY fonts /build/fonts
+COPY font-stacks.json /build/font-stacks.json
+
+# An empty glyph stack still has a small protobuf envelope in each range.
+RUN set -eu; \
+    build_pbf_glyphs -c /build/font-stacks.json /build/fonts /build/all-glyphs; \
+    mkdir -p /build/glyphs; \
+    for stack in 'Transit Regular' 'Transit Medium' 'Transit Italic' 'Transit Medium Italic'; do \
+        test "$(wc -c < "/build/all-glyphs/${stack}/0-255.pbf")" -gt 128; \
+        cp -r "/build/all-glyphs/${stack}" /build/glyphs/; \
+    done
+
 FROM scratch
 
-COPY fonts /fonts
-COPY sprites /sprites
-COPY styles /styles
+COPY --from=glyphs-builder /build/glyphs /glyphs

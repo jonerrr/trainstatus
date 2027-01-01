@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod color;
 pub mod normalization;
 pub mod pchip;

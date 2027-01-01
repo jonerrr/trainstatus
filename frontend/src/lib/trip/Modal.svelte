@@ -7,6 +7,7 @@
 	import ModalList from '#lib/ModalList.svelte';
 	import ModalListSkeleton from '#lib/ModalListSkeleton.svelte';
 	import Icon from '#lib/route/Icon.svelte';
+	import { sourceConfig } from '#lib/sources.js';
 	import Transfers from '#lib/trip/Transfers.svelte';
 	import { getCurrentTime, openModal } from '#lib/url-params.svelte.js';
 	import { tripDestinationTitle, tripHeadsign } from '#lib/util.svelte.js';
@@ -68,7 +69,7 @@
 
 {#snippet title_row(read: TripRead | undefined)}
 	{const status = $derived(read?.trip.status)}
-	{const isBus = $derived(source === 'mta_bus' || source === 'njt_bus')}
+	{const isBus = $derived(sourceConfig[source].mode === 'bus')}
 	{const vehicle = $derived(read ? tripVehicleSummary(read.trip) : undefined)}
 	<div class="shrink-0 border-b border-border-default p-3">
 		<div class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3">

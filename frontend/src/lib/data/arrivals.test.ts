@@ -1,9 +1,7 @@
-import type { ServiceTrip } from '#lib/client/index.js';
-
 import { describe, expect, it } from 'vitest';
 
 import { stopArrivals } from './arrivals.js';
-import { type Call, type RouteData } from './decode.js';
+import { type Call, type DecodedTrip, type RouteData } from './decode.js';
 
 const now = Date.parse('2026-10-05T12:00:00Z');
 
@@ -16,13 +14,14 @@ function route(routeId: string, trips: [string, number][]): RouteData {
 		callsByTrip: new Map(),
 		callsByStop: new Map(),
 		trips: new Map(
-			trips.map(([id, direction]): [string, ServiceTrip] => [
+			trips.map(([id, direction]): [string, DecodedTrip] => [
 				id,
 				{
 					id,
+					source: 'mta_subway',
+					partitionDate: '2026-10-05',
 					vehicle_id: id,
 					direction,
-					data: { source: 'mta_subway', consist_cars: [] },
 					status: null
 				}
 			])

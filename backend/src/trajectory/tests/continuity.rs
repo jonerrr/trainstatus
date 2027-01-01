@@ -1,7 +1,9 @@
 use crate::trajectory::{
     continuity::reconcile,
     geometry::build_shape_geometry,
-    interpolation::{InterpolationMethod, PchipMethod, evaluate_motion, hermite, validate_motion},
+    interpolation::{
+        bounded_prediction_motion, evaluate_motion, hermite, pchip_motion, validate_motion,
+    },
     types::{MotionInterval, Trajectory, TrajectoryConfig, TrajectoryKnot},
 };
 
@@ -107,9 +109,7 @@ fn delayed_station_arrival_decelerates_and_preserves_downstream_plan() {
 }
 #[test]
 fn sole_anchor_is_a_stationary_plan_and_cubic_validation_checks_interior_velocity() {
-    let motion = PchipMethod
-        .motion(&[TrajectoryKnot::new(100.0, 20.0)])
-        .unwrap();
+    let motion = pchip_motion(&[TrajectoryKnot::new(100.0, 20.0)]).unwrap();
     assert_eq!(evaluate_motion(&motion, 500.0).s_m, 20.0);
     assert_eq!(evaluate_motion(&motion, 500.0).v_mps, 0.0);
     let reversing = MotionInterval {
@@ -121,4 +121,82 @@ fn sole_anchor_is_a_stationary_plan_and_cubic_validation_checks_interior_velocit
         d: 2.0,
     };
     assert!(!reversing.is_monotonic());
+}
+
+#[test]
+fn parse_color_handles_multibyte_utf8_without_panicking() {
+    assert_eq!(
+        crate::trajectory::geometry::parse_color("#ééé"),
+        crate::utils::color::FALLBACK_ROUTE_COLOR_RGB
+    );
+    assert_eq!(
+        crate::trajectory::geometry::parse_color("🚀ab"),
+        crate::utils::color::FALLBACK_ROUTE_COLOR_RGB
+    );
+    assert_eq!(
+        crate::trajectory::geometry::parse_color("#1a2b3c"),
+        [0x1a, 0x2b, 0x3c]
+    );
+}
+
+#[test]
+fn build_shape_geometry_deduplicates_consecutive_vertices_for_corner_consolidation() {
+    let line = geo::LineString::from(vec![
+        (-74.0, 40.7),
+        (-73.999, 40.7),
+        (-73.999, 40.7),
+        (-73.999, 40.701),
+    ]);
+    let geom = build_shape_geometry(&line, 6538).unwrap();
+    assert_eq!(geom.wgs84_line.0.len(), 3);
+    assert_eq!(geom.projected_line.0.len(), 3);
+    let corner = geo::Point::new(geom.projected_line.0[1].x, geom.projected_line.0[1].y);
+    let branches = crate::trajectory::geometry::projection_candidates(&corner, &geom);
+    assert_eq!(branches.len(), 1);
+}
+
+#[test]
+fn braking_near_shape_end_holds_cleanly_without_overshoot_or_spike() {
+    let shape = build_shape_geometry(
+        &geo::LineString::from(vec![(-74.0, 40.7), (-73.999, 40.7)]),
+        6538,
+    )
+    .unwrap();
+    let end = shape.length_m;
+    let previous = Trajectory {
+        generated_at: 100.0,
+        trip_id: "trip".into(),
+        route_id: "A".into(),
+        color: [0, 0, 0],
+        shape: shape.path,
+        // Moving fast right at shape_end so remaining braking distance is negligible.
+        motion: vec![hermite(100.0, 120.0, end - 50.0, end, 10.0, 10.0)],
+        gps_fix: None,
+    };
+    let delayed = vec![hermite(100.0, 200.0, 0.0, end - 10.0, 0.0, 0.0)];
+    let config = TrajectoryConfig {
+        max_backward_gap_m: 1000.0,
+        ..Default::default()
+    };
+    let (motion, _) = reconcile(delayed, &previous, &config, 120.0);
+    validate_motion(&motion).unwrap();
+    assert!(motion.iter().all(|m| m.max_speed_mps() <= 30.0));
+}
+
+#[test]
+fn bounded_prediction_motion_handles_small_spacings_at_unix_epoch_timestamps() {
+    let t0 = 1_798_639_603.0;
+    let max_speed = 25.0;
+    for ds in [0.02, 0.04, 0.07, 0.50] {
+        let knots = [
+            TrajectoryKnot::new(t0, 0.0),
+            TrajectoryKnot::new(t0 + 1e-4, ds),
+        ];
+        let motion = bounded_prediction_motion(&knots, max_speed, None).unwrap();
+        validate_motion(&motion).unwrap();
+        assert!(
+            motion.iter().all(|m| m.max_speed_mps() <= max_speed + 1e-6),
+            "ds={ds}: exceeded speed cap"
+        );
+    }
 }

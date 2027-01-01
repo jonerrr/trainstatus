@@ -1,8 +1,6 @@
-import type { ServiceTrip } from '#lib/client/index.js';
+import type { Call, DecodedTrip, RouteData } from './decode.js';
 
-import type { Call, RouteData } from './decode.js';
-
-export type StopArrival = Call & { trip: ServiceTrip; eta: number };
+export type StopArrival = Call & { trip: DecodedTrip; eta: number };
 
 /** Resolve arrivals and route membership together so badges and rows agree. */
 export function stopArrivals(

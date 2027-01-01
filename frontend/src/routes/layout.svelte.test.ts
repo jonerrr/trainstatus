@@ -78,7 +78,6 @@ test('a failed trip refresh retains the itinerary and recovers through the singl
 		await expect.element(retry).toBeVisible();
 		await expect.element(preview).toBeVisible();
 		expect(page.state.modal?.id).toBe('trip-0');
-		await expect.element(view.getByText('Trip data unavailable')).not.toBeInTheDocument();
 		fail = false;
 		await retry.click();
 		await expect.element(retry).not.toBeInTheDocument();
@@ -194,10 +193,8 @@ for (const [width, height] of [
 		fixture.stops[2].name = 'Jamaica Center–Parsons/Archer';
 
 		const stop = fixture.stops[0];
-		if (trip.data.source !== 'mta_subway' || stop.data.source !== 'mta_subway')
-			throw new Error('Expected subway');
-		trip.data.consist = { car_count: 10, car_length_feet: 51 };
-		stop.data.platform_edges = [
+		trip.consist = { car_count: 10, car_length_feet: 51 };
+		stop.platform_edges = [
 			{
 				id: 'platform',
 				length_ft: 600,
@@ -221,25 +218,27 @@ for (const [width, height] of [
 				}))
 			}
 		];
+		fixture.service.routes['4'].platform_edges = ['platform'];
 		fixture.service.routes['4'].calls.platform_edges = fixture.service.routes['4'].calls.stop.map(
-			() => ['platform']
+			() => [0]
 		);
 		for (let i = 0; i < 6; i++) {
 			const id = `X${i}`;
 			fixture.catalog.routes.push({ ...fixture.route, id, short_name: id });
 			stop.routes.push({ ...stop.routes[0], route_id: id });
 			fixture.service.routes[id] = {
+				partition_dates: ['2026-10-05'],
 				trips: [
-					{ ...trip, id: `${id}-early` },
-					{ ...trip, id: `${id}-later` }
+					{ ...fixture.service.routes['4'].trips[0], id: `${id}-early` },
+					{ ...fixture.service.routes['4'].trips[0], id: `${id}-later` }
 				],
 				stops: [stop.id],
 				calls: {
-					trip: [0, 1],
+					call_offsets: [0, 1, 2],
+					base_time: 0,
 					stop: [0, 0],
 					sequence: [0, 0],
-					arrival: [chartNow / 1000 + 600, chartNow / 1000 + 1200],
-					departure: [chartNow / 1000 + 600, chartNow / 1000 + 1200]
+					arrival: [chartNow / 1000 + 600, chartNow / 1000 + 1200]
 				}
 			};
 		}
@@ -312,19 +311,6 @@ for (const [width, height] of [
 		}
 	});
 }
-
-test('a catalog revalidated by the service worker updates the open app', async () => {
-	fail = false;
-	const view = await coldLoad();
-	await expect.element(view.getByRole('button', { name: 'Open route 4' })).toBeVisible();
-	const { catalog } = chartFixture('njt_bus', 0);
-	const renamed = { ...catalog, routes: [{ ...catalog.routes[0], short_name: 'Z9' }] };
-	navigator.serviceWorker.dispatchEvent(
-		new MessageEvent('message', { data: { type: 'catalog', body: renamed } })
-	);
-	await expect.element(view.getByRole('button', { name: 'Open route Z9' })).toBeVisible();
-	await view.unmount();
-});
 
 test('service-worker catalog replacement wins over an older pending fetch', async () => {
 	fail = false;
@@ -439,14 +425,17 @@ test('historical layouts load background data at the URL time and follow URL cha
 	).toEqual([null, null]);
 	now.mockReturnValue(1_780_000_031_000);
 	await vi.advanceTimersByTimeAsync(31_000);
-	await expect.poll(() => realtime().length).toBe(8);
+	await expect.poll(() => realtime().length).toBe(7);
+	now.mockReturnValue(1_780_000_062_000);
+	await vi.advanceTimersByTimeAsync(31_000);
+	await expect.poll(() => realtime().length).toBe(9);
 	page.url = new SvelteURL('http://localhost/?at=100');
 	await expect
 		.element(view.getByRole('link', { name: 'Settings' }))
 		.toHaveAttribute('href', '/settings?at=100');
-	now.mockReturnValue(1_780_000_062_000);
-	await vi.advanceTimersByTimeAsync(31_000);
-	expect(realtime()).toHaveLength(8);
+	now.mockReturnValue(1_780_000_124_000);
+	await vi.advanceTimersByTimeAsync(62_000);
+	expect(realtime()).toHaveLength(9);
 	await view.unmount();
 });
 

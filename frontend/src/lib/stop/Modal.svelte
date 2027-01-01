@@ -1,8 +1,8 @@
 <script lang="ts">
 	import Button from '#lib/Button.svelte';
-	import type { CatalogStop, Source } from '#lib/client/index.js';
+	import type { Source } from '#lib/client/index.js';
 	import { stopArrivals } from '#lib/data/arrivals.js';
-	import { upcomingCalls } from '#lib/data/decode.js';
+	import { upcomingCalls, type DecodedStop } from '#lib/data/decode.js';
 	import { getTransitData } from '#lib/data/store.svelte.js';
 	import ModalList from '#lib/ModalList.svelte';
 	import ModalListSkeleton from '#lib/ModalListSkeleton.svelte';
@@ -65,7 +65,7 @@
 	const badges = $derived(stop ? routeBadges(stop, predictions.activeRoutes) : []);
 
 	// More than six routes: main ones first, then active before inactive, then by ID length.
-	function routeBadges(stop: CatalogStop, activeRoutes: ReadonlySet<string>) {
+	function routeBadges(stop: DecodedStop, activeRoutes: ReadonlySet<string>) {
 		const main = mainRouteStops(stop.routes, activeRoutes);
 		if (main.length < 6) return main;
 		return main.sort((a, b) => {
@@ -79,8 +79,8 @@
 
 <div class="flex flex-col items-start gap-3 border-b border-border-default p-3">
 	<div class="flex w-full items-center gap-2">
-		{#if stop?.data.source === 'mta_bus'}
-			<BusArrow direction={stop.data.direction} />
+		{#if stop?.direction}
+			<BusArrow direction={stop.direction} />
 		{/if}
 		<div class="min-w-0">
 			<h2 class="text-lg leading-snug font-semibold">{stop?.name ?? `Stop ${stopId}`}</h2>
@@ -134,7 +134,7 @@
 								class="col-start-1 row-start-1 justify-self-center"
 							/>
 						{/if}
-						{#if status?.data.source === 'mta_bus' || status?.data.source === 'njt_bus'}
+						{#if status?.occupancy}
 							<div class="col-start-1 row-start-2 flex justify-self-center">
 								<VehicleCapacity {status} />
 							</div>
@@ -159,7 +159,7 @@
 						class={[
 							'flex flex-col items-end',
 							{
-								italic: status?.data.source === 'mta_subway' && !status.data.assigned,
+								italic: status?.assigned === false,
 								'text-muted': st.arrival < currentTime.ms
 							}
 						]}
@@ -181,12 +181,12 @@
 	{/if}
 {/if}
 
-{#if stop?.data.source === 'mta_subway'}
+{#if stop?.ext?.source === 'mta_subway'}
 	<div
 		class="grid grid-cols-2 border-border-default bg-surface-2 text-primary"
 		aria-label="Trip information"
 	>
-		{#each [{ direction: 1, name: stop.data.north_headsign }, { direction: 3, name: stop.data.south_headsign }] as tab (tab.direction)}
+		{#each [{ direction: 1, name: stop.ext.north_headsign }, { direction: 3, name: stop.ext.south_headsign }] as tab (tab.direction)}
 			<button
 				class={[
 					'p-2',

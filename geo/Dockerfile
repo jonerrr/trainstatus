@@ -1,7 +1,3 @@
-# Declared before the first FROM so it can be used in later FROM lines.
-# Bump manually when upgrading; tile major version must match backend Valhalla.
-ARG VALHALLA_VERSION=3.9.1@sha256:4fd114eb1d26b8fc2f43bcb3df234c1b63a0bf13c277405e5943d5361dc575de
-
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS osm-data
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -31,29 +27,6 @@ RUN --mount=type=cache,id=osm-pbf-cache,target=/var/cache/osm-pbfs \
     /var/cache/osm-pbfs/connecticut-latest.osm.pbf \
     -o /build/merged.osm.pbf
 
-FROM ghcr.io/valhalla/valhalla:${VALHALLA_VERSION} AS valhalla-builder
-
-WORKDIR /build
-COPY --from=osm-data /build/merged.osm.pbf /build/merged.osm.pbf
-
-RUN mkdir -p valhalla_tiles && \
-    valhalla_build_config \
-    --mjolnir-tile-dir /build/valhalla_tiles \
-    --mjolnir-tile-extract /data/valhalla_tiles.tar \
-    --mjolnir-timezone /build/valhalla_tiles/timezones.sqlite \
-    --mjolnir-admin /build/valhalla_tiles/admins.sqlite \
-    > valhalla.json
-
-RUN valhalla_build_timezones > valhalla_tiles/timezones.sqlite
-RUN valhalla_build_admins -c valhalla.json merged.osm.pbf
-RUN valhalla_build_tiles -c valhalla.json merged.osm.pbf
-
-# Package the tiles into the optimized, mmap-able tar extract
-RUN valhalla_build_extract -c valhalla.json -v
-
-# (Optional) Delete the raw tiles directory to save space in the builder stage
-# RUN rm -rf /build/valhalla_tiles
-
 FROM ghcr.io/onthegomap/planetiler:latest@sha256:65250c408ad4ec576510284663a00d469cf69faf4ed91e08f0bf1450d60743f0 AS planetiler-builder
 
 WORKDIR /data
@@ -66,5 +39,4 @@ RUN --mount=type=cache,id=planetiler-sources-cache,target=/data/sources \
 
 FROM scratch
 
-COPY --from=valhalla-builder /data/valhalla_tiles.tar /valhalla_tiles.tar
-COPY --from=planetiler-builder /data/basemap.mbtiles /basemap.mbtiles
+COPY --from=planetiler-builder /data/basemap.pmtiles /basemap.pmtiles

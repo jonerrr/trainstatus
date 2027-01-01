@@ -1,11 +1,11 @@
-use crate::network::dataset::NetworkDataset;
+use super::dataset::NetworkDataset;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use geo::{CoordsIter, Geometry};
 use tracing::{debug, info, warn};
 
-use crate::network::types::route::RouteData;
-use crate::network::types::stop::RouteStop;
+use super::types::route::RouteData;
+use super::types::stop::RouteStop;
 use crate::source::Source;
 
 #[derive(Debug, Clone)]
@@ -72,10 +72,21 @@ impl NetworkDataset {
         );
         report.duplicate_stop_ids =
             duplicate_normalized_ids(dataset.stops.iter().map(|stop| stop.id.as_str()), "stops");
-        report.duplicate_shape_ids = duplicate_normalized_ids(
-            dataset.shapes.iter().map(|shape| shape.id.as_str()),
-            "shapes",
-        );
+        report.duplicate_shape_ids = dataset
+            .shapes
+            .iter()
+            .fold(
+                (HashSet::new(), BTreeSet::new()),
+                |(mut seen, mut dupes), shape| {
+                    if !seen.insert(shape.id.as_str()) {
+                        dupes.insert(format!("shapes:{}", shape.id));
+                    }
+                    (seen, dupes)
+                },
+            )
+            .1
+            .into_iter()
+            .collect();
         // TODO: should we be uppercasing here? we shouldnt be doing normalization here
         let route_ids = dataset
             .routes
@@ -90,7 +101,7 @@ impl NetworkDataset {
         let shape_ids = dataset
             .shapes
             .iter()
-            .map(|shape| shape.id.to_uppercase())
+            .map(|shape| shape.id.as_str())
             .collect::<HashSet<_>>();
 
         report.missing_route_references =
@@ -283,29 +294,31 @@ fn invalid_geometries(dataset: &NetworkDataset) -> Vec<String> {
     invalid
 }
 
+fn is_valid_coord(x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite() && (-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y)
+}
+
+fn is_valid_linestring(line: &geo::LineString<f64>) -> bool {
+    line.coords_count() >= 2
+        && line
+            .coords_iter()
+            .all(|coord| is_valid_coord(coord.x, coord.y))
+}
+
 fn is_valid_geometry(geometry: &Geometry<f64>) -> bool {
     match geometry {
-        Geometry::Point(point) => point.x().is_finite() && point.y().is_finite(),
-        Geometry::LineString(line) => {
-            line.coords_count() >= 2
-                && line
-                    .coords_iter()
-                    .all(|coord| coord.x.is_finite() && coord.y.is_finite())
-        }
+        Geometry::Point(point) => is_valid_coord(point.x(), point.y()),
+        Geometry::LineString(line) => is_valid_linestring(line),
         Geometry::MultiLineString(lines) => {
-            !lines.0.is_empty()
-                && lines
-                    .0
-                    .iter()
-                    .all(|line| is_valid_geometry(&line.clone().into()))
+            !lines.0.is_empty() && lines.0.iter().all(is_valid_linestring)
         }
         other => other
             .coords_iter()
-            .all(|coord| coord.x.is_finite() && coord.y.is_finite()),
+            .all(|coord| is_valid_coord(coord.x, coord.y)),
     }
 }
 
-fn missing_shape_references(dataset: &NetworkDataset, shape_ids: &HashSet<String>) -> Vec<String> {
+fn missing_shape_references(dataset: &NetworkDataset, shape_ids: &HashSet<&str>) -> Vec<String> {
     dataset
         .routes
         .iter()
@@ -318,7 +331,7 @@ fn missing_shape_references(dataset: &NetworkDataset, shape_ids: &HashSet<String
             };
             ids.iter()
                 .filter_map(|id| {
-                    (!shape_ids.contains(&id.to_uppercase()))
+                    (!shape_ids.contains(id.as_str()))
                         .then_some(format!("route:{} shape:{}", route.id, id))
                 })
                 .collect::<Vec<_>>()

@@ -1,12 +1,11 @@
 use crate::network::types::stop::{PlatformEdge, StopData};
-use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
 
 use super::super::builder::{
-    TrajectoryBuilder, collapse_backtracking_knots_with_stats, retain_anchor_consistent_knots,
+    collapse_backtracking_knots_with_stats, dedup_equal_time_knots, retain_anchor_consistent_knots,
 };
 use super::super::cache::PlatformMatch;
-use super::super::geometry::{ShapeGeometry, project_point_onto_line, project_wgs84_point_to_epsg};
+use super::super::geometry::ShapeGeometry;
 use super::super::types::{
     GeneratedKnots, KnotGenerationStats, TrajectoryKnot, TrajectoryStop, TripSnapshot,
 };
@@ -80,12 +79,10 @@ impl MtaSubwayBuilder {
         stop: &TrajectoryStop,
         stop_data: &[PlatformEdge],
     ) -> Vec<PlatformEdge> {
-        let hinted_ids = match &stop.stop_time_data {
-            StopTimeData::MtaSubway(data) if !data.platform_edges.is_empty() => {
-                &data.platform_edges
-            }
-            _ => return stop_data.to_vec(),
-        };
+        if stop.platform_edges.is_empty() {
+            return stop_data.to_vec();
+        }
+        let hinted_ids = &stop.platform_edges;
 
         let filtered: Vec<PlatformEdge> = stop_data
             .iter()
@@ -103,49 +100,10 @@ impl MtaSubwayBuilder {
             filtered
         }
     }
-
-    fn vehicle_anchor_knot(
-        trip: &TripSnapshot,
-        shape_geom: &ShapeGeometry,
-    ) -> Option<TrajectoryKnot> {
-        if trip.recorded_anchor.is_some() {
-            return super::super::builder::recorded_anchor_knot(
-                trip,
-                shape_geom,
-                Source::MtaSubway,
-            );
-        }
-        let position = trip
-            .positions
-            .iter()
-            .find(|position| position.geom.is_some())?;
-        let geom = position.geom.as_ref()?;
-        let point = match &geom.0 {
-            geo::Geometry::Point(point) => point,
-            _ => return None,
-        };
-        let projected_point = project_wgs84_point_to_epsg(
-            point,
-            super::super::types::source_projected_epsg_code(Source::MtaSubway),
-        )?;
-        let projected_s = project_point_onto_line(
-            &projected_point,
-            &shape_geom.projected_line,
-            &shape_geom.cum_dist,
-        )?;
-
-        Some(TrajectoryKnot::new(
-            trip.as_of.timestamp() as f64,
-            projected_s.clamp(0.0, trip.shape_length_m),
-        ))
-    }
 }
 
-impl TrajectoryBuilder for MtaSubwayBuilder {
-    fn source(&self) -> Source {
-        Source::MtaSubway
-    }
-    fn generate_knots(
+impl MtaSubwayBuilder {
+    pub fn generate_knots(
         &self,
         trip: &TripSnapshot,
         shape_geom: &ShapeGeometry,
@@ -193,12 +151,13 @@ impl TrajectoryBuilder for MtaSubwayBuilder {
 
         all_knots.sort_by(|a, b| {
             a.t_event
-                .partial_cmp(&b.t_event)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.t_event)
+                .then(a.s_m.total_cmp(&b.s_m))
         });
 
         let mut stats = KnotGenerationStats::default();
-        if let Some(anchor) = Self::vehicle_anchor_knot(trip, shape_geom) {
+        if let Some(anchor) = super::super::gps::single_anchor(trip, shape_geom, Source::MtaSubway)
+        {
             stats.live_anchor_gap_m = all_knots.first().map(|k| (anchor.s_m - k.s_m).abs());
             let original_len = all_knots.len();
             retain_anchor_consistent_knots(&mut all_knots, &anchor);
@@ -206,13 +165,13 @@ impl TrajectoryBuilder for MtaSubwayBuilder {
             all_knots.push(anchor);
             all_knots.sort_by(|a, b| {
                 a.t_event
-                    .partial_cmp(&b.t_event)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&b.t_event)
+                    .then(a.s_m.total_cmp(&b.s_m))
             });
         }
 
-        let (knots, backtracking_knots_removed) =
-            collapse_backtracking_knots_with_stats(&all_knots);
+        let unique = dedup_equal_time_knots(all_knots);
+        let (knots, backtracking_knots_removed) = collapse_backtracking_knots_with_stats(&unique);
         stats.backtracking_knots_removed = backtracking_knots_removed;
 
         Ok(GeneratedKnots { knots, stats })

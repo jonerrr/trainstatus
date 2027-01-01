@@ -1,18 +1,18 @@
-import type { CatalogRoute, CatalogStop, Source } from '#lib/client/index.js';
+import type { Source } from '#lib/client/index.js';
 import { busHeadsign, mainRouteStops, tripHeadsign } from '#lib/util.svelte.js';
 
-import type { Call, CatalogData } from './decode.js';
+import type { Call, CatalogData, DecodedRoute, DecodedStop } from './decode.js';
 import type { RouteRead } from './store.svelte.js';
 
 export interface BoardingStop {
-	stop: CatalogStop;
+	stop: DecodedStop;
 	distanceM: number;
 	sameStop: boolean;
 }
 
 export interface BoardingOption {
 	key: string;
-	route: CatalogRoute;
+	route: DecodedRoute;
 	direction: number | null;
 	destination: string;
 	stops: BoardingStop[];
@@ -32,51 +32,43 @@ export interface DepartureOption extends BoardingOption {
 	next?: DepartureOption;
 }
 
-export const stopKey = (stop: CatalogStop) => JSON.stringify([stop.data.source, stop.id]);
-export const serviceKey = (source: Source, route: string, direction: number | null) =>
+const stopKey = (stop: DecodedStop) => JSON.stringify([stop.source, stop.id]);
+const serviceKey = (source: Source, route: string, direction: number | null) =>
 	JSON.stringify([source, route, direction]);
 
-export function boardable(stop: CatalogStop) {
-	return stop.routes.length > 0 && (stop.data.source !== 'mta_bus' || stop.data.is_boardable);
+function boardable(stop: DecodedStop) {
+	return stop.routes.length > 0 && stop.is_boardable !== false;
 }
 
-function memberships(stop: CatalogStop, catalog: CatalogData) {
+function memberships(stop: DecodedStop, catalog: CatalogData) {
 	return mainRouteStops(stop.routes).flatMap((rs) => {
 		const route = catalog.routesById.get(rs.route_id);
 		if (!route) return [];
-		switch (rs.data.source) {
-			case 'mta_bus':
-				return (rs.data.direction_ids.length ? rs.data.direction_ids : [null]).map((direction) => ({
-					route,
-					direction,
-					destination:
-						direction === null
-							? 'Direction unavailable'
-							: busHeadsign(route, direction) || 'Destination unavailable'
-				}));
-			case 'njt_bus':
-				return rs.data.directions.map((d) => ({
-					route,
-					direction: d.direction_id ?? null,
-					destination:
-						d.direction_id == null
-							? 'Direction unavailable'
-							: d.headsign || 'Destination unavailable'
-				}));
-			case 'mta_subway':
-				if (stop.data.source !== 'mta_subway') return [];
-				return [
-					{ route, direction: 1, destination: stop.data.north_headsign || 'Uptown' },
-					{ route, direction: 3, destination: stop.data.south_headsign || 'Downtown' }
-				];
+		if (stop.ext?.source === 'mta_subway') {
+			return [
+				{ route, direction: 1, destination: stop.ext.north_headsign || 'Uptown' },
+				{ route, direction: 3, destination: stop.ext.south_headsign || 'Downtown' }
+			];
 		}
+		const directions = rs.directions?.length ? rs.directions : [{}];
+		return directions.map((d) => {
+			const direction = d.direction_id ?? null;
+			return {
+				route,
+				direction,
+				destination:
+					direction === null
+						? 'Direction unavailable'
+						: d.headsign || busHeadsign(route, direction) || 'Destination unavailable'
+			};
+		});
 	});
 }
 
 const compareStop = (a: BoardingStop, b: BoardingStop) =>
 	a.distanceM - b.distanceM || stopKey(a.stop).localeCompare(stopKey(b.stop));
 
-export function compareOptions(a: BoardingOption, b: BoardingOption) {
+function compareOptions(a: BoardingOption, b: BoardingOption) {
 	return (
 		compareStop(a.stops[0], b.stops[0]) ||
 		a.route.id.localeCompare(b.route.id, undefined, { numeric: true }) ||
@@ -86,35 +78,35 @@ export function compareOptions(a: BoardingOption, b: BoardingOption) {
 
 /** Static boarding choices. Geometry discovers candidates; route-local memberships select badges. */
 export function boardingOptions(
-	origin: CatalogStop,
+	origin: DecodedStop,
 	catalogs: readonly CatalogData[],
 	incoming?: IncomingTrip
 ): BoardingOption[] {
 	const bySource = new Map(catalogs.map((c) => [c.source, c]));
-	const candidates = origin.nearby_stops.flatMap((nearby) => {
+	const candidates = (origin.nearby_stops ?? []).flatMap((nearby) => {
 		const stop = bySource.get(nearby.source)?.stopsById.get(nearby.stop_id);
 		return stop && boardable(stop) ? [{ stop, distanceM: nearby.distance_m, sameStop: false }] : [];
 	});
-	if (incoming && bySource.has(origin.data.source) && boardable(origin))
+	if (incoming && bySource.has(origin.source) && boardable(origin))
 		candidates.push({ stop: origin, distanceM: 0, sameStop: true });
 	const here = new Set<string>();
-	const ownCatalog = bySource.get(origin.data.source);
+	const ownCatalog = bySource.get(origin.source);
 	if (!incoming && ownCatalog && boardable(origin)) {
 		for (const m of memberships(origin, ownCatalog)) {
-			if (m.direction !== null) here.add(serviceKey(origin.data.source, m.route.id, m.direction));
+			if (m.direction !== null) here.add(serviceKey(origin.source, m.route.id, m.direction));
 		}
 	}
 	const grouped = new Map<string, BoardingOption>();
 	for (const candidate of candidates.sort(compareStop)) {
-		const source = candidate.stop.data.source;
+		const source = candidate.stop.source;
 		const catalog = bySource.get(source)!;
 		for (const m of memberships(candidate.stop, catalog)) {
 			const key = serviceKey(source, m.route.id, m.direction);
 			const sameStation =
 				candidate.sameStop ||
-				(origin.data.source === 'mta_subway' &&
-					candidate.stop.data.source === 'mta_subway' &&
-					origin.data.station_group_id === candidate.stop.data.station_group_id);
+				(origin.station_group_id != null &&
+					origin.source === source &&
+					origin.station_group_id === candidate.stop.station_group_id);
 			if (
 				here.has(key) ||
 				(incoming && source === incoming.source && m.route.id === incoming.routeId) ||
@@ -138,7 +130,7 @@ export function boardingOptions(
 		const known = [...grouped.values()].filter(
 			(o) =>
 				o.direction !== null &&
-				o.route.data.source === option.route.data.source &&
+				o.route.source === option.route.source &&
 				o.route.id === option.route.id
 		);
 		if (known.length) {
@@ -149,7 +141,7 @@ export function boardingOptions(
 	return [...grouped.values()].sort(compareOptions);
 }
 
-export function optionStops(option: BoardingOption): BoardingStop[] {
+function optionStops(option: BoardingOption): BoardingStop[] {
 	return [
 		...new Map(
 			[...option.stops, ...option.unknownStops].sort(compareStop).map((s) => [stopKey(s.stop), s])
@@ -167,7 +159,7 @@ export function departureOptions(
 ): DepartureOption[] {
 	const results = new Map<string, DepartureOption[]>();
 	for (const option of options) {
-		const source = option.route.data.source;
+		const source = option.route.source;
 		if (source === incoming?.source && option.route.id === incoming.routeId) continue;
 		const read = reads.find((r) => r.source === source && r.routeId === option.route.id);
 		const route = read?.state === 'ready' ? read.value : undefined;
@@ -210,7 +202,7 @@ export function departureOptions(
 	});
 }
 
-export function compareDepartures(a: DepartureOption, b: DepartureOption) {
+function compareDepartures(a: DepartureOption, b: DepartureOption) {
 	const time = a.call.departure - b.call.departure;
 	return (
 		time ||

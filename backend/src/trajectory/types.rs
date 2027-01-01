@@ -1,12 +1,10 @@
-use chrono::{DateTime, Utc};
+use crate::operations::identity::RunId;
 use geo::LineString;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
-use uuid::Uuid;
 
 use crate::network::types::stop::StopData;
 use crate::operations::types::position::VehicleObservation;
-use crate::operations::types::trip::StopTimeData;
 use crate::source::Source;
 
 /// A single trajectory knot: (time, distance).
@@ -31,7 +29,7 @@ pub struct TrajectoryState {
 }
 
 /// Normalized cubic: s = a + b*u + c*u² + d*u³, u = (t-t0)/(t1-t0).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotionInterval {
     pub t0: f64,
     pub t1: f64,
@@ -41,11 +39,10 @@ pub struct MotionInterval {
     pub d: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrajectoryShape {
     pub key: String,
     /// WGS84 vertices; distances use EPSG:6538 projected meters.
-    #[schema(value_type = Vec<(f64, f64)>)]
     pub positions: Vec<[f64; 2]>,
     pub distances_m: Vec<f64>,
 }
@@ -59,40 +56,34 @@ pub struct GpsFix {
     pub accepted_at: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trajectory {
     pub generated_at: f64,
     pub trip_id: String,
     pub route_id: String,
-    #[schema(value_type = (u8, u8, u8))]
     pub color: [u8; 3],
-    /// Encoded in Arrow as `shape_key`, `shape_positions`, and `shape_distances` (populated on the first row for each shape).
-    #[schema(value_type = TrajectoryShape)]
     pub shape: std::sync::Arc<TrajectoryShape>,
-    /// Encoded in Arrow as `motion` (`List<FixedSizeList<Float64, 6>>` of `[t0, t1, a, b, c, d]`, populated on the first row for each trip).
     pub motion: Vec<MotionInterval>,
-    #[schema(ignore)]
     pub gps_fix: Option<GpsFix>,
 }
 
-/// Unit metadata references one shared head plan and shape; no sampled coordinates.
-#[derive(Debug, Clone, PartialEq, ToSchema)]
-pub struct RenderUnit {
-    pub render_unit_id: String,
-    pub source: Source,
+/// One trip's renderable trajectory metadata. Clients expand rail consists
+/// from `unit_count` and `length_m`, and resolve geometry by `trajectory.shape.key`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TripRender {
     pub trip_id: String,
     pub route_id: String,
-    pub icon_key: String,
-    pub unit_index: Option<i16>,
-    pub unit_count: Option<i16>,
-    pub is_head: bool,
-    pub length_m: f32,
-    pub passengers: Option<i32>,
-    #[schema(value_type = (u8, u8, u8))]
     pub color: [u8; 3],
-    pub offset_m: f64,
-    #[schema(value_type = Trajectory)]
+    /// Expanded car count for rail consists; `0` means a single unexpanded vehicle at offset 0.
+    pub unit_count: u16,
+    pub length_m: f32,
     pub trajectory: std::sync::Arc<Trajectory>,
+}
+
+impl TripRender {
+    pub fn render_unit_count(&self) -> usize {
+        usize::from(self.unit_count.max(1))
+    }
 }
 
 /// Result of `compute_trajectory` including continuity state for the next tick.
@@ -108,15 +99,22 @@ pub struct TrajectoryStop {
     pub arrival_unix: f64,
     pub departure_unix: f64,
     pub stop_distance_m: f64,
-    pub stop_time_data: StopTimeData,
+    pub platform_edges: Vec<String>,
     pub stop_data: StopData,
+}
+
+/// Live observations carry multi-fix telemetry; historical reads carry only a recorded GPS anchor.
+#[derive(Clone)]
+pub enum VehicleLocations {
+    Live(Vec<VehicleObservation>),
+    Historical(Option<crate::operations::history::GpsSample>),
 }
 
 /// Normalized per-trip input for knot builders and the engine.
 #[derive(Clone)]
 pub struct TripSnapshot {
-    pub started_at: DateTime<Utc>,
-    pub trip_id: Uuid,
+    pub started_at: Timestamp,
+    pub trip_id: RunId,
     pub route_id: String,
     pub route_color: String,
     pub direction: i16,
@@ -127,9 +125,8 @@ pub struct TripSnapshot {
     pub consist_car_count: Option<i16>,
     pub consist_car_length_m: Option<f32>,
     pub stops: Vec<TrajectoryStop>,
-    pub positions: Vec<VehicleObservation>,
-    pub recorded_anchor: Option<crate::operations::history::GpsSample>,
-    pub as_of: DateTime<Utc>,
+    pub locations: VehicleLocations,
+    pub as_of: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,33 +164,76 @@ pub struct GeneratedKnots {
 /// Latest proactive generation per source.
 #[derive(Clone)]
 pub struct HotSnapshot {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// Source commit behind live geometry; absent for startup and historical reads.
-    pub committed_at: Option<DateTime<Utc>>,
-    pub render_units: std::collections::HashMap<String, RenderUnit>,
-    pub plans: std::collections::HashMap<Uuid, std::sync::Arc<Trajectory>>,
-    pub gps_history: std::collections::HashMap<Uuid, Vec<VehicleObservation>>,
+    pub committed_at: Option<Timestamp>,
+    pub trips: Vec<TripRender>,
+    pub plans: std::collections::HashMap<RunId, std::sync::Arc<Trajectory>>,
+    pub gps_history: std::collections::HashMap<RunId, Vec<VehicleObservation>>,
+    pub encoded: std::sync::Arc<std::sync::OnceLock<(bytes::Bytes, String)>>,
 }
 
 impl HotSnapshot {
-    pub fn empty() -> Self {
+    pub fn empty(generated_at: Timestamp) -> Self {
         Self {
-            generated_at: Utc::now(),
+            generated_at,
             committed_at: None,
-            render_units: std::collections::HashMap::new(),
+            trips: Vec::new(),
             plans: std::collections::HashMap::new(),
             gps_history: std::collections::HashMap::new(),
+            encoded: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    pub fn historical_from(render_units: std::collections::HashMap<String, RenderUnit>) -> Self {
+    pub fn historical_from(mut trips: Vec<TripRender>, generated_at: Timestamp) -> Self {
+        trips.sort_by(|a, b| a.trip_id.cmp(&b.trip_id));
         Self {
-            generated_at: Utc::now(),
+            generated_at,
             committed_at: None,
-            render_units,
+            trips,
             plans: std::collections::HashMap::new(),
             gps_history: std::collections::HashMap::new(),
+            encoded: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn render_unit_count(&self) -> usize {
+        self.trips.iter().map(TripRender::render_unit_count).sum()
+    }
+
+    pub fn approx_bytes(&self) -> u32 {
+        let mut seen_shapes = std::collections::HashSet::new();
+        let mut bytes = size_of::<Self>()
+            .saturating_add(self.trips.capacity() * size_of::<TripRender>())
+            .saturating_add(
+                self.encoded
+                    .get()
+                    .map_or(0, |(encoded, etag)| encoded.len() + etag.len()),
+            );
+        for trip in &self.trips {
+            let traj = &trip.trajectory;
+            bytes = bytes
+                .saturating_add(trip.trip_id.capacity())
+                .saturating_add(trip.route_id.capacity())
+                .saturating_add(size_of::<Trajectory>())
+                .saturating_add(traj.trip_id.capacity())
+                .saturating_add(traj.route_id.capacity())
+                .saturating_add(traj.motion.capacity() * size_of::<MotionInterval>());
+            if let Some(fix) = &traj.gps_fix {
+                bytes = bytes
+                    .saturating_add(size_of::<GpsFix>())
+                    .saturating_add(fix.vehicle_id.capacity());
+            }
+            let shape_ptr = std::sync::Arc::as_ptr(&traj.shape);
+            if seen_shapes.insert(shape_ptr) {
+                bytes = bytes
+                    .saturating_add(size_of::<TrajectoryShape>())
+                    .saturating_add(traj.shape.key.capacity())
+                    .saturating_add(traj.shape.positions.capacity() * size_of::<[f64; 2]>())
+                    .saturating_add(traj.shape.distances_m.capacity() * size_of::<f64>());
+            }
+        }
+        bytes.clamp(1, u32::MAX as usize) as u32
     }
 }
 

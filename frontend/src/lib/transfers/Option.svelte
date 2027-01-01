@@ -36,10 +36,10 @@
 			: `${Math.max(0, Math.ceil((departure.call.departure - currentTime.ms) / 60_000))}m`
 	);
 	const label = $derived(
-		`${departure.route.short_name} to ${destination}, ${sourceConfig[departure.route.data.source].name}, ${boarding.stop.name}, ${distance}, departs ${time}${gap !== undefined ? `, ${gap} minutes after arrival` : ''}`
+		`${departure.route.short_name} to ${destination}, ${sourceConfig[departure.route.source].name}, ${boarding.stop.name}, ${distance}, departs ${time}${gap !== undefined ? `, ${gap} minutes after arrival` : ''}`
 	);
 	function open() {
-		const source = departure.route.data.source;
+		const source = departure.route.source;
 		if (target === 'trip')
 			openModal({
 				type: 'trip',
@@ -55,7 +55,7 @@
 	<span class="badge"><Icon route={departure.route} link={false} width={24} height={24} /></span>
 	<span class="copy"
 		><span class="destination"
-			>{#if showSource}{sourceConfig[departure.route.data.source].name} ·
+			>{#if showSource}{sourceConfig[departure.route.source].name} ·
 			{/if}{destination}</span
 		>
 		{#if showStop || showDistance}<span class="place"

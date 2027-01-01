@@ -1,5 +1,9 @@
 use crate::AppState;
-use axum::{extract::State, http::StatusCode};
+use axum::{
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
 
 /// Indicates that the backend process is running and able to serve requests.
 #[utoipa::path(
@@ -11,8 +15,8 @@ use axum::{extract::State, http::StatusCode};
     ),
     tag = "HEALTH"
 )]
-pub async fn liveness_handler() -> &'static str {
-    "OK"
+pub async fn liveness_handler() -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], "OK").into_response()
 }
 
 /// Checks dependencies required for the backend to serve requests.
@@ -26,11 +30,17 @@ pub async fn liveness_handler() -> &'static str {
     ),
     tag = "HEALTH"
 )]
-pub async fn readiness_handler(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
-    state
-        .readiness
-        .check()
-        .await
-        .map(|_| "OK")
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+pub async fn readiness_handler(State(state): State<AppState>) -> Response {
+    match state.readiness.check().await {
+        Ok(()) => ([(header::CACHE_CONTROL, "no-store")], "OK").into_response(),
+        Err(error) => {
+            tracing::warn!(error = %format_args!("{error:#}"), "readiness check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, "no-store")],
+                "Service unavailable",
+            )
+                .into_response()
+        }
+    }
 }

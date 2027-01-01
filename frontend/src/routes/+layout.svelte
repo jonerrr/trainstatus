@@ -75,23 +75,19 @@
 
 <SEO />
 
-<!-- Navbar is fixed-position; this wrapper reserves space for it.
-     Mobile: pb-16 (bottom bar). Larger screens, md+: pl-20 (left sidebar). -->
 <DataBoundary>
-	<div class="app-shell flex h-dvh flex-col pb-16 md:pb-0 md:pl-20">
-		<main class="relative min-h-0 flex-1 overflow-hidden text-white">
+	<div class="app-shell flex h-dvh flex-col bg-canvas md:flex-row-reverse">
+		<main
+			class="relative mt-[env(safe-area-inset-top,0px)] mr-[env(safe-area-inset-right,0px)] ml-[env(safe-area-inset-left,0px)] min-h-0 min-w-0 flex-1 overflow-hidden text-white md:mb-[env(safe-area-inset-bottom,0px)] md:ml-0"
+		>
 			<Modal />
 			{@render children()}
 		</main>
+		<Navbar />
 	</div>
-	<Navbar />
 </DataBoundary>
 
 <style>
-	:global(body) {
-		background-color: var(--color-neutral-900);
-	}
-
 	/* Android Chrome sizes 100dvh too tall in an installed PWA after a
 	   pull-to-refresh reload, which makes the document scroll. svh matches
 	   the visible viewport in standalone mode. */

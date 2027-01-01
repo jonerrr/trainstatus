@@ -122,6 +122,27 @@ where
     F: FnOnce(reqwest::Response) -> Fut,
     Fut: Future<Output = Result<T, reqwest::Error>>,
 {
+    fetch_with(
+        builder,
+        |response| async move { consume(response).await.map_err(reqwest::Error::without_url) },
+        error_type,
+    )
+    .await
+}
+
+/// Sends a prepared request, times the full response-consumption future, records bounded
+/// client telemetry, and classifies consumer errors for metrics and spans.
+pub async fn fetch_with<T, E, F, Fut, C>(
+    builder: reqwest::RequestBuilder,
+    consume: F,
+    classify: C,
+) -> Result<T, E>
+where
+    E: From<reqwest::Error>,
+    F: FnOnce(reqwest::Response) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    C: FnOnce(&E) -> Cow<'static, str>,
+{
     let started = crate::telemetry::metrics::metrics().map(|_| Instant::now());
     let trace = crate::telemetry::trace_export_enabled();
     let label_client = started.is_some() || trace;
@@ -146,7 +167,7 @@ where
                     error_type: Some(kind),
                 },
             );
-            return Err(reqwest::Error::without_url(error));
+            return Err(E::from(reqwest::Error::without_url(error)));
         }
     };
 
@@ -194,15 +215,15 @@ where
                         error_type: Some(kind),
                     },
                 );
-                return Err(error);
+                return Err(E::from(error));
             }
         };
 
-        let result = consume(response).await.map_err(reqwest::Error::without_url);
+        let result = consume(response).await;
 
         let metric_error = match &result {
             Err(error) => {
-                let kind = error_type(error);
+                let kind = classify(error);
                 if trace {
                     mark_span_error(kind.as_ref());
                 }

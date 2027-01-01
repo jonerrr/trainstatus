@@ -1,0 +1,1035 @@
+{
+  "version": 1,
+  "profile": "72h",
+  "input": {
+    "from": "2026-12-25T20:00:00Z",
+    "segments_and_probes_blake3": "8e40d2ddc11acfcf88ee0652e1b788bcc33e547428b1d567f022e125c3b21f82",
+    "to": "2026-12-28T20:00:00Z",
+    "trajectories": false,
+    "warmup_from": "2026-12-25T19:45:00Z"
+  },
+  "environment": {
+    "commit": "2e215820ab5401d114f673eb6df256b346f12306",
+    "cpu": "12th Gen Intel(R) Core(TM) i9-12900K",
+    "dirty": false,
+    "notes": "Single measurement on encrypted local filesystem; recorded profiles used temporary benchmark instrumentation.",
+    "platform": "Linux 7.3.11-300.fc45.x86_64 x86_64",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "threads": 24
+  },
+  "result": {
+    "from": "2026-12-25T20:00:00Z",
+    "input": {
+      "sources": ["mta_subway", "mta_bus", "njt_bus"]
+    },
+    "lifecycle": {
+      "cold": {
+        "archive_bytes": 572732244,
+        "comparisons": 84,
+        "data_bytes": 37190088,
+        "queries": {
+          "mta_bus.alerts": {
+            "digest": "17378c10691b286be6cd3d469b58d9cf6ce809ce1630d0757a350d697bc60e9c",
+            "first_ms": 0.849589,
+            "repeat_ms": 0.5044099999999999
+          },
+          "mta_bus.filtered": {
+            "digest": "76914829efcd0a09a537ba0452d82fc7661bd9c7ca84c227d3d6f2f191e823ea",
+            "first_ms": 28.438714,
+            "repeat_ms": 3.616602
+          },
+          "mta_bus.full": {
+            "digest": "b567517878a4f7ecfb3653836e274f33f8066bd47561e96cc6fe3e3b2b5ef5d2",
+            "first_ms": 361.01428,
+            "repeat_ms": 341.502305
+          },
+          "mta_bus.trajectory": {
+            "digest": "e757f47251f5fda8b5767181d096deaff9b5efb057a01871fd97cc211aba1354",
+            "first_ms": 385.116399,
+            "repeat_ms": 388.957307
+          },
+          "mta_subway.alerts": {
+            "digest": "79b6058a3c42327d2356b4e6ef0965b988d1fb63728dcb5e2109f2bd9cef0085",
+            "first_ms": 0.76242,
+            "repeat_ms": 0.375354
+          },
+          "mta_subway.filtered": {
+            "digest": "3ed9aeb80cba8e951115221f23ac0d38b1075892aa0c6348d6f98251fb1c876a",
+            "first_ms": 9.478938,
+            "repeat_ms": 4.512016
+          },
+          "mta_subway.full": {
+            "digest": "95dd6915cacb7d6c0432efe6999e6a78a0e81d4ba9085244b006f59690fdbf81",
+            "first_ms": 71.509163,
+            "repeat_ms": 64.152809
+          },
+          "mta_subway.trajectory": {
+            "digest": "3ec3014126264259c14ce6b2eba9a00c1f8ed17861a1be4663217370631c15c5",
+            "first_ms": 85.49172100000001,
+            "repeat_ms": 85.683416
+          },
+          "njt_bus.alerts": {
+            "digest": "37a45c328320f15b25d041bbbf705de5981c616f888d25af30d071c7f3ae6936",
+            "first_ms": 0.710524,
+            "repeat_ms": 0.525869
+          },
+          "njt_bus.filtered": {
+            "digest": "274ff6541b5c782174564a6248209b38320b1a5b3e7d680008cb1c5bc3a2f29f",
+            "first_ms": 7.992208000000001,
+            "repeat_ms": 1.941161
+          },
+          "njt_bus.full": {
+            "digest": "78abb23e9238294cbf60b19a0f62f270970d5dad602429de659bec07e4f05fa1",
+            "first_ms": 121.574008,
+            "repeat_ms": 118.713434
+          },
+          "njt_bus.trajectory": {
+            "digest": "d676bc04b2f726e4893798a7a2207132b6ae06b358b7dea86e94ae7934c92875",
+            "first_ms": 151.996543,
+            "repeat_ms": 151.092859
+          }
+        },
+        "reopen_ms": 696.374737,
+        "total_bytes": 609922332
+      },
+      "handoff": {
+        "elapsed_seconds": 33.455987248,
+        "moved": 12,
+        "write_bytes": 679997440
+      },
+      "hot": {
+        "archive_bytes": 0,
+        "comparisons": 84,
+        "data_bytes": 801549923,
+        "queries": {
+          "mta_bus.alerts": {
+            "digest": "17378c10691b286be6cd3d469b58d9cf6ce809ce1630d0757a350d697bc60e9c",
+            "first_ms": 2.007168,
+            "repeat_ms": 0.538553
+          },
+          "mta_bus.filtered": {
+            "digest": "76914829efcd0a09a537ba0452d82fc7661bd9c7ca84c227d3d6f2f191e823ea",
+            "first_ms": 37.907025,
+            "repeat_ms": 3.5879950000000003
+          },
+          "mta_bus.full": {
+            "digest": "b567517878a4f7ecfb3653836e274f33f8066bd47561e96cc6fe3e3b2b5ef5d2",
+            "first_ms": 335.162745,
+            "repeat_ms": 329.67639199999996
+          },
+          "mta_bus.trajectory": {
+            "digest": "e757f47251f5fda8b5767181d096deaff9b5efb057a01871fd97cc211aba1354",
+            "first_ms": 367.978166,
+            "repeat_ms": 374.213639
+          },
+          "mta_subway.alerts": {
+            "digest": "79b6058a3c42327d2356b4e6ef0965b988d1fb63728dcb5e2109f2bd9cef0085",
+            "first_ms": 2.2587520000000003,
+            "repeat_ms": 0.360886
+          },
+          "mta_subway.filtered": {
+            "digest": "3ed9aeb80cba8e951115221f23ac0d38b1075892aa0c6348d6f98251fb1c876a",
+            "first_ms": 10.919118,
+            "repeat_ms": 4.531417
+          },
+          "mta_subway.full": {
+            "digest": "95dd6915cacb7d6c0432efe6999e6a78a0e81d4ba9085244b006f59690fdbf81",
+            "first_ms": 70.40621499999999,
+            "repeat_ms": 65.367906
+          },
+          "mta_subway.trajectory": {
+            "digest": "3ec3014126264259c14ce6b2eba9a00c1f8ed17861a1be4663217370631c15c5",
+            "first_ms": 160.47984300000002,
+            "repeat_ms": 158.768768
+          },
+          "njt_bus.alerts": {
+            "digest": "37a45c328320f15b25d041bbbf705de5981c616f888d25af30d071c7f3ae6936",
+            "first_ms": 0.7300059999999999,
+            "repeat_ms": 0.53343
+          },
+          "njt_bus.filtered": {
+            "digest": "274ff6541b5c782174564a6248209b38320b1a5b3e7d680008cb1c5bc3a2f29f",
+            "first_ms": 15.493674,
+            "repeat_ms": 2.018655
+          },
+          "njt_bus.full": {
+            "digest": "78abb23e9238294cbf60b19a0f62f270970d5dad602429de659bec07e4f05fa1",
+            "first_ms": 120.608048,
+            "repeat_ms": 110.086807
+          },
+          "njt_bus.trajectory": {
+            "digest": "d676bc04b2f726e4893798a7a2207132b6ae06b358b7dea86e94ae7934c92875",
+            "first_ms": 180.271318,
+            "repeat_ms": 176.6841
+          }
+        },
+        "reopen_ms": 704.757107,
+        "total_bytes": 801549923
+      }
+    },
+    "measurements": {
+      "checkpoint_ms": {
+        "max": 965.088,
+        "p50": 263.07,
+        "p95": 634.929,
+        "p99": 845.374,
+        "total": 127117.50500000008
+      },
+      "growth": [
+        {
+          "elapsed_seconds": 15,
+          "rss_kib": 506348,
+          "store_bytes": 94038660,
+          "write_bytes": 121634816
+        },
+        {
+          "elapsed_seconds": 30,
+          "rss_kib": 517076,
+          "store_bytes": 110062173,
+          "write_bytes": 258736128
+        },
+        {
+          "elapsed_seconds": 45,
+          "rss_kib": 519768,
+          "store_bytes": 86385221,
+          "write_bytes": 388317184
+        },
+        {
+          "elapsed_seconds": 60,
+          "rss_kib": 535200,
+          "store_bytes": 114399846,
+          "write_bytes": 524279808
+        },
+        {
+          "elapsed_seconds": 75,
+          "rss_kib": 584996,
+          "store_bytes": 145485346,
+          "write_bytes": 661921792
+        },
+        {
+          "elapsed_seconds": 90,
+          "rss_kib": 558864,
+          "store_bytes": 106476986,
+          "write_bytes": 816193536
+        },
+        {
+          "elapsed_seconds": 105,
+          "rss_kib": 528948,
+          "store_bytes": 139967271,
+          "write_bytes": 955777024
+        },
+        {
+          "elapsed_seconds": 120,
+          "rss_kib": 518044,
+          "store_bytes": 121876081,
+          "write_bytes": 1110511616
+        },
+        {
+          "elapsed_seconds": 135,
+          "rss_kib": 507988,
+          "store_bytes": 160641944,
+          "write_bytes": 1247629312
+        },
+        {
+          "elapsed_seconds": 150,
+          "rss_kib": 489988,
+          "store_bytes": 153286722,
+          "write_bytes": 1396600832
+        },
+        {
+          "elapsed_seconds": 165,
+          "rss_kib": 465340,
+          "store_bytes": 153104931,
+          "write_bytes": 1541185536
+        },
+        {
+          "elapsed_seconds": 180,
+          "rss_kib": 437500,
+          "store_bytes": 163069370,
+          "write_bytes": 1698951168
+        },
+        {
+          "elapsed_seconds": 195,
+          "rss_kib": 389416,
+          "store_bytes": 150930734,
+          "write_bytes": 1847451648
+        },
+        {
+          "elapsed_seconds": 210,
+          "rss_kib": 368084,
+          "store_bytes": 157810588,
+          "write_bytes": 1968066560
+        },
+        {
+          "elapsed_seconds": 225,
+          "rss_kib": 399484,
+          "store_bytes": 169711049,
+          "write_bytes": 2072829952
+        },
+        {
+          "elapsed_seconds": 240,
+          "rss_kib": 463460,
+          "store_bytes": 186676169,
+          "write_bytes": 2180759552
+        },
+        {
+          "elapsed_seconds": 255,
+          "rss_kib": 485724,
+          "store_bytes": 185764618,
+          "write_bytes": 2294235136
+        },
+        {
+          "elapsed_seconds": 270,
+          "rss_kib": 521008,
+          "store_bytes": 211082571,
+          "write_bytes": 2398105600
+        },
+        {
+          "elapsed_seconds": 285,
+          "rss_kib": 555752,
+          "store_bytes": 234890324,
+          "write_bytes": 2510852096
+        },
+        {
+          "elapsed_seconds": 300,
+          "rss_kib": 588004,
+          "store_bytes": 244122941,
+          "write_bytes": 2628222976
+        },
+        {
+          "elapsed_seconds": 315,
+          "rss_kib": 589652,
+          "store_bytes": 259682536,
+          "write_bytes": 2754236416
+        },
+        {
+          "elapsed_seconds": 330,
+          "rss_kib": 586000,
+          "store_bytes": 228310768,
+          "write_bytes": 2882260992
+        },
+        {
+          "elapsed_seconds": 345,
+          "rss_kib": 591756,
+          "store_bytes": 244673549,
+          "write_bytes": 3005198336
+        },
+        {
+          "elapsed_seconds": 360,
+          "rss_kib": 586972,
+          "store_bytes": 251255853,
+          "write_bytes": 3118825472
+        },
+        {
+          "elapsed_seconds": 375,
+          "rss_kib": 604196,
+          "store_bytes": 259997898,
+          "write_bytes": 3236888576
+        },
+        {
+          "elapsed_seconds": 390,
+          "rss_kib": 613464,
+          "store_bytes": 264400602,
+          "write_bytes": 3360923648
+        },
+        {
+          "elapsed_seconds": 405,
+          "rss_kib": 612012,
+          "store_bytes": 270167822,
+          "write_bytes": 3480301568
+        },
+        {
+          "elapsed_seconds": 420,
+          "rss_kib": 1147524,
+          "store_bytes": 323975467,
+          "write_bytes": 3579621376
+        },
+        {
+          "elapsed_seconds": 435,
+          "rss_kib": 815272,
+          "store_bytes": 322347813,
+          "write_bytes": 3683545088
+        },
+        {
+          "elapsed_seconds": 450,
+          "rss_kib": 824300,
+          "store_bytes": 322175923,
+          "write_bytes": 3804397568
+        },
+        {
+          "elapsed_seconds": 465,
+          "rss_kib": 814316,
+          "store_bytes": 315739818,
+          "write_bytes": 3922616320
+        },
+        {
+          "elapsed_seconds": 480,
+          "rss_kib": 798888,
+          "store_bytes": 319546032,
+          "write_bytes": 4046671872
+        },
+        {
+          "elapsed_seconds": 495,
+          "rss_kib": 829116,
+          "store_bytes": 317629323,
+          "write_bytes": 4175446016
+        },
+        {
+          "elapsed_seconds": 510,
+          "rss_kib": 850632,
+          "store_bytes": 375304013,
+          "write_bytes": 4280995840
+        },
+        {
+          "elapsed_seconds": 525,
+          "rss_kib": 816316,
+          "store_bytes": 377324128,
+          "write_bytes": 4408127488
+        },
+        {
+          "elapsed_seconds": 540,
+          "rss_kib": 847592,
+          "store_bytes": 378153197,
+          "write_bytes": 4533002240
+        },
+        {
+          "elapsed_seconds": 555,
+          "rss_kib": 850408,
+          "store_bytes": 395342583,
+          "write_bytes": 4650205184
+        },
+        {
+          "elapsed_seconds": 570,
+          "rss_kib": 824504,
+          "store_bytes": 380536483,
+          "write_bytes": 4761612288
+        },
+        {
+          "elapsed_seconds": 585,
+          "rss_kib": 804468,
+          "store_bytes": 374577443,
+          "write_bytes": 4876414976
+        },
+        {
+          "elapsed_seconds": 600,
+          "rss_kib": 829452,
+          "store_bytes": 367677401,
+          "write_bytes": 4992544768
+        },
+        {
+          "elapsed_seconds": 615,
+          "rss_kib": 802068,
+          "store_bytes": 379176744,
+          "write_bytes": 5119987712
+        },
+        {
+          "elapsed_seconds": 630,
+          "rss_kib": 766768,
+          "store_bytes": 383943062,
+          "write_bytes": 5239857152
+        },
+        {
+          "elapsed_seconds": 645,
+          "rss_kib": 782724,
+          "store_bytes": 391361916,
+          "write_bytes": 5358206976
+        },
+        {
+          "elapsed_seconds": 660,
+          "rss_kib": 765592,
+          "store_bytes": 395140970,
+          "write_bytes": 5466796032
+        },
+        {
+          "elapsed_seconds": 675,
+          "rss_kib": 751564,
+          "store_bytes": 394389627,
+          "write_bytes": 5566062592
+        },
+        {
+          "elapsed_seconds": 690,
+          "rss_kib": 737552,
+          "store_bytes": 398173444,
+          "write_bytes": 5661024256
+        },
+        {
+          "elapsed_seconds": 705,
+          "rss_kib": 742524,
+          "store_bytes": 414972657,
+          "write_bytes": 5782953984
+        },
+        {
+          "elapsed_seconds": 720,
+          "rss_kib": 707956,
+          "store_bytes": 427686968,
+          "write_bytes": 5894303744
+        },
+        {
+          "elapsed_seconds": 735,
+          "rss_kib": 675680,
+          "store_bytes": 409209940,
+          "write_bytes": 5990232064
+        },
+        {
+          "elapsed_seconds": 750,
+          "rss_kib": 651644,
+          "store_bytes": 400102603,
+          "write_bytes": 6092148736
+        },
+        {
+          "elapsed_seconds": 765,
+          "rss_kib": 624044,
+          "store_bytes": 406071693,
+          "write_bytes": 6201397248
+        },
+        {
+          "elapsed_seconds": 780,
+          "rss_kib": 605620,
+          "store_bytes": 413634624,
+          "write_bytes": 6283833344
+        },
+        {
+          "elapsed_seconds": 795,
+          "rss_kib": 596940,
+          "store_bytes": 420815206,
+          "write_bytes": 6368698368
+        },
+        {
+          "elapsed_seconds": 810,
+          "rss_kib": 634976,
+          "store_bytes": 436060486,
+          "write_bytes": 6472163328
+        },
+        {
+          "elapsed_seconds": 825,
+          "rss_kib": 676060,
+          "store_bytes": 440383780,
+          "write_bytes": 6576742400
+        },
+        {
+          "elapsed_seconds": 840,
+          "rss_kib": 707180,
+          "store_bytes": 462781559,
+          "write_bytes": 6689275904
+        },
+        {
+          "elapsed_seconds": 855,
+          "rss_kib": 729224,
+          "store_bytes": 463745216,
+          "write_bytes": 6810161152
+        },
+        {
+          "elapsed_seconds": 870,
+          "rss_kib": 746616,
+          "store_bytes": 481051566,
+          "write_bytes": 6925615104
+        },
+        {
+          "elapsed_seconds": 885,
+          "rss_kib": 765740,
+          "store_bytes": 501154467,
+          "write_bytes": 7043223552
+        },
+        {
+          "elapsed_seconds": 900,
+          "rss_kib": 764868,
+          "store_bytes": 485680059,
+          "write_bytes": 7166963712
+        },
+        {
+          "elapsed_seconds": 915,
+          "rss_kib": 759536,
+          "store_bytes": 507743640,
+          "write_bytes": 7288827904
+        },
+        {
+          "elapsed_seconds": 930,
+          "rss_kib": 792696,
+          "store_bytes": 518572027,
+          "write_bytes": 7410503680
+        },
+        {
+          "elapsed_seconds": 945,
+          "rss_kib": 791804,
+          "store_bytes": 530207018,
+          "write_bytes": 7534718976
+        },
+        {
+          "elapsed_seconds": 960,
+          "rss_kib": 806088,
+          "store_bytes": 546161193,
+          "write_bytes": 7658610688
+        },
+        {
+          "elapsed_seconds": 975,
+          "rss_kib": 953836,
+          "store_bytes": 551254998,
+          "write_bytes": 7755948032
+        },
+        {
+          "elapsed_seconds": 990,
+          "rss_kib": 862008,
+          "store_bytes": 551368096,
+          "write_bytes": 7876968448
+        },
+        {
+          "elapsed_seconds": 1005,
+          "rss_kib": 861572,
+          "store_bytes": 568615984,
+          "write_bytes": 8002215936
+        },
+        {
+          "elapsed_seconds": 1020,
+          "rss_kib": 838400,
+          "store_bytes": 569728542,
+          "write_bytes": 8125485056
+        },
+        {
+          "elapsed_seconds": 1035,
+          "rss_kib": 876768,
+          "store_bytes": 575024722,
+          "write_bytes": 8234356736
+        },
+        {
+          "elapsed_seconds": 1050,
+          "rss_kib": 855960,
+          "store_bytes": 582504470,
+          "write_bytes": 8358776832
+        },
+        {
+          "elapsed_seconds": 1065,
+          "rss_kib": 860364,
+          "store_bytes": 593502272,
+          "write_bytes": 8483180544
+        },
+        {
+          "elapsed_seconds": 1080,
+          "rss_kib": 864684,
+          "store_bytes": 599861658,
+          "write_bytes": 8611598336
+        },
+        {
+          "elapsed_seconds": 1095,
+          "rss_kib": 871600,
+          "store_bytes": 607933620,
+          "write_bytes": 8737550336
+        },
+        {
+          "elapsed_seconds": 1110,
+          "rss_kib": 834008,
+          "store_bytes": 613807503,
+          "write_bytes": 8858832896
+        },
+        {
+          "elapsed_seconds": 1125,
+          "rss_kib": 839336,
+          "store_bytes": 631887246,
+          "write_bytes": 8980717568
+        },
+        {
+          "elapsed_seconds": 1140,
+          "rss_kib": 833764,
+          "store_bytes": 646372219,
+          "write_bytes": 9106251776
+        },
+        {
+          "elapsed_seconds": 1155,
+          "rss_kib": 813168,
+          "store_bytes": 609006937,
+          "write_bytes": 9220743168
+        },
+        {
+          "elapsed_seconds": 1170,
+          "rss_kib": 803032,
+          "store_bytes": 611336469,
+          "write_bytes": 9313116160
+        },
+        {
+          "elapsed_seconds": 1185,
+          "rss_kib": 797528,
+          "store_bytes": 618987634,
+          "write_bytes": 9407901696
+        },
+        {
+          "elapsed_seconds": 1200,
+          "rss_kib": 762916,
+          "store_bytes": 627823408,
+          "write_bytes": 9516130304
+        },
+        {
+          "elapsed_seconds": 1215,
+          "rss_kib": 763012,
+          "store_bytes": 634746356,
+          "write_bytes": 9613795328
+        },
+        {
+          "elapsed_seconds": 1230,
+          "rss_kib": 744884,
+          "store_bytes": 620530131,
+          "write_bytes": 9710120960
+        },
+        {
+          "elapsed_seconds": 1245,
+          "rss_kib": 717604,
+          "store_bytes": 628730944,
+          "write_bytes": 9807048704
+        },
+        {
+          "elapsed_seconds": 1260,
+          "rss_kib": 702168,
+          "store_bytes": 627927093,
+          "write_bytes": 9909444608
+        },
+        {
+          "elapsed_seconds": 1275,
+          "rss_kib": 688564,
+          "store_bytes": 626070784,
+          "write_bytes": 9999126528
+        },
+        {
+          "elapsed_seconds": 1290,
+          "rss_kib": 662400,
+          "store_bytes": 634669067,
+          "write_bytes": 10084306944
+        },
+        {
+          "elapsed_seconds": 1305,
+          "rss_kib": 697716,
+          "store_bytes": 643371150,
+          "write_bytes": 10173661184
+        },
+        {
+          "elapsed_seconds": 1320,
+          "rss_kib": 769892,
+          "store_bytes": 662433960,
+          "write_bytes": 10263711744
+        },
+        {
+          "elapsed_seconds": 1335,
+          "rss_kib": 819336,
+          "store_bytes": 676881156,
+          "write_bytes": 10353287168
+        },
+        {
+          "elapsed_seconds": 1350,
+          "rss_kib": 904668,
+          "store_bytes": 686230140,
+          "write_bytes": 10450141184
+        },
+        {
+          "elapsed_seconds": 1365,
+          "rss_kib": 972800,
+          "store_bytes": 747006087,
+          "write_bytes": 10537246720
+        },
+        {
+          "elapsed_seconds": 1380,
+          "rss_kib": 993980,
+          "store_bytes": 738620772,
+          "write_bytes": 10658443264
+        },
+        {
+          "elapsed_seconds": 1395,
+          "rss_kib": 1004972,
+          "store_bytes": 741252786,
+          "write_bytes": 10761252864
+        },
+        {
+          "elapsed_seconds": 1410,
+          "rss_kib": 1013896,
+          "store_bytes": 778698404,
+          "write_bytes": 10861101056
+        },
+        {
+          "elapsed_seconds": 1425,
+          "rss_kib": 1011668,
+          "store_bytes": 757496040,
+          "write_bytes": 10974904320
+        },
+        {
+          "elapsed_seconds": 1440,
+          "rss_kib": 1048516,
+          "store_bytes": 752317627,
+          "write_bytes": 11095904256
+        },
+        {
+          "elapsed_seconds": 1455,
+          "rss_kib": 1017888,
+          "store_bytes": 797741973,
+          "write_bytes": 11206852608
+        },
+        {
+          "elapsed_seconds": 1470,
+          "rss_kib": 1006328,
+          "store_bytes": 772697623,
+          "write_bytes": 11313856512
+        },
+        {
+          "elapsed_seconds": 1485,
+          "rss_kib": 977684,
+          "store_bytes": 767721579,
+          "write_bytes": 11417997312
+        },
+        {
+          "elapsed_seconds": 1500,
+          "rss_kib": 985892,
+          "store_bytes": 816074535,
+          "write_bytes": 11528552448
+        },
+        {
+          "elapsed_seconds": 1515,
+          "rss_kib": 967696,
+          "store_bytes": 792865000,
+          "write_bytes": 11634397184
+        },
+        {
+          "elapsed_seconds": 1530,
+          "rss_kib": 949452,
+          "store_bytes": 781054433,
+          "write_bytes": 11731742720
+        },
+        {
+          "elapsed_seconds": 1545,
+          "rss_kib": 949756,
+          "store_bytes": 791501391,
+          "write_bytes": 11843792896
+        },
+        {
+          "elapsed_seconds": 1560,
+          "rss_kib": 958396,
+          "store_bytes": 829489971,
+          "write_bytes": 11941220352
+        },
+        {
+          "elapsed_seconds": 1575,
+          "rss_kib": 925104,
+          "store_bytes": 819788979,
+          "write_bytes": 12049702912
+        },
+        {
+          "elapsed_seconds": 1590,
+          "rss_kib": 928220,
+          "store_bytes": 809539070,
+          "write_bytes": 12162736128
+        },
+        {
+          "elapsed_seconds": 1605,
+          "rss_kib": 924992,
+          "store_bytes": 812783569,
+          "write_bytes": 12273061888
+        },
+        {
+          "elapsed_seconds": 1620,
+          "rss_kib": 993256,
+          "store_bytes": 872602383,
+          "write_bytes": 12373667840
+        },
+        {
+          "elapsed_seconds": 1635,
+          "rss_kib": 930460,
+          "store_bytes": 831205581,
+          "write_bytes": 12467085312
+        },
+        {
+          "elapsed_seconds": 1650,
+          "rss_kib": 913348,
+          "store_bytes": 832605405,
+          "write_bytes": 12592676864
+        },
+        {
+          "elapsed_seconds": 1665,
+          "rss_kib": 943420,
+          "store_bytes": 838064316,
+          "write_bytes": 12715577344
+        }
+      ],
+      "maintenance_count": 398,
+      "maintenance_ms": {
+        "max": 1738.79,
+        "p50": 440.932,
+        "p95": 1256.57,
+        "p99": 1643.35,
+        "total": 217422.59499999997
+      },
+      "retire_ms": {
+        "max": 1191.8,
+        "p50": 161.71,
+        "p95": 667.855,
+        "p99": 1022.17,
+        "total": 90305.09200000003
+      }
+    },
+    "peak_rss_kib": 1603724,
+    "realtime_commits_per_second": 15.330710992822988,
+    "reopen_ms": 5456.946707,
+    "replay": {
+      "alerts_applied": 12919,
+      "cancelled_polls": 0,
+      "changed_positions": 19080666,
+      "changed_trips": 26334407,
+      "changed_visits": 357457218,
+      "degraded_polls": 455,
+      "elapsed_seconds": 1672.7095732,
+      "empty_polls_applied": 1120,
+      "failed_polls": 79,
+      "last_realtime_commit_at": "2026-12-28T19:59:59.515606Z",
+      "measured_seconds": 1661.8276877,
+      "missing_static": 0,
+      "realtime_applied": 25477,
+      "rejected_polls": 0,
+      "retry_outcomes": {
+        "changed_outcome": 0,
+        "insufficient_context": 0,
+        "recovered": 0,
+        "still_failing": 0
+      },
+      "static_imports": 5
+    },
+    "replay_process_write_bytes": 12777238528,
+    "sources": {
+      "mta_bus": {
+        "commits": 8458,
+        "early": {
+          "anchors": 1969,
+          "at": "2026-12-25T20:00:14.727106067Z",
+          "first_ms": 585.421829,
+          "repeat_ms": 370.2053350000001,
+          "sample_run": "002a20a47b21ae6732032a314ee399097c3e406dc22a5956195707eaf18a1885",
+          "samples": 2,
+          "trips": 10011,
+          "visits": 309632
+        },
+        "ingest_ms": {
+          "p50": 68.72563299999999,
+          "p95": 114.798052,
+          "p99": 650.615988
+        },
+        "mid": {
+          "anchors": 225,
+          "at": "2026-12-27T07:59:55.994734109Z",
+          "first_ms": 184.728676,
+          "repeat_ms": 100.656334,
+          "sample_run": "037841dd620134ce8971ebdcb1b4988a313bf2b1ae8ae80a41803856e923050e",
+          "samples": 9,
+          "trips": 2848,
+          "visits": 96787
+        },
+        "recent": {
+          "anchors": 2375,
+          "at": "2026-12-28T19:59:45.992076809Z",
+          "first_ms": 97.477555,
+          "repeat_ms": 85.74752500000001,
+          "sample_run": "000da7335bc2b02930a0a652c084191aa2cd983bf66e4d85f440f0cb4be08968",
+          "samples": 7,
+          "trips": 4802,
+          "visits": 117669
+        }
+      },
+      "mta_subway": {
+        "commits": 8504,
+        "early": {
+          "anchors": 452,
+          "at": "2026-12-25T20:00:27.68645664Z",
+          "first_ms": 125.18674799999998,
+          "repeat_ms": 66.78121200000001,
+          "sample_run": "004a04de8f4c521a08f08db33dd6e929a9589cf33f5aa478191c64c4a8de0a97",
+          "samples": 10,
+          "trips": 1552,
+          "visits": 43644
+        },
+        "ingest_ms": {
+          "p50": 28.304585,
+          "p95": 49.187289,
+          "p99": 181.778907
+        },
+        "mid": {
+          "anchors": 202,
+          "at": "2026-12-27T08:00:11.204431566Z",
+          "first_ms": 52.085279,
+          "repeat_ms": 28.070743,
+          "sample_run": "00b7fe3fa801451d7604936d97fc7bdfba51315ede6277971b765d796d72b555",
+          "samples": 6,
+          "trips": 695,
+          "visits": 20169
+        },
+        "recent": {
+          "anchors": 644,
+          "at": "2026-12-28T19:59:58.539861327Z",
+          "first_ms": 16.554101000000003,
+          "repeat_ms": 15.146788,
+          "sample_run": "00684d0c3ace59f6492d7399882c41fcbc63650859e775e1ecc072ce2545a79b",
+          "samples": 10,
+          "trips": 792,
+          "visits": 24510
+        }
+      },
+      "njt_bus": {
+        "commits": 8515,
+        "early": {
+          "anchors": 527,
+          "at": "2026-12-25T20:00:04.254345519Z",
+          "first_ms": 173.531501,
+          "repeat_ms": 120.930138,
+          "sample_run": "005dbe5f3953bf8004a441e41d586cd4f29bdf4bd2c01849ded38d9ca3f4f19e",
+          "samples": 10,
+          "trips": 2184,
+          "visits": 123811
+        },
+        "ingest_ms": {
+          "p50": 29.870431999999997,
+          "p95": 65.405932,
+          "p99": 241.525497
+        },
+        "mid": {
+          "anchors": 38,
+          "at": "2026-12-27T07:58:22.57078228Z",
+          "first_ms": 44.944011,
+          "repeat_ms": 23.103757,
+          "sample_run": "02e486c25d628d15aaad514f260eaadc28a683650d64895b7c003609e1253b4a",
+          "samples": 10,
+          "trips": 476,
+          "visits": 30003
+        },
+        "recent": {
+          "anchors": 1057,
+          "at": "2026-12-28T19:59:59.51560681Z",
+          "first_ms": 34.705026,
+          "repeat_ms": 29.878121,
+          "sample_run": "001d1988e77d1da52eff06d76244b2b3c6cb33ab1c795b2129fb2fd4b053ea60",
+          "samples": 10,
+          "trips": 1206,
+          "visits": 55926
+        }
+      }
+    },
+    "steady_rss_kib": 912648,
+    "store_bytes": 868632110,
+    "store_bytes_by_path": {
+      ".storage.lock": 0,
+      "alerts/mta_bus": 2437556,
+      "alerts/mta_subway": 652820,
+      "alerts/njt_bus": 319448,
+      "network/blobs": 18078067,
+      "network/current.trst": 120,
+      "network/publications": 1526,
+      "network/shapes": 15698065,
+      "operations/mta_bus/archive": 634,
+      "operations/mta_bus/blocks": 514074189,
+      "operations/mta_bus/checkpoint": 1037613,
+      "operations/mta_bus/journal": 40698851,
+      "operations/mta_subway/archive": 638,
+      "operations/mta_subway/blocks": 126551167,
+      "operations/mta_subway/checkpoint": 226516,
+      "operations/mta_subway/journal": 4002472,
+      "operations/njt_bus/archive": 641,
+      "operations/njt_bus/blocks": 134182049,
+      "operations/njt_bus/checkpoint": 278692,
+      "operations/njt_bus/journal": 10391046,
+      "trajectory": 0
+    },
+    "to": "2026-12-28T20:00:00Z",
+    "warmup_from": "2026-12-25T19:45:00Z",
+    "workload": "recording",
+    "write_amplification": 14.709608798597142
+  }
+}

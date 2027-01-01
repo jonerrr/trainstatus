@@ -1,6 +1,6 @@
 import '../app.css';
 
-import type { CatalogRoute } from '#lib/client/index.js';
+import type { DecodedRoute } from '#lib/data/decode.js';
 import { fixtureTransitData } from '#lib/test/transit-fixture.js';
 import TransitProvider from '#lib/test/TransitProvider.svelte';
 
@@ -11,13 +11,13 @@ import FeatureSummary from './FeatureSummary.svelte';
 
 for (const label of ['Q114-LTD', 'SIM34', '123X']) {
 	test(`route badge ${label} fits its text in a narrow feature card`, async () => {
-		const route: CatalogRoute = {
+		const route: DecodedRoute = {
 			id: label,
+			source: 'njt_bus',
 			short_name: label,
 			long_name: 'A long bus route destination',
 			color: '#006699',
-			text_color: '#ffffff',
-			data: { source: 'njt_bus' }
+			text_color: '#ffffff'
 		};
 		const view = await render(TransitProvider, {
 			props: {

@@ -97,39 +97,46 @@ for (const source of ['mta_subway', 'mta_bus', 'njt_bus'] satisfies Source[]) {
 			await userEvent.click(document.querySelector('#stop_points')!);
 			expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(11);
 		});
-
-		test(`${source} direction ${direction}: loop visits render as separate axis rows`, async () => {
-			setFixture(source, direction, [
-				['a', 'b', 'a', 'c'],
-				['a', 'c', 'b']
-			]);
-			await renderChart();
-			if (source !== 'mta_subway') {
-				await userEvent.click(document.querySelector('[aria-label="Add routes"]')!);
-				await userEvent.click(document.querySelector('[role="option"]')!);
-			}
-			if (direction === 1) await userEvent.click(document.querySelector('#southbound')!);
-			await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(2);
-			await expectChartSize();
-			for (const path of document.querySelectorAll('.path-line')) {
-				const points = [...path.getAttribute('d')!.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)].map(
-					(m) => [Number(m[1]), Number(m[2])]
-				);
-				for (let i = 1; i < points.length; i++) {
-					expect(points[i][0]).toBeGreaterThan(points[i - 1][0]);
-					expect(points[i][1]).toBeGreaterThan(points[i - 1][1]);
-				}
-			}
-			expect(
-				[...document.querySelectorAll('.stop-name')].some((label) =>
-					label.textContent?.includes('(2)')
-				)
-			).toBe(true);
-			await userEvent.click(document.querySelector('#stop_points')!);
-			expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(7);
-		});
 	}
 }
+
+test('loop visits render as separate axis rows', async () => {
+	setFixture('mta_subway', 0, [
+		['a', 'b', 'a', 'c'],
+		['a', 'c', 'b']
+	]);
+	await renderChart();
+	await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(2);
+	await expectChartSize();
+	for (const path of document.querySelectorAll('.path-line')) {
+		const points = [...path.getAttribute('d')!.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)].map((m) => [
+			Number(m[1]),
+			Number(m[2])
+		]);
+		for (let i = 1; i < points.length; i++) {
+			expect(points[i][0]).toBeGreaterThan(points[i - 1][0]);
+			expect(points[i][1]).toBeGreaterThan(points[i - 1][1]);
+		}
+	}
+	expect(
+		[...document.querySelectorAll('.stop-name')].some((label) => label.textContent?.includes('(2)'))
+	).toBe(true);
+	await userEvent.click(document.querySelector('#stop_points')!);
+	expect(document.querySelectorAll('.layercake-layout-svg circle').length).toBe(7);
+});
+
+test('Enter with no matching route leaves the search usable', async () => {
+	setFixture('mta_bus', 0);
+	await renderChart();
+	await userEvent.click(document.querySelector('[aria-label="Add routes"]')!);
+	const search = document.querySelector<HTMLInputElement>('input[placeholder="Search routes..."]')!;
+	await userEvent.fill(search, 'no matching route');
+	await userEvent.keyboard('{Enter}');
+	expect(document.body.textContent).toContain('No routes found');
+	await userEvent.fill(search, '4');
+	await userEvent.keyboard('{Enter}');
+	await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(3);
+});
 
 test('multiple sources keep colliding trip/stop/route IDs separate and use their own route colors', async () => {
 	const sources: Source[] = ['mta_subway', 'mta_bus', 'njt_bus'];
@@ -184,10 +191,14 @@ test('only intersecting trips are rendered and focusable, including segments cro
 		times.map(() => ['a', 'b'])
 	);
 	const calls = built.service.routes['4'].calls;
-	calls.arrival = calls.trip.map(
-		(trip, i) => chartNow / 1000 + times[trip][calls.sequence[i]] * 3600
-	);
-	calls.departure = [...calls.arrival];
+	calls.arrival = [];
+	for (let trip = 0; trip < times.length; trip++) {
+		const start = calls.call_offsets[trip];
+		const end = calls.call_offsets[trip + 1];
+		for (let i = start; i < end; i++) {
+			calls.arrival[i] = chartNow / 1000 + times[trip][calls.sequence[i]] * 3600;
+		}
+	}
 	await renderChart();
 	await expect.poll(() => document.querySelectorAll('.path-line').length).toBe(5);
 	expect(
@@ -201,8 +212,14 @@ test('fully off-domain trips show the empty state without keyboard targets', asy
 		['a', 'b']
 	]);
 	const calls = built.service.routes['4'].calls;
-	calls.arrival = calls.trip.map((trip) => chartNow / 1000 + (trip ? 5 : -5) * 3600);
-	calls.departure = [...calls.arrival];
+	calls.arrival = [];
+	for (let trip = 0; trip < 2; trip++) {
+		const start = calls.call_offsets[trip];
+		const end = calls.call_offsets[trip + 1];
+		for (let i = start; i < end; i++) {
+			calls.arrival[i] = chartNow / 1000 + (trip ? 5 : -5) * 3600;
+		}
+	}
 	await renderChart();
 	await expect.poll(() => document.body.textContent).toContain('No data available');
 	expect(document.querySelectorAll('.path-hitarea').length).toBe(0);
@@ -213,7 +230,6 @@ test('ticks label the domain starting day and the next day at midnight', async (
 	clock.ms = new Date(2026, 9, 6, 0, 30).getTime();
 	const calls = built.service.routes['4'].calls;
 	calls.arrival = calls.sequence.map((sequence) => clock.ms / 1000 + (sequence - 1) * 3600);
-	calls.departure = [...calls.arrival];
 	await renderChart();
 	await expect.poll(() => document.querySelector('.x-axis tspan')?.textContent).toBe('2026-10-06');
 	const boundary = document.querySelector('.x-axis tspan')!;

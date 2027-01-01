@@ -1,4 +1,7 @@
-use super::types::TrajectoryConfig;
+use super::{
+    interpolation::{evaluate_motion, hermite, validate_motion},
+    types::TrajectoryConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuityDiscardReason {
@@ -112,7 +115,6 @@ pub fn reconcile(
     config: &TrajectoryConfig,
     now: f64,
 ) -> (Vec<super::types::MotionInterval>, ContinuityStats) {
-    use super::interpolation::{evaluate_motion, hermite, validate_motion};
     let mut stats = ContinuityStats::default();
     let old = evaluate_motion(&previous.motion, now);
     let new = evaluate_motion(&motion, now);
@@ -133,16 +135,30 @@ pub fn reconcile(
     // A short synthetic prefix supplies the required zero-speed first boundary
     // without accumulating an unbounded history of previous motion intervals.
     let s0 = (old.s_m - old.v_mps * 0.5).max(0.0);
-    let (prefix_duration, prefix_v1) = if old.v_mps > 1e-9 && old.s_m > s0 {
-        (2.0 * (old.s_m - s0) / old.v_mps, old.v_mps)
+    let raw_prefix = if old.v_mps > 1e-9 && old.s_m > s0 {
+        2.0 * (old.s_m - s0) / old.v_mps
     } else {
-        (1.0, 0.0)
+        0.0
     };
-    let prefix = hermite(now - prefix_duration, now, s0, old.s_m, 0.0, prefix_v1);
+    let (prefix_duration, prefix_s0, prefix_v1) = if raw_prefix >= 1e-3 && now - raw_prefix < now {
+        (raw_prefix, s0, old.v_mps)
+    } else {
+        (1.0, old.s_m, 0.0)
+    };
+    let prefix = hermite(
+        now - prefix_duration,
+        now,
+        prefix_s0,
+        old.s_m,
+        0.0,
+        prefix_v1,
+    );
+    let mut saw_future = false;
     for (index, interval) in motion.iter().enumerate() {
         if interval.t1 <= now {
             continue;
         }
+        saw_future = true;
         if new.s_m > old.s_m + 1e-3 {
             let rejoin_time = now + super::gps::CORRECTION_BUDGET_S;
             if interval.t0 <= rejoin_time && rejoin_time < interval.t1 {
@@ -235,6 +251,13 @@ pub fn reconcile(
             }
         }
     }
+    // If every interval in the new plan has already ended and it sits ahead of
+    // our old position, do not freeze permanently behind a completed trajectory.
+    if !saw_future && new.s_m > old.s_m {
+        stats.prev_state_discarded = true;
+        stats.discard_reason = Some(ContinuityDiscardReason::StalePrevState);
+        return (motion, stats);
+    }
     // Delayed predictions cannot pull a moving train backwards. Brake to a hold
     // along the compatible path, and try the predictions again next revision.
     let shape_end = previous
@@ -245,13 +268,18 @@ pub fn reconcile(
         .unwrap_or(old.s_m)
         .max(old.s_m);
     let max_stop = old.s_m + prefix_v1 * prefix_v1.max(1.0) / 2.0;
-    let stop = max_stop.min(shape_end);
-    let duration = if prefix_v1 > 1e-9 && stop > old.s_m {
-        (2.0 * (stop - old.s_m) / prefix_v1).max(1e-3)
+    let mut stop = max_stop.min(shape_end);
+    let raw_duration = if prefix_v1 > 1e-9 && stop > old.s_m {
+        2.0 * (stop - old.s_m) / prefix_v1
     } else {
-        1.0
+        0.0
     };
-    let braking_v0 = if stop > old.s_m { prefix_v1 } else { 0.0 };
+    let (duration, braking_v0) = if raw_duration >= 1e-3 {
+        (raw_duration, prefix_v1)
+    } else {
+        stop = old.s_m;
+        (1.0, 0.0)
+    };
     let prefix = if braking_v0 == 0.0 {
         hermite(now - 1.0, now, old.s_m, old.s_m, 0.0, 0.0)
     } else {

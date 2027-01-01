@@ -1,13 +1,13 @@
-use super::store::Alerts;
 use super::types::{
-    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertSection,
-    AlertTranslation, MtaAlert, MtaAlertData,
+    ActivePeriod, AffectedEntity, AlertCollection, AlertDetails, AlertFormat, AlertId,
+    AlertSection, AlertTranslation, MtaAlert, MtaAlertData,
 };
 use crate::feed::{Alert, FeedMessage};
+use crate::integrations::provider::Inputs;
 use crate::source::Source;
-use async_trait::async_trait;
-use chrono::DateTime;
-use tracing::{info, instrument, warn};
+use crate::utils::clock::Clock;
+use jiff::Timestamp;
+use tracing::{info, warn};
 
 /// MTA uses a language suffix to distinguish HTML from plain translations.
 pub fn mta_translations(alert: &Alert) -> Vec<AlertTranslation> {
@@ -35,19 +35,30 @@ pub fn mta_translations(alert: &Alert) -> Vec<AlertTranslation> {
     translations
 }
 
+fn timestamp_from_gtfs(raw: u64) -> Option<Timestamp> {
+    i64::try_from(raw)
+        .ok()
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+}
+
 pub fn active_periods(alert: &Alert) -> Vec<ActivePeriod> {
     alert
         .active_period
         .iter()
         .filter_map(|period| {
-            let start = DateTime::from_timestamp(period.start? as i64, 0)?;
-            let end = period
-                .end
-                .and_then(|end| DateTime::from_timestamp(end as i64, 0));
-            Some(ActivePeriod {
-                start_time: start,
-                end_time: end,
-            })
+            let start = period.start.and_then(timestamp_from_gtfs);
+            let end = period.end.and_then(timestamp_from_gtfs);
+            if period.start.is_some() && start.is_none() || period.end.is_some() && end.is_none() {
+                return None;
+            }
+            match (start, end) {
+                (None, None) => None,
+                (Some(start), Some(end)) if end <= start => None,
+                (start_time, end_time) => Some(ActivePeriod {
+                    start_time,
+                    end_time,
+                }),
+            }
         })
         .collect()
 }
@@ -57,22 +68,28 @@ pub fn mta_alert<T: GtfsAlertSource>(
     adapter: &T,
     entity_id: String,
     alert: Alert,
+    at: Timestamp,
 ) -> Option<MtaAlert> {
     let mercury = alert.mercury_alert.as_ref()?;
-    let created_at = DateTime::from_timestamp(mercury.created_at as i64, 0)?;
-    let updated_at = DateTime::from_timestamp(mercury.updated_at as i64, 0)?;
+    let created_at = i64::try_from(mercury.created_at)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())?;
+    let updated_at = i64::try_from(mercury.updated_at)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())?;
     Some(MtaAlert {
         data: MtaAlertData {
-            display_before_active: mercury.display_before_active.unwrap_or(0) as i32,
+            display_before_active: i32::try_from(mercury.display_before_active.unwrap_or(0))
+                .unwrap_or(i32::MAX),
             alert_type: mercury.alert_type.clone(),
             clone_id: mercury.clone_id.clone(),
         },
         details: AlertDetails {
-            id: uuid::Uuid::now_v7(),
+            id: AlertId::new(adapter.source(), &entity_id, Some(created_at)),
             original_id: entity_id,
-            created_at,
+            created_at: Some(created_at),
             updated_at,
-            recorded_at: chrono::Utc::now(),
+            recorded_at: at,
             translations: mta_translations(&alert),
             active_periods: active_periods(&alert),
             entities: alert
@@ -104,19 +121,21 @@ pub fn mta_alert<T: GtfsAlertSource>(
 #[path = "tests/gtfs.rs"]
 mod tests;
 
-#[async_trait]
 pub trait GtfsAlertSource: Send + Sync {
     type Alert: Send;
     fn source(&self) -> Source;
     fn collection(&self, alerts: Vec<Self::Alert>) -> AlertCollection;
 
     /// Fetch and decode all GTFS-RT alert feeds for this source.
-    async fn fetch_feeds(&self) -> anyhow::Result<Vec<FeedMessage>>;
+    fn fetch_feeds(
+        &self,
+        inputs: Inputs<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<FeedMessage>>> + Send;
 
     /// Process a GTFS-RT alert into our internal Alert representation.
     /// Returns None if the alert should be skipped (e.g., missing mercury extension).
     /// The entity_id is the original entity ID from the feed.
-    fn process_alert(&self, entity_id: String, alert: Alert) -> Option<Self::Alert>;
+    fn process_alert(&self, entity_id: String, alert: Alert, at: Timestamp) -> Option<Self::Alert>;
 
     /// Parse route_id for this source (e.g., convert "SS" to "SI" for subway)
     fn parse_route_id(&self, route_id: String) -> Option<String> {
@@ -129,15 +148,18 @@ pub trait GtfsAlertSource: Send + Sync {
     }
 }
 
-/// The main pipeline: Fetch -> Process -> Save
-#[instrument(level = "debug", skip(adapter, alerts), fields(trainstatus.source = adapter.source().as_str()))]
-pub async fn run_pipeline<T: GtfsAlertSource>(adapter: &T, alerts: &Alerts) -> anyhow::Result<()> {
-    let feeds = adapter.fetch_feeds().await?;
+pub async fn collect<T: GtfsAlertSource>(
+    adapter: &T,
+    inputs: Inputs<'_>,
+    clock: &Clock,
+) -> anyhow::Result<Option<AlertCollection>> {
+    let feeds = adapter.fetch_feeds(inputs).await?;
     if feeds.is_empty() {
         warn!("No alert feeds fetched");
-        return Ok(());
+        return Ok(None);
     }
 
+    let at = clock.now();
     let mut processed = Vec::new();
 
     for feed in feeds {
@@ -147,7 +169,7 @@ pub async fn run_pipeline<T: GtfsAlertSource>(adapter: &T, alerts: &Alerts) -> a
             };
 
             // Process the alert using the adapter
-            let Some(parsed_alert) = adapter.process_alert(entity.id, alert) else {
+            let Some(parsed_alert) = adapter.process_alert(entity.id, alert, at) else {
                 continue;
             };
 
@@ -156,5 +178,5 @@ pub async fn run_pipeline<T: GtfsAlertSource>(adapter: &T, alerts: &Alerts) -> a
     }
 
     info!(count = processed.len(), "Processed alerts");
-    alerts.save_all(adapter.collection(processed)).await
+    Ok(Some(adapter.collection(processed)))
 }

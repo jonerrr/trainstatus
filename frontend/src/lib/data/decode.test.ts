@@ -5,17 +5,31 @@ import { expect, test } from 'vitest';
 import { callsAtStop, decodeRoute, decodeService, upcomingCalls } from './decode.js';
 
 const route: RouteService = {
+	partition_dates: ['2026-10-05'],
 	trips: [
-		{ id: 't1', vehicle_id: 'v1', direction: 0, data: { source: 'mta_bus' }, status: null },
-		{ id: 't2', vehicle_id: 'v2', direction: 1, data: { source: 'mta_bus' }, status: null }
+		{
+			id: 't1',
+			partition_date: 0,
+			vehicle_id: 'v1',
+			direction: 0,
+			status: null
+		},
+		{
+			id: 't2',
+			partition_date: 0,
+			vehicle_id: 'v2',
+			direction: 1,
+			status: null
+		}
 	],
 	stops: ['loop', 'mid'],
 	calls: {
-		trip: [0, 0, 0, 1],
+		call_offsets: [0, 3, 4],
+		base_time: 50,
 		stop: [0, 1, 0, 0],
 		sequence: [1, 2, 3, 1],
-		arrival: [100, 200, 300, 50],
-		departure: [110, 210, 310, 60]
+		arrival: [50, 150, 250, 0],
+		dwell: [10, 10, 10, 10]
 	}
 };
 
@@ -39,7 +53,14 @@ test('merges routes at a stop in arrival order', () => {
 	const b = decodeRoute('mta_bus', 'B', {
 		...route,
 		trips: [{ ...route.trips[0], id: 'b1' }],
-		calls: { trip: [0], stop: [0], sequence: [1], arrival: [75], departure: [80] }
+		calls: {
+			call_offsets: [0, 1],
+			base_time: 75,
+			stop: [0],
+			sequence: [1],
+			arrival: [0],
+			dwell: [5]
+		}
 	});
 	expect(callsAtStop([a, b], 'loop').map((call) => call.tripId)).toEqual(['t2', 'b1', 't1', 't1']);
 });
@@ -51,7 +72,7 @@ test('drops passed calls but retains future predictions and departures', () => {
 	expect(upcomingCalls([], 400_000)).toEqual([]);
 });
 
-test('rejects unequal columns and out-of-range indexes', () => {
+test('rejects unequal columns and invalid call_offsets or stop indexes', () => {
 	expect(() =>
 		decodeRoute('mta_bus', 'A', { ...route, calls: { ...route.calls, arrival: [1] } })
 	).toThrow(/differ in length/);
@@ -59,8 +80,36 @@ test('rejects unequal columns and out-of-range indexes', () => {
 		decodeRoute('mta_bus', 'A', { ...route, calls: { ...route.calls, stop: [0, 1, 0, 2] } })
 	).toThrow(/stop index 2/);
 	expect(() =>
-		decodeRoute('mta_bus', 'A', { ...route, calls: { ...route.calls, trip: [0, 0, 0, 2] } })
-	).toThrow(/trip index 2/);
+		decodeRoute('mta_bus', 'A', { ...route, calls: { ...route.calls, call_offsets: [0, 3] } })
+	).toThrow(/mismatch trips/);
+	expect(() =>
+		decodeRoute('mta_bus', 'A', { ...route, calls: { ...route.calls, call_offsets: [0, 4, 3] } })
+	).toThrow(/are invalid/);
+});
+
+test('decodes optional dwell and validates partition_date dictionary indexes', () => {
+	const withoutDwell = decodeRoute('mta_bus', 'A', {
+		...route,
+		calls: {
+			call_offsets: [0, 3, 4],
+			base_time: 100,
+			stop: [0, 1, 0, 0],
+			sequence: [1, 2, 3, 1],
+			arrival: [0, 100, 200, 10]
+		}
+	});
+	const first = withoutDwell.callsByTrip.get('t1')![0];
+	expect(first.arrival).toBe(100_000);
+	expect(first.departure).toBe(100_000);
+	expect(withoutDwell.trips.get('t1')?.partitionDate).toBe('2026-10-05');
+	expect(withoutDwell.trips.get('t1')?.source).toBe('mta_bus');
+
+	expect(() =>
+		decodeRoute('mta_bus', 'A', {
+			...route,
+			trips: [{ ...route.trips[0], partition_date: 1 }, route.trips[1]]
+		})
+	).toThrow(/partition_date index 1/);
 });
 
 test('fetching an old committed snapshot does not renew source freshness', () => {
@@ -75,14 +124,11 @@ test('fetching an old committed snapshot does not renew source freshness', () =>
 	expect(historical.sourceUpdatedAt).toBeNull();
 });
 
-test('platform assignments stay attached to individual visits and validate column length', () => {
+test('platform assignments resolve through the route dictionary and validate length and indexes', () => {
 	const subway: RouteService = {
 		...route,
-		trips: route.trips.map((trip) => ({
-			...trip,
-			data: { source: 'mta_subway', consist_cars: [] }
-		})),
-		calls: { ...route.calls, platform_edges: [['north'], [], ['south'], ['island', 'express']] }
+		platform_edges: ['north', 'south', 'island', 'express'],
+		calls: { ...route.calls, platform_edges: [[0], [], [1], [2, 3]] }
 	};
 	const decoded = decodeRoute('mta_subway', 'A', subway);
 	expect(decoded.callsByTrip.get('t1')?.map((call) => call.platformEdges)).toEqual([
@@ -94,4 +140,10 @@ test('platform assignments stay attached to individual visits and validate colum
 	expect(() =>
 		decodeRoute('mta_subway', 'A', { ...subway, calls: { ...subway.calls, platform_edges: [[]] } })
 	).toThrow(/differ in length/);
+	expect(() =>
+		decodeRoute('mta_subway', 'A', {
+			...subway,
+			calls: { ...subway.calls, platform_edges: [[0], [], [1], [9]] }
+		})
+	).toThrow(/platform_edge index 9/);
 });
