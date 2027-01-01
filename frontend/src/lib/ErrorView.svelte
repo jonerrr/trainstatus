@@ -37,16 +37,23 @@
 				<button
 					class="rounded-none bg-accent px-4 py-2 font-medium text-accent-fg hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50"
 					disabled={retrying}
-					onclick={retry}>{retrying ? 'Trying again…' : 'Try again'}</button
+					onclick={retry}
 				>
+					{retrying ? 'Trying again…' : 'Try again'}
+				</button>
 			{/if}
-			<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- Reload the exact current URL, which already includes the base path. -->
-			<a class="text-accent underline underline-offset-4" href={page.url.href} data-sveltekit-reload
-				>Reload page</a
+			<!-- eslint-disable svelte/no-navigation-without-resolve -- Reload the exact current URL, which already includes the base path. -->
+			<a
+				class="text-accent underline underline-offset-4"
+				href={page.url.href}
+				data-sveltekit-reload
 			>
-			<a class="text-accent underline underline-offset-4" href={resolve('/')} data-sveltekit-reload
-				>Go home</a
-			>
+				Reload page
+			</a>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			<a class="text-accent underline underline-offset-4" href={resolve('/')} data-sveltekit-reload>
+				Go home
+			</a>
 		</div>
 	</div>
 </section>

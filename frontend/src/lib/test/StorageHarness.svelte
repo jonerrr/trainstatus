@@ -8,5 +8,7 @@
 <button
 	onclick={() => {
 		value.current = 'changed';
-	}}>Change preference</button
+	}}
 >
+	Change preference
+</button>

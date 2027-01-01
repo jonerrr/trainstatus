@@ -96,8 +96,9 @@
 			{#if vehicle?.vehicleLabel}
 				<span
 					class="col-start-3 row-start-1 flex min-h-7 shrink-0 items-center self-center text-xs leading-4 text-muted tabular-nums"
-					>{vehicle.vehicleLabel}</span
 				>
+					{vehicle.vehicleLabel}
+				</span>
 			{/if}
 			<div class="col-start-2 row-start-1 flex min-h-7 min-w-0 items-center self-center text-left">
 				<div class="text-sm leading-4 font-semibold wrap-anywhere text-primary">
@@ -137,14 +138,16 @@
 			{#if selectedCall && selectedStop}
 				<div class="preview-panel" aria-label="Selected stop preview" role="region">
 					<div class="preview-title">
-						<span>{selectedStop.name}</span><span class="preview-actions"
-							>{#if selectedCall !== calls[0]}<button
+						<span>{selectedStop.name}</span><span class="preview-actions">
+							{#if selectedCall !== calls[0]}<button
 									type="button"
 									onclick={() => (selectedKey = null)}
 									aria-label="Reset to next stop"
-									title="Reset to next stop"><RotateCcw size={14} /></button
-								>{/if}{@render arrival_time(selectedCall)}</span
-						>
+									title="Reset to next stop"
+								>
+									<RotateCcw size={14} />
+								</button>{/if}{@render arrival_time(selectedCall)}
+						</span>
 					</div>
 					{#key visitKey(selectedCall)}
 						<Transfers
@@ -181,19 +184,20 @@
 								aria-pressed={selectedCall === call}
 								title={`Preview exits and transfers at ${stop.name}`}
 								onclick={() => (selectedKey = visitKey(call))}
-								><span class="track" aria-hidden="true"
-									><span class="dot relative size-3.5 rounded-none border-3 border-muted bg-canvas"
-									></span></span
-								></button
 							>
+								<span class="track" aria-hidden="true">
+									<span class="dot relative size-3.5 rounded-none border-3 border-muted bg-canvas"
+									></span>
+								</span>
+							</button>
 							<button
 								type="button"
 								class="open-stop"
 								aria-label={`Open ${stop.name} stop modal`}
 								onclick={() => openModal({ type: 'stop', source, id: stop.id })}
-								><span>{stop.name}</span><span class="time">{@render arrival_time(call)}</span
-								></button
 							>
+								<span>{stop.name}</span><span class="time">{@render arrival_time(call)}</span>
+							</button>
 						</div>
 					{/if}
 				{:else}<p class="p-2 text-center text-muted">No predictions to show</p>{/each}

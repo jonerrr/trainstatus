@@ -114,10 +114,14 @@
 <button
 	onclick={() => {
 		enabled = !enabled;
-	}}>Toggle vehicles</button
+	}}
 >
+	Toggle vehicles
+</button>
 <button
 	onclick={() => {
 		chooser = true;
-	}}>Choose features</button
+	}}
 >
+	Choose features
+</button>

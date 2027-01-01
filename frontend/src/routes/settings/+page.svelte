@@ -118,8 +118,9 @@
 						type="submit"
 						disabled={!selectedTime || !timeDirty || applyingTime}
 						class="rounded-none bg-accent px-4 py-2 text-accent-fg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent enabled:hover:bg-accent-hover disabled:opacity-50"
-						>{applyingTime ? 'Applying…' : appliedTime && !timeDirty ? 'Applied' : 'Apply'}</button
 					>
+						{applyingTime ? 'Applying…' : appliedTime && !timeDirty ? 'Applied' : 'Apply'}
+					</button>
 					{#if currentTime.value !== undefined}
 						<button
 							type="button"

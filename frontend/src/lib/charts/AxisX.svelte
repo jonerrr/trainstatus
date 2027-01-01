@@ -22,9 +22,9 @@
 
 {#if currentTimeLine}
 	<g transform="translate({cake.xScale(currentTime.ms)}, 0)">
-		<text y={-6} text-anchor="middle" fill="#e5e5e5" font-size="12px"
-			>{formatTime(new Date(currentTime.ms))}</text
-		>
+		<text y={-6} text-anchor="middle" fill="#e5e5e5" font-size="12px">
+			{formatTime(new Date(currentTime.ms))}
+		</text>
 		<line y1={0} y2={cake.height} stroke="#e5e5e5" />
 	</g>
 {/if}

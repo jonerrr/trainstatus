@@ -87,18 +87,18 @@
 					role="img"
 				>
 					{#each Array.from({ length: carCount }, (_, i) => carCount - i) as number (number)}
-						{const i = carCount - number}
-						{const car = cars[number - 1]}
+						{const i = $derived(carCount - number)}
+						{const car = $derived(cars[number - 1])}
 						<g
 							transform={`translate(${6 + i * 54}, 0)`}
 							data-train-car={number}
 							data-highlighted={!!guidance?.exits.some((exit) => exit.car === number)}
 						>
-							<title
-								>{car
+							<title>
+								{car
 									? `Car ${number} · #${car.number}${car.type ? ` · ${car.type}` : ''}`
-									: `Car ${number} from the front`}</title
-							>
+									: `Car ${number} from the front`}
+							</title>
 							<path
 								class="body"
 								d={number === 1

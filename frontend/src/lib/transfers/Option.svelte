@@ -53,17 +53,19 @@
 
 <button type="button" class="option" aria-label={label} onclick={open}>
 	<span class="badge"><Icon route={departure.route} link={false} width={24} height={24} /></span>
-	<span class="copy"
-		><span class="destination"
-			>{#if showSource}{sourceConfig[departure.route.source].name} ·
-			{/if}{destination}</span
-		>
-		{#if showStop || showDistance}<span class="place"
-				>{#if showStop}<span class="stop-name">{boarding.stop.name}</span>{/if}{#if showDistance}
+	<span class="copy">
+		<span class="destination">
+			{#if showSource}{sourceConfig[departure.route.source].name} ·
+			{/if}{destination}
+		</span>
+		{#if showStop || showDistance}<span class="place">
+				{#if showStop}<span class="stop-name">{boarding.stop.name}</span>{/if}{#if showDistance}
 					{#if showStop}<span class="separator" aria-hidden="true">·</span>{/if}<span
-						class="distance">{distance}</span
-					>{/if}</span
-			>{/if}
+						class="distance"
+					>
+						{distance}
+					</span>{/if}
+			</span>{/if}
 	</span>
 	<span class="metric">
 		<span class="time">{time}</span>

@@ -58,17 +58,19 @@
 	{#if arrivals.state === 'loading' || (arrivals.state === 'ready' && arrivals.value.pending.includes(routeId))}
 		<span
 			class="inline-block w-8 animate-pulse rounded-none bg-surface-2 px-1.5 py-0.5 text-sm leading-5"
-			>&nbsp;</span
 		>
+			&nbsp;
+		</span>
 		<span
 			class="inline-block w-10 animate-pulse rounded-none bg-surface-2 px-1.5 py-0.5 text-sm leading-5"
-			>&nbsp;</span
 		>
+			&nbsp;
+		</span>
 	{:else}
 		{#each times.slice(0, 2) as call (`${call.tripId}:${call.sequence}`)}
-			<span class="rounded-none bg-surface-2/70 px-1.5 py-0.5 text-sm font-medium"
-				>{call.eta.toFixed(0)}m</span
-			>
+			<span class="rounded-none bg-surface-2/70 px-1.5 py-0.5 text-sm font-medium">
+				{call.eta.toFixed(0)}m
+			</span>
 		{:else}
 			<span class="text-muted">—</span>
 		{/each}
@@ -132,7 +134,7 @@
 					predictions.arrivals.filter((call) => call.routeId === routeStop.route_id)
 				)}
 				{const next = $derived(calls[0])}
-				{const labelCount = Math.max(1, routeStop.directions?.length ?? 0)}
+				{const labelCount = $derived(Math.max(1, routeStop.directions?.length ?? 0))}
 				{const times = $derived(
 					calls.filter((call) => call.trip.direction === next?.trip.direction)
 				)}

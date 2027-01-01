@@ -197,8 +197,10 @@
 				]}
 				onclick={() => {
 					selectedDirection.current = { ...selectedDirection.current, [source]: tab.direction };
-				}}>{tab.name}</button
+				}}
 			>
+				{tab.name}
+			</button>
 		{/each}
 	</div>
 {/if}

@@ -99,11 +99,13 @@
 				aria-pressed={active}
 				title="Preview platform guidance"
 				onclick={() => (selectedKey = active ? null : key(departure))}
-				><span
+			>
+				<span
 					class="car-box relative z-1 inline-flex h-4.25 max-w-9.5 min-w-5 items-center justify-center rounded-none border-[1.5px] border-muted bg-surface-1 px-0.75 text-[10px] leading-none font-bold tracking-[-0.03em] whitespace-nowrap text-secondary tabular-nums"
-					>{exitCars.slice(0, 3).join('·')}</span
-				></button
-			>{/if}
+				>
+					{exitCars.slice(0, 3).join('·')}
+				</span>
+			</button>{/if}
 		<Option
 			{departure}
 			{timeFormat}

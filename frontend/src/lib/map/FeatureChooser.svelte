@@ -76,8 +76,10 @@
 			type="button"
 			aria-label="Close feature chooser"
 			onclick={dismiss}
-			class="rounded-none p-1 text-secondary hover:bg-hover"><X size={16} /></button
+			class="rounded-none p-1 text-secondary hover:bg-hover"
 		>
+			<X size={16} />
+		</button>
 	</header>
 	<div class="flex flex-col gap-1 p-1.5">
 		{#each targets as target (`${target.kind}:${target.source}:${target.id}`)}
