@@ -1,8 +1,10 @@
-amends "package://github.com/jdx/hk/releases/download/v2.11.1/hk@2.11.1#/Config.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.11.1/hk@2.11.1#/Builtins.pkl"
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
 
-subprojects = List("frontend", "backend", "science")
 exclude = List("**/CHANGELOG.md", "frontend/src/lib/client/**")
+
+local frontendCode = List("**/*.{js,mjs,ts,svelte,css,json}", "pnpm-lock.yaml", "pnpm-workspace.yaml", "patches/*.patch", "mise.toml")
+local backendCode = List("**/*.rs", "Cargo.toml", "Cargo.lock", "mise.toml", "protos/**", "tests/**")
 
 steps {
   ["trailing-whitespace"] = (Builtins.trailing_whitespace) {
@@ -13,6 +15,7 @@ steps {
     exclude = List("backend/tests/fixtures/**")
   }
   ["merge-conflict"] = Builtins.check_merge_conflict
+  ["hk-validate"] = Builtins.hk_validate
   ["mise-format"] = Builtins.mise
   ["mise-lock"] {
     glob = List("mise.toml", "mise.lock", "**/mise.toml", ".mise/locks/**")
@@ -27,6 +30,75 @@ steps {
   ["prettier"] = (Builtins.prettier) {
     exclude = List("**/pnpm-lock.yaml", "backend/tests/fixtures/**")
     depends = "frontend-dependencies"
+  }
+
+  ["frontend:eslint"] = (Builtins.eslint) {
+    dir = "frontend"
+    glob = List("**/*.{js,mjs,ts,svelte}")
+    check = "eslint --no-warn-ignored --max-warnings=0 {{files}}"
+    fix = "eslint --fix --no-warn-ignored --max-warnings=0 {{files}}"
+    depends = "frontend-dependencies"
+  }
+  ["frontend:stylelint"] = (Builtins.stylelint) {
+    dir = "frontend"
+    glob = List("**/*.{css,svelte}")
+    check = "stylelint --max-warnings=0 --allow-empty-input {{files}}"
+    fix = "stylelint --fix --max-warnings=0 --allow-empty-input {{files}}"
+    depends = "frontend-dependencies"
+  }
+  ["frontend:types"] {
+    dir = "frontend"
+    glob = frontendCode
+    check = "pnpm check"
+    depends = "frontend-dependencies"
+  }
+  ["frontend:unit-tests"] {
+    dir = "frontend"
+    glob = frontendCode
+    check = "pnpm test:unit"
+    depends = "frontend-dependencies"
+  }
+  ["frontend:mise-format"] = (Builtins.mise) {
+    dir = "frontend"
+  }
+
+  ["backend:rustfmt"] = (Builtins.rustfmt) {
+    dir = "backend"
+    check = "rustfmt --check --edition 2024 --config skip_children=true {{files}}"
+    check_list_files = "rustfmt --check --edition 2024 --config skip_children=true --files-with-diff {{files}}"
+    fix = "rustfmt --edition 2024 --config skip_children=true {{files}}"
+  }
+  ["backend:lock"] {
+    dir = "backend"
+    glob = backendCode
+    check = "cargo metadata --locked --format-version 1 > /dev/null"
+  }
+  ["backend:clippy"] = (Builtins.cargo_clippy) {
+    dir = "backend"
+    glob = backendCode
+    // Clippy compiles provider URLs but never fetches them.
+    check = "MTA_API_URL=https://mta.invalid cargo clippy --locked --workspace --all-targets -- -D warnings"
+    fix = check
+  }
+  ["backend:tests"] {
+    dir = "backend"
+    glob = backendCode
+    check = "mise run test"
+    depends = "backend:clippy"
+  }
+  ["backend:no-scoped-pub"] {
+    dir = "backend"
+    glob = List("src/**/*.rs", "crates/**/*.rs", "tests/**/*.rs")
+    check = "! rg -n 'pub ?\\((crate|super|in )' {{files}}"
+  }
+  ["backend:mise-format"] = (Builtins.mise) {
+    dir = "backend"
+  }
+
+  ["science:lock"] {
+    dir = "science"
+    glob = List("pyproject.toml", "uv.lock")
+    check = "uv lock --check"
   }
 }
 

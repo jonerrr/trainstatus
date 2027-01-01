@@ -8,13 +8,18 @@ Run from the directory shown. `mise.toml` in each directory is authoritative.
 
 | Where       | Command                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
-| root        | `mise run check` / `mise run fix` (hk on changed files)                                                       |
+| root        | `hk check` / `hk fix` (changed files)                                                                         |
 | root        | `mise run test` (backend tests + frontend unit tests), `mise run smoke` (all-source storage/HTTP smoke)       |
 | `backend/`  | `mise run test [filter]`, `mise run smoke`, `mise run bench [workload]`, `mise run bench --root <spool>`      |
 | `frontend/` | `mise run test`, `pnpm check`, `pnpm lint`                                                                    |
 | `backend/`  | `cargo run --bin openapi`, then `pnpm openapi-ts --input <json>` in `frontend/` after any API contract change |
 
 See [README.md](README.md) for setup and environment variables.
+
+Use `hk check` from the repository root for routine validation. It runs checks
+and tests selected by the changed files; pass paths to narrow it or use
+`hk check --plan` to see what will run. Changes to hook configs trigger
+`hk validate --deny-warnings`.
 
 ## Read before working
 
