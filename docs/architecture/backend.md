@@ -4,6 +4,8 @@ Rust/Axum, authoritative local-SSD files, immutable live snapshots and bounded M
 
 The [backend image](../../backend/Dockerfile) builds on Hummingbird’s Rust builder and runs the dynamically linked binary on Hummingbird core-runtime as UID/GID 10001. The default data directory is relative to the writable `/app` working directory.
 
+The basemap and glyph workflows publish separate GHCR images with per-build tags. The [demo pod](../../demo.pod.yml) pins their image manifest digests and mounts them read-only at `/data` and `/assets` respectively.
+
 ## Data flow
 
 [Storage and recovery](storage.md) · [Configuration](../../backend/README.md#config) · [Capture & benchmarks](../capture-and-benchmarks.md) · [Telemetry](../telemetry.md)

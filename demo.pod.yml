@@ -104,11 +104,11 @@ spec:
     # Podman kube image volumes are local-only and mounted read-only.
     - name: geo-data
       image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-data:pmtiles-v1
+        reference: ghcr.io/jonerrr/trainstatus-geo-data@sha256:78c2ea08a0b54728eb1a7cf0dd6d36cae93ae6bd17b61f7996848e5701c8ed74
         pullPolicy: Never
     - name: geo-assets
       image:
-        reference: ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1
+        reference: ghcr.io/jonerrr/trainstatus-geo-assets@sha256:f1d3d70cde22efd08dfe706d48b53373746093ba93015c44811fbbce41614040
         pullPolicy: Never
     - name: trainstatus-data
       persistentVolumeClaim:

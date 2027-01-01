@@ -1,6 +1,6 @@
 [env]
-GEO_DATA_IMAGE = "ghcr.io/jonerrr/trainstatus-geo-data:pmtiles-v1"
-GEO_ASSETS_IMAGE = "ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1"
+GEO_DATA_IMAGE = "localhost/trainstatus-geo-data:dev"
+GEO_ASSETS_IMAGE = "localhost/trainstatus-geo-assets:dev"
 
 [tasks.build]
 run = { tasks = ["//geo:build:data", "//geo:build:assets"] }
@@ -14,6 +14,10 @@ run = "podman build -f Dockerfile.assets -t $GEO_ASSETS_IMAGE ."
 
 [tasks.export]
 description = "Export PMTiles basemap and static glyphs for local development via podman mount"
+usage = '''
+arg "[basemap]" help="Basemap image reference (defaults to the local build)"
+arg "[glyphs]" help="Glyph image reference (defaults to the local build)"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -22,13 +26,13 @@ out_dir="${MISE_CONFIG_ROOT}/artifacts"
 mkdir -p "$out_dir"
 
 # Keep mount, copy, and cleanup in the same rootless user namespace.
-podman unshare bash -s -- "$out_dir" "$GEO_DATA_IMAGE" "$GEO_ASSETS_IMAGE" <<'BASH'
+podman unshare bash -s -- "$out_dir" "${usage_basemap:-$GEO_DATA_IMAGE}" "${usage_glyphs:-$GEO_ASSETS_IMAGE}" <<'BASH'
 set -euo pipefail
 out_dir="$1"
 
 export_from_image() (
 	# Scratch images have no default command. This container is only mounted.
-	container_id="$(podman create "$1" /unused)"
+	container_id="$(podman create --pull=never "$1" /unused)"
 	trap 'podman umount "$container_id" >/dev/null 2>&1 || true; podman rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
 	mnt="$(podman mount "$container_id")"
 	case "$2" in

@@ -52,14 +52,14 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 1. Review and set the required environment variables listed in `backend/README.md` and `frontend/README.md`.
 2. See `demo.pod.yml` for an example deployment with Traefik, the frontend, and the backend (serving `/api/map/basemap.pmtiles` and `/api/map/glyphs/`).
 3. Copy `demo.configmap.yml.example` to `demo.configmap.yml` and fill in the required values.
-4. Pull the compatible geo images before creating the pod, or build both locally with `mise //geo:build`.
+4. Pull the geo image digests pinned in `demo.pod.yml` before creating the pod. The manifest pins the `linux/amd64` images and the volumes use local images only.
 
    ```sh
-   podman pull ghcr.io/jonerrr/trainstatus-geo-data:pmtiles-v1
-   podman pull ghcr.io/jonerrr/trainstatus-geo-assets:sdf-v1
+   awk '$1 == "reference:" && $2 ~ /^ghcr\.io\/jonerrr\/trainstatus-geo-/ { print $2 }' demo.pod.yml |
+     xargs -r podman pull
    ```
 
-   The geo workflows publish these format tags when geo build inputs change on `master`. The demo's image volumes use local images only. The older `:latest` images lack the PMTiles archive and generated glyphs.
+   Each geo workflow publishes a `build-<run-id>-<attempt>` tag, and successful builds from `master` also update that package’s `latest`. To upgrade or roll back the demo, set the image manifest digests in `demo.pod.yml`, pull them, and recreate the pod. To run the demo with local geo builds, run `mise //geo:build` and set the two volume references to `localhost/trainstatus-geo-data:dev` and `localhost/trainstatus-geo-assets:dev`.
 
 5. Pull or build the backend and frontend images (`mise build`) since `demo.pod.yml` uses `imagePullPolicy: Never`, then launch with `mise demo`. For an existing demo, stop and remove the old pod with `mise containers:down demo` first. That keeps its data volume.
 
@@ -71,8 +71,8 @@ A realtime transit map is available at [trainstat.us/map](https://trainstat.us/m
 4. Create `fnox.local.toml` in the repository root with your provider secrets as described in [Local secrets](#local-secrets).
    - Non-sensitive variables like `TRAINSTATUS_DATA_DIR` are already set in the root `mise.toml`. Put additional non-sensitive overrides from [backend configuration](backend/README.md#config) in `backend/mise.local.toml`.
 5. Within the `backend/` directory, run `mise bootstrap packages` to install the required native build dependencies (CMake, pkg-config, protobuf compiler).
-6. Pull the two geo image tags in [Production Setup](#production-setup) or build them locally with `mise //geo:build` (it will take a while).
-7. Run `mise //geo:export` to export `basemap.pmtiles` and static glyphs into `geo/artifacts/`.
+6. Build the geo images with `mise //geo:build`, or pull the pinned images as shown in [Production Setup](#production-setup).
+7. Run `mise //geo:export` for local builds. If you pulled the pinned images, pass the two `reference` values from `demo.pod.yml` in order with `mise //geo:export <basemap-image> <glyph-image>`. Both commands export `basemap.pmtiles` and static glyphs into `geo/artifacts/`.
 8. Start the backend and frontend with `mise dev`.
 
 `mise containers:down` stops the dev pod and keeps its volumes. `mise reset` deletes that pod and its volumes, then creates them again. Both commands take an optional suffix, `dev` by default: `mise reset demo` targets the `trainstatus-demo` pod from `demo.pod.yml`.
