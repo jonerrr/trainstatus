@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.4.0](https://github.com/jonerrr/trainstatus/compare/backend-v2.3.2...backend-v2.4.0) (2027-01-01)
+
+
+### Features
+
+* better storage engine ([#506](https://github.com/jonerrr/trainstatus/issues/506)) ([682c8e8](https://github.com/jonerrr/trainstatus/commit/682c8e8581f7d11ee723a56d94a61526fa3bf524))
+
+
+### Bug Fixes
+
+* **deps:** update backend ([#502](https://github.com/jonerrr/trainstatus/issues/502)) ([118d04b](https://github.com/jonerrr/trainstatus/commit/118d04bcdb66dd0b896816b70b20ae0d96ee08bc))
+
 ## [2.3.2](https://github.com/jonerrr/trainstatus/compare/backend-v2.3.1...backend-v2.3.2) (2026-11-14)
 
 

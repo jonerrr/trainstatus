@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.0](https://github.com/jonerrr/trainstatus/compare/frontend-v2.3.2...frontend-v2.4.0) (2027-01-01)
+
+
+### Features
+
+* better storage engine ([#506](https://github.com/jonerrr/trainstatus/issues/506)) ([682c8e8](https://github.com/jonerrr/trainstatus/commit/682c8e8581f7d11ee723a56d94a61526fa3bf524))
+
 ## [2.3.2](https://github.com/jonerrr/trainstatus/compare/frontend-v2.3.1...frontend-v2.3.2) (2026-11-14)
 
 
