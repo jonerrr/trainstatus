@@ -1,4 +1,4 @@
-FROM ghcr.io/pnpm/pnpm:12@sha256:1228cc16b32505a3e46e9a911c2af766c263928db01f21cd1e8b79c1bdd24431 AS pnpm
+FROM ghcr.io/pnpm/pnpm:12@sha256:e995993dd0438c025b50b4aa23206755956c391793a3ee3ad84afe34e843a881 AS pnpm
 FROM quay.io/hummingbird/nodejs:26@sha256:78537919c68569c9b15218916d2cf7d72869f10ee176a9515089c1a8bd50cc64 AS runtime
 
 FROM runtime AS base
