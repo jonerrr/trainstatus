@@ -9,7 +9,7 @@ anyhow = "1.0.100"
 axum = { version = "0.8.6", features = ["macros"] }
 backend = { path = "../.." }
 blake3 = "1.8.2"
-geo = { version = "0.33.0", features = ["use-serde"] }
+geo = { version = "0.34.0", features = ["use-serde"] }
 jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 prost = "0.14.1"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -19,7 +19,7 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 uuid = { version = "1.18.1", features = ["serde", "v7"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "0.8", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 
 [lints.clippy]
 pub_use = "deny"
