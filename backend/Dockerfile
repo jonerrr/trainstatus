@@ -1,4 +1,4 @@
-FROM quay.io/hummingbird/rust:1-builder@sha256:ae07b9e15a0811ff0c348d358c8666278c5f55f4a6b7ef1a6313ea47c3795928 AS build
+FROM quay.io/hummingbird/rust:1-builder@sha256:bfd37fe80750e0a68320f04a437b97d7f0f41d32483d8144078983c92630356e AS build
 
 ARG MTA_API_URL
 ENV MTA_API_URL=${MTA_API_URL}
