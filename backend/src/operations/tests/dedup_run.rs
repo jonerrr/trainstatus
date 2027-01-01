@@ -90,3 +90,53 @@ fn duplicate_run_id_picks_latest_updated_at_first_wins_on_tie() {
     .unwrap();
     assert_eq!(failover.0.vehicle_id, "bus-b");
 }
+
+#[test]
+fn vehicle_matching_requires_one_distinct_compatible_run_in_either_order() {
+    use crate::integrations::gtfs_realtime::link_scheduled_bus_positions;
+    use crate::operations::identity::RunRef;
+    use crate::operations::types::position::{
+        NjtBusPositionData, PositionData, VehicleObservation,
+    };
+    let at = Timestamp::from_second(1_700_000_000).unwrap();
+    let day = jiff::civil::date(2026, 3, 1);
+    let next = day.tomorrow().unwrap();
+    let first = trip(
+        RunId::scheduled_bus(Source::NjtBus, "dup", day),
+        at,
+        "bus",
+        day,
+    );
+    let second = trip(
+        RunId::scheduled_bus(Source::NjtBus, "dup", next),
+        at,
+        "bus",
+        next,
+    );
+    let expected = Some(RunRef::from(&first.0));
+    let resolve = |rows: &[_], hint| {
+        let mut positions = [VehicleObservation {
+            vehicle_id: "bus".into(),
+            trip_id: None,
+            stop_id: None,
+            updated_at: at,
+            geom: None,
+            data: PositionData::NjtBus(NjtBusPositionData {
+                occupancy_status: Default::default(),
+            }),
+        }];
+        link_scheduled_bus_positions(rows, &mut positions, vec![hint]);
+        positions[0].trip_id
+    };
+    let mut rows = vec![first.clone(), first];
+    assert_eq!(resolve(&rows, None), expected);
+    assert_eq!(resolve(&rows, Some(("dup".into(), Some(next)))), None);
+    rows.push(second);
+    for _ in 0..2 {
+        assert_eq!(resolve(&rows, None), None);
+        assert_eq!(resolve(&rows, Some(("dup".into(), None))), None);
+        assert_eq!(resolve(&rows, Some(("dup".into(), Some(day)))), expected);
+        assert_eq!(resolve(&rows, Some(("other".into(), Some(day)))), None);
+        rows.reverse();
+    }
+}

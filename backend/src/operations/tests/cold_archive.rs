@@ -148,7 +148,7 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
     let d0_date = service_date(source, d0);
     let clock_state = Arc::new(Mutex::new(d0));
     let clock = Clock::Recorded(Arc::clone(&clock_state));
-    let config = archive_config(cold.root.clone(), 4);
+    let config = archive_config(cold.root.join("archive"), 4);
 
     let storage = Storage::open(&data.root).unwrap();
     let owner = OperationsOwner::open(
@@ -172,7 +172,7 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
     *clock_state.lock().unwrap() = d0 + SignedDuration::from_hours(72);
     owner.commit(empty_snapshot(source)).unwrap();
     assert_eq!(owner.run_archive_maintenance().unwrap(), 0);
-    assert!(!native_day_dir(&cold.root, source, d0_date).exists());
+    assert!(!native_day_dir(&cold.root.join("archive"), source, d0_date).exists());
 
     *clock_state.lock().unwrap() = d0 + SignedDuration::from_hours(96);
     assert_eq!(owner.run_archive_maintenance().unwrap(), 1);
@@ -181,7 +181,7 @@ fn sealing_repacks_day_and_pruning_reclaims_ssd_while_cold_serves_history_and_sa
         assert!(writer.archive.is_cold(d0_date));
     });
     assert!(
-        native_day_dir(&cold.root, source, d0_date)
+        native_day_dir(&cold.root.join("archive"), source, d0_date)
             .join("manifest.trst")
             .is_file()
     );
@@ -273,7 +273,7 @@ fn pruning_refuses_unsealed_or_active_hot_partition() {
         NetworkIndex::new(),
         clock,
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
 
@@ -288,7 +288,7 @@ fn pruning_refuses_unsealed_or_active_hot_partition() {
 
     // Archive it into SSD, then corrupt the cold manifest to confirm pruning fails closed.
     owner.commit(empty_snapshot(source)).unwrap();
-    let day_dir = native_day_dir(&cold.root, source, d0_date);
+    let day_dir = native_day_dir(&cold.root.join("archive"), source, d0_date);
     std::fs::create_dir_all(&day_dir).unwrap();
     std::fs::write(day_dir.join("manifest.trst"), b"corrupt").unwrap();
     assert!(owner.run_archive_maintenance().is_err());
@@ -319,7 +319,7 @@ fn sealed_dates_reject_late_updates_but_accept_current_trips_after_restart() {
         NetworkIndex::new(),
         clock,
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
 
@@ -335,7 +335,7 @@ fn sealed_dates_reject_late_updates_but_accept_current_trips_after_restart() {
         NetworkIndex::new(),
         Clock::Recorded(clock_state),
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
     let (mut mixed, _, _) = make_snapshot("old", d0, now, -73.95, false);
@@ -372,7 +372,7 @@ fn midnight_window_reads_both_sides_of_handoff() {
         NetworkIndex::new(),
         Clock::Recorded(clock.clone()),
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
     let (first, a, _) = make_snapshot("first", before, before, -74.0, false);
@@ -429,7 +429,7 @@ fn reopen_refuses_an_archive_root_without_the_sealed_history() {
             Some(archive_config(root.to_path_buf(), 4)),
         )
     };
-    let owner = open(&cold.root).unwrap();
+    let owner = open(&cold.root.join("archive")).unwrap();
     let (snap, id, _) = make_snapshot("sealed", d0, d0, -74.0, false);
     owner.commit(snap).unwrap();
     *clock.lock().unwrap() = d0 + SignedDuration::from_hours(120);
@@ -445,6 +445,26 @@ fn reopen_refuses_an_archive_root_without_the_sealed_history() {
         names.sort();
         names
     };
+    let other = crate::operations::tests::support::TempStore::new();
+    let archive = cold.root.join("archive");
+    let day = native_day_dir(&archive, source, service_date(source, d0));
+    let files = || {
+        let mut paths: Vec<_> = std::fs::read_dir(day.join("blocks"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        paths.push(day.join("manifest.trst"));
+        paths
+            .into_iter()
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let original = files();
+    let foreign = Storage::open(&other.root).unwrap();
+    assert!(foreign.open_archive(&archive).is_err());
+    assert_eq!(files(), original);
+
     let before = entries(&unmounted.root);
     let error = open(&unmounted.root)
         .err()
@@ -452,7 +472,7 @@ fn reopen_refuses_an_archive_root_without_the_sealed_history() {
     assert!(format!("{error:#}").contains("missing cold archive for njt_bus 2026-06-01"));
     assert_eq!(entries(&unmounted.root), before);
 
-    let reopened = open(&cold.root).unwrap();
+    let reopened = open(&cold.root.join("archive")).unwrap();
     let service = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(reopened.load_service(source, d0, None))
@@ -553,7 +573,7 @@ fn changed_ssd_root_invalidates_an_in_progress_copy() {
         NetworkIndex::new(),
         Clock::Recorded(clock.clone()),
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
     let (first, id, _) = make_snapshot("run", at, at, -74.0, false);
@@ -601,7 +621,7 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
         NetworkIndex::new(),
         Clock::Recorded(clock.clone()),
         None,
-        Some(archive_config(cold.root.clone(), 4)),
+        Some(archive_config(cold.root.join("archive"), 4)),
     )
     .unwrap();
     let (snap1, _, _) = make_snapshot("day1", d1, d1, -74.0, false);
@@ -613,7 +633,10 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
     owner.commit(empty_snapshot(source)).unwrap();
 
     // Verify stop predicate stops between days once the first day is archived.
-    let first_manifest = cold.root.join("native/njt_bus/2026-06-01/manifest.trst");
+    let first_manifest = cold
+        .root
+        .join("archive")
+        .join("native/njt_bus/2026-06-01/manifest.trst");
     let moved = owner
         .run_archive_maintenance_until(|| first_manifest.is_file())
         .unwrap();
@@ -621,7 +644,7 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
     assert!(
         !cold
             .root
-            .join("native/njt_bus/2026-06-02/manifest.trst")
+            .join("archive/native/njt_bus/2026-06-02/manifest.trst")
             .exists()
     );
 
@@ -634,7 +657,7 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
         NetworkIndex::new(),
         Clock::Recorded(clock2.clone()),
         None,
-        Some(archive_config(cold2.root.clone(), 4)),
+        Some(archive_config(cold2.root.join("archive"), 4)),
     )
     .unwrap();
     let (snap1, _, _) = make_snapshot("day1", d1, d1, -74.0, false);
@@ -646,7 +669,7 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
     owner2.commit(empty_snapshot(source)).unwrap();
 
     // Block sealing day 1 by placing a regular file where its cold directory belongs.
-    let blocked_day1 = cold2.root.join("native/njt_bus/2026-06-01");
+    let blocked_day1 = cold2.root.join("archive").join("native/njt_bus/2026-06-01");
     std::fs::create_dir_all(blocked_day1.parent().unwrap()).unwrap();
     std::fs::write(&blocked_day1, b"not-a-directory").unwrap();
 
@@ -657,7 +680,7 @@ fn archive_maintenance_continues_past_corrupt_day_and_honors_stop_predicate() {
     assert!(
         cold2
             .root
-            .join("native/njt_bus/2026-06-02/manifest.trst")
+            .join("archive/native/njt_bus/2026-06-02/manifest.trst")
             .is_file()
     );
 }

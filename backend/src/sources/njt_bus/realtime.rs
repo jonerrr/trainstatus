@@ -93,12 +93,7 @@ impl NjtBusRealtime {
             }
         }
         gtfs_realtime::remap_realtime_stop_ids(&revision, &mut trips, &mut positions);
-        gtfs_realtime::link_scheduled_bus_positions(
-            Source::NjtBus,
-            &trips,
-            &mut positions,
-            position_trip_hints,
-        );
+        gtfs_realtime::link_scheduled_bus_positions(&trips, &mut positions, position_trip_hints);
         Ok(CollectedSnapshot {
             source: Source::NjtBus,
             network_revision: Some(revision),

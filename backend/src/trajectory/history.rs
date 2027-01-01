@@ -9,20 +9,19 @@ use super::{
     snapshot::{GeometryInputs, snapshot_from_geometry},
     types::{TripSnapshot, VehicleLocations},
 };
-use crate::operations::history::History;
+use crate::operations::history::RetainedTrajectories;
 use crate::source::Source;
 
 /// Load retained inputs for the same snapshot builder and trajectory calculator
 /// used by live derivation. History supplies GPS anchors instead of current status.
-pub async fn load_historical_inputs(
-    history: &History,
+pub fn historical_inputs(
+    retained: RetainedTrajectories,
     cache: &TrajectoryCache,
     source: Source,
     at: Timestamp,
-) -> anyhow::Result<Vec<(TripSnapshot, Arc<ShapeGeometry>)>> {
-    let retained = history.load_trajectories(source, at).await?;
+) -> Vec<(TripSnapshot, Arc<ShapeGeometry>)> {
     let Some(network) = retained.network else {
-        return Ok(vec![]);
+        return vec![];
     };
     let mut visits: HashMap<_, Vec<_>> = HashMap::new();
     for visit in retained.service.stop_times {
@@ -63,5 +62,5 @@ pub async fn load_historical_inputs(
             }
         }
     }
-    Ok(inputs)
+    inputs
 }

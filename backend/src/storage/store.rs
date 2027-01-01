@@ -1,11 +1,13 @@
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
 use super::format::{LOCK_FILE_NAME, TEMP_FILE_SUFFIX};
-use super::sync::create_dir_durable;
+use super::sync::{create_dir_durable, replace_file};
+use uuid::Uuid;
 
 /// Process-wide storage root. Holds an exclusive lock for the root directory lifetime.
 #[derive(Clone)]
@@ -17,7 +19,63 @@ pub struct Storage {
 impl Storage {
     /// Open or create `path`, acquire an exclusive root lock, and return a cloneable handle.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let root = path.as_ref().to_path_buf();
+        let storage = Self::lock(path.as_ref())?;
+        cleanup_abandoned_publications(storage.root())?;
+        Ok(storage)
+    }
+
+    /// Validate both locked roots before sweeping files or opening any day for export.
+    pub fn open_archive(&self, path: &Path) -> anyhow::Result<Self> {
+        let archive = Self::lock(path)?;
+        let local = self.root().join("operations/archive-id");
+        let remote = path.join("native/archive-id");
+        if remote.try_exists()? {
+            anyhow::ensure!(
+                local.try_exists()? && read_id(&local)? == read_id(&remote)?,
+                "cold archive {} belongs to a different data root",
+                path.display()
+            );
+        } else {
+            // A crash during first pairing can leave just the directory and a temporary ID.
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if entry.file_name() == LOCK_FILE_NAME {
+                    continue;
+                }
+                anyhow::ensure!(
+                    entry.file_name() == "native" && entry.file_type()?.is_dir(),
+                    "refusing to claim nonempty archive {}",
+                    path.display()
+                );
+                for child in fs::read_dir(entry.path())? {
+                    let child = child?;
+                    anyhow::ensure!(
+                        child.file_type()?.is_file()
+                            && child
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|name| name.starts_with(".archive-id.")
+                                    && recognized_temporary(name)),
+                        "refusing to claim unpaired cold history in {}",
+                        path.display()
+                    );
+                }
+            }
+            let id = if local.try_exists()? {
+                read_id(&local)?
+            } else {
+                let id = Uuid::now_v7();
+                replace_file(&local, |file| writeln!(file, "{id}"))?;
+                id
+            };
+            replace_file(&remote, |file| writeln!(file, "{id}"))?;
+        }
+        cleanup_abandoned_publications(path)?;
+        Ok(archive)
+    }
+
+    fn lock(path: &Path) -> anyhow::Result<Self> {
+        let root = path.to_path_buf();
         create_dir_durable(&root)
             .with_context(|| format!("create storage root {}", root.display()))?;
 
@@ -43,8 +101,6 @@ impl Storage {
             }
         }
 
-        cleanup_abandoned_publications(&root)?;
-
         Ok(Self {
             root: Arc::new(root),
             _lock: Arc::new(lock),
@@ -63,6 +119,11 @@ impl Storage {
             .with_context(|| format!("create owner directory {}", dir.display()))?;
         Ok(dir)
     }
+}
+
+fn read_id(path: &Path) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(fs::read_to_string(path)?.trim())
+        .with_context(|| format!("invalid archive identity {}", path.display()))
 }
 
 // Only the application's owner trees and the filenames its publishers generate are eligible.

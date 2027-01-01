@@ -344,7 +344,9 @@ impl OperationsOwner {
                     })?;
             }
         }
-        let cold = archive_config.map(ColdArchiveStore::open).transpose()?;
+        let cold = archive_config
+            .map(|config| ColdArchiveStore::open(&storage, config))
+            .transpose()?;
         let mut handles = Vec::with_capacity(Source::ALL.len());
         for (source, assets, active, mut writer) in opened {
             writer.live_snapshots = live_snapshots.clone();
@@ -805,14 +807,14 @@ impl OperationsOwner {
             }
             (hot_run, guard.active.series(&run_id), guard.archive.clone())
         };
-        if let Some(series) = hot_series {
+        if hot_run.is_some() {
+            let Some(series) = hot_series else {
+                return Ok(Vec::new());
+            };
             return match window {
                 Some((start, end)) => series.window(&archive.sample_store, start, end),
                 None => series.all(&archive.sample_store),
             };
-        }
-        if hot_run.is_some() {
-            return Ok(Vec::new());
         }
         let day;
         let store = if archive.is_cold(partition_date) {

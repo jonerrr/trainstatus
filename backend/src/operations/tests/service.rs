@@ -201,7 +201,7 @@ fn requested_routes_contain_ordered_visits_status_and_explicit_empty_routes() {
 }
 
 #[test]
-fn status_falls_back_to_unlinked_vehicle_report() {
+fn unlinked_report_stays_unlinked_even_when_vehicle_matches() {
     let case = live_case();
     let (bytes, _) = case
         .snapshot
@@ -210,7 +210,7 @@ fn status_falls_back_to_unlinked_vehicle_report() {
     let body = decode(&bytes);
     let trip = &body["routes"]["B"]["trips"][0];
     assert_eq!(trip["id"], case.vehicle_only.id.to_string());
-    assert_eq!(trip["status"]["stop_id"], "Y");
+    assert!(trip["status"].is_null());
 }
 
 #[test]

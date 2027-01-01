@@ -353,19 +353,28 @@ async fn reopen_recovers_after_archive_retirement_and_failed_checkpoint_with_ove
             },
         ),
     };
-    let make_positions = |start: usize, count: usize, base: Timestamp| {
-        (start..start + count)
-            .map(|i| VehicleObservation {
-                vehicle_id: format!("bus-{i}"),
-                trip_id: Some(run_ref),
-                stop_id: None,
-                updated_at: base + jiff::SignedDuration::from_secs(i as i64),
-                geom: None,
-                data: PositionData::NjtBus(NjtBusPositionData {
-                    occupancy_status: OccupancyStatus::Empty,
-                }),
-            })
-            .collect()
+    let append = |base: Timestamp, count: i64| {
+        for i in 0..count {
+            let updated_at = base + jiff::SignedDuration::from_secs(i);
+            owner
+                .commit(CollectedSnapshot {
+                    source,
+                    network_revision: Some(revision.clone()),
+                    renormalize: None,
+                    trips: vec![(make_trip(updated_at), vec![])],
+                    positions: vec![VehicleObservation {
+                        vehicle_id: "bus-0".into(),
+                        trip_id: Some(run_ref),
+                        stop_id: None,
+                        updated_at,
+                        geom: None,
+                        data: PositionData::NjtBus(NjtBusPositionData {
+                            occupancy_status: OccupancyStatus::Empty,
+                        }),
+                    }],
+                })
+                .unwrap();
+        }
     };
 
     // Poll 1 establishes checkpoint 0 (empty).
@@ -379,16 +388,8 @@ async fn reopen_recovers_after_archive_retirement_and_failed_checkpoint_with_ove
         })
         .unwrap();
 
-    // Poll 2 adds run + 200 samples into the WAL tail (no checkpoint).
-    owner
-        .commit(CollectedSnapshot {
-            source,
-            network_revision: Some(revision.clone()),
-            renormalize: None,
-            trips: vec![(make_trip(t0), vec![])],
-            positions: make_positions(0, 200, t0),
-        })
-        .unwrap();
+    // Build a 200-sample tail across ordinary checkpoints.
+    append(t0, 200);
 
     // Advance past retirement cutoff; obstruct next checkpoint so maybe_archive succeeds
     // while write_checkpoint fails.
@@ -431,24 +432,16 @@ async fn reopen_recovers_after_archive_retirement_and_failed_checkpoint_with_ove
     // Run must have been retired into archive and cleared from hot state.
     owner.with_writer(source, move |writer, hot| {
         assert!(hot.read().unwrap().active.partition_date(&run_id).is_none());
-        // Suppress automatic checkpoint on the next poll so the 60 reopened samples stay in WAL.
+        // Keep all 60 subsequent samples in the WAL after the failed checkpoint.
         writer.last_checkpoint_at = Some(t_retire);
+        writer.frames_since_checkpoint = 0;
     });
     drop(restore);
 
-    // Poll 3 reopens the run from archive (empty hot tail) and appends 60 more samples (< 256).
-    owner
-        .commit(CollectedSnapshot {
-            source,
-            network_revision: Some(revision),
-            renormalize: None,
-            trips: vec![(make_trip(t_retire), vec![])],
-            positions: make_positions(200, 60, t_retire),
-        })
-        .unwrap();
+    append(t_retire, 60);
     drop(owner);
 
-    // Replaying WAL frames 1 (200) and 2 (60) yields 260 samples in the recovered tail.
+    // Replay combines the checkpoint and WAL into a tail longer than one page.
     let reopened = OperationsOwner::open(
         Storage::open(&data.root).unwrap(),
         NetworkIndex::new(),

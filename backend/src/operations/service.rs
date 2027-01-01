@@ -119,7 +119,6 @@ pub struct RouteInputs<'a> {
     pub call_ranges: &'a HashMap<RunId, Range<usize>>,
     pub ordered_calls: &'a [usize],
     pub statuses: &'a HashMap<RunId, usize>,
-    pub vehicle_statuses: &'a HashMap<String, usize>,
 }
 pub struct ServiceInputs<'a> {
     pub source: Source,
@@ -146,7 +145,6 @@ pub struct ServiceSnapshot {
     /// Stop-time indexes ordered by trip ID then sequence.
     ordered_calls: Vec<usize>,
     statuses: HashMap<RunId, usize>,
-    vehicle_statuses: HashMap<String, usize>,
     // Assemble and cache the whole-source response bytes + BLAKE3 ETag once per generation.
     whole: OnceLock<(Bytes, String)>,
 }
@@ -203,21 +201,13 @@ impl ServiceSnapshot {
         }
 
         let mut statuses = HashMap::new();
-        let mut vehicle_statuses = HashMap::new();
-        match inputs.statuses() {
-            StatusSource::Live(positions) => {
-                for (index, position) in positions.iter().enumerate() {
-                    match position.trip_id {
-                        Some(trip_id) => {
-                            statuses.insert(trip_id, index);
-                        }
-                        None => {
-                            vehicle_statuses.insert(position.vehicle_id.clone(), index);
-                        }
-                    }
+        // Only ingestion can tell a missing hint from an explicitly rejected link.
+        if let StatusSource::Live(positions) = inputs.statuses() {
+            for (index, position) in positions.iter().enumerate() {
+                if let Some(id) = position.trip_id {
+                    statuses.insert(id, index);
                 }
             }
-            StatusSource::Historical(_) => {}
         }
 
         Self {
@@ -229,7 +219,6 @@ impl ServiceSnapshot {
             call_ranges,
             ordered_calls,
             statuses,
-            vehicle_statuses,
             whole: OnceLock::new(),
         }
     }
@@ -247,7 +236,6 @@ impl ServiceSnapshot {
             call_ranges: &self.call_ranges,
             ordered_calls: &self.ordered_calls,
             statuses: &self.statuses,
-            vehicle_statuses: &self.vehicle_statuses,
         })?;
         Ok(entry.block.get_or_init(|| block).clone())
     }

@@ -99,3 +99,34 @@ fn rejected_second_open_preserves_active_publication() {
     assert!(Storage::open(root.path()).is_err());
     assert_eq!(std::fs::read(temp).unwrap(), b"active");
 }
+
+#[test]
+fn pairing_resumes_after_interruption_but_never_claims_unmarked_history() {
+    let data = TempDir::new();
+    let archive = TempDir::new();
+    let storage = Storage::open(data.path()).unwrap();
+    let native = archive.path().join("native");
+    fs::create_dir(&native).unwrap();
+    let temp = native.join(".archive-id.42-1.trst-part");
+    fs::write(&temp, b"incomplete").unwrap();
+    let local = storage.directory("operations").unwrap().join("archive-id");
+    let id = uuid::Uuid::now_v7().to_string();
+    fs::write(local, &id).unwrap();
+    drop(storage.open_archive(archive.path()).unwrap());
+    assert_eq!(
+        fs::read_to_string(native.join("archive-id"))
+            .unwrap()
+            .trim(),
+        id
+    );
+    assert!(!temp.exists());
+
+    let unpaired = TempDir::new();
+    let day = unpaired.path().join("native/njt_bus/2026-06-01");
+    fs::create_dir_all(&day).unwrap();
+    let pending = day.join(".manifest.trst.42-1.trst-part");
+    fs::write(&pending, b"other writer").unwrap();
+    assert!(storage.open_archive(unpaired.path()).is_err());
+    assert_eq!(fs::read(pending).unwrap(), b"other writer");
+    assert!(!unpaired.path().join("native/archive-id").exists());
+}

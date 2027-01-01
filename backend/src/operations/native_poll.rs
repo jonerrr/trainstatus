@@ -427,20 +427,33 @@ fn prepare<S: SamplePageCodec>(
     let mut live_positions = Vec::with_capacity(unique.len());
     for mut position in unique {
         let prior = state.positions.get(&position.vehicle_id);
+        let stale = prior.is_some_and(|old| position.updated_at < old.updated_at);
         if let Some(existing) = prior {
-            if position.updated_at < existing.updated_at {
-                live_positions.push(existing.clone().into_edge());
-                continue;
-            }
-            if position.updated_at == existing.updated_at {
+            if stale {
+                position.clone_from(existing);
+            } else if position.updated_at == existing.updated_at {
                 position.geom.clone_from(&existing.geom);
             }
+        }
+        // Provider links precede winner selection. Recheck even a reused fix after a vehicle swap.
+        let assigned = position.run.and_then(|link| {
+            candidates
+                .get(&link.id)
+                .or_else(|| state.runs.get(&link.id))
+                .or_else(|| delta.shadows.get(&link.id).map(|base| &base.run))
+                .filter(|run| {
+                    run.metadata.vehicle_id == position.vehicle_id
+                        && run.metadata.partition_date == link.partition_date
+                })
+        });
+        if assigned.is_none() {
+            position.run = None;
         }
         if prior != Some(&position) {
             changes.positions += 1;
             delta.positions.push(position.clone());
         }
-        if let Some(run) = position.run {
+        if !stale && let Some(run) = assigned {
             let id = run.id;
             let exists = lookup(&id)
                 .map(|series| sample_store.contains(series, position.updated_at))
@@ -451,12 +464,7 @@ fn prepare<S: SamplePageCodec>(
                     Some(geo::Geometry::Point(point)) => PointE7::from_point(*point),
                     _ => None,
                 };
-                let trip_data = candidates
-                    .get(&id)
-                    .map(|run| &run.metadata.data)
-                    .or_else(|| state.runs.get(&id).map(|run| &run.metadata.data))
-                    .or_else(|| delta.shadows.get(&id).map(|base| &base.run.metadata.data));
-                let data = S::sample_from_observation(&position, trip_data);
+                let data = S::sample_from_observation(&position, &run.metadata.data);
                 delta.samples.push((
                     id,
                     RunSample {

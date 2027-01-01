@@ -348,7 +348,6 @@ pub fn encode_route(input: RouteInputs<'_>) -> anyhow::Result<bytes::Bytes> {
             StatusSource::Live(positions) => input
                 .statuses
                 .get(&trip.id)
-                .or_else(|| input.vehicle_statuses.get(&trip.vehicle_id))
                 .map(|&pos| status_from_observation(&positions[pos])),
             StatusSource::Historical(anchors) => anchors.get(&trip.id).map(status_from_sample),
         };

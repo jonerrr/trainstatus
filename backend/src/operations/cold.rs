@@ -46,8 +46,8 @@ pub struct ColdArchiveStore {
 }
 
 impl ColdArchiveStore {
-    pub fn open(config: ArchiveConfig) -> anyhow::Result<Self> {
-        let storage = Storage::open(config.root)?;
+    pub fn open(data: &Storage, config: ArchiveConfig) -> anyhow::Result<Self> {
+        let storage = data.open_archive(&config.root)?;
         Ok(Self {
             storage,
             hot_retention_days: config.hot_retention_days,

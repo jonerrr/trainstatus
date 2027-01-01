@@ -322,12 +322,7 @@ impl MtaBusRealtime {
                 }
             }
         }
-        gtfs_realtime::link_scheduled_bus_positions(
-            Source::MtaBus,
-            &trips,
-            &mut positions,
-            position_trip_hints,
-        );
+        gtfs_realtime::link_scheduled_bus_positions(&trips, &mut positions, position_trip_hints);
         CollectedSnapshot {
             source: Source::MtaBus,
             network_revision: None,

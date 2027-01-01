@@ -547,3 +547,78 @@ fn non_checkpoint_poll_defers_archival_until_next_checkpoint() {
     assert_eq!(service.trips.len(), 1);
     assert_eq!(service.trips[0].id, id);
 }
+
+#[test]
+fn only_the_assigned_bus_writes_samples_and_unknown_runs_stay_unlinked() {
+    let dir = crate::operations::tests::support::TempStore::new();
+    let at = Timestamp::from_second(1_700_000_000).unwrap();
+    let source = Source::NjtBus;
+    let open = || {
+        OperationsOwner::open(
+            Storage::open(&dir.root).unwrap(),
+            NetworkIndex::new(),
+            Clock::Recorded(Arc::new(std::sync::Mutex::new(at))),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let owner = open();
+    let mut input = poll(at);
+    let run = RunRef::from(&input.trips[0].0);
+    let tomorrow = run.partition_date.tomorrow().unwrap();
+    let report = |vehicle: &str| VehicleObservation {
+        vehicle_id: vehicle.into(),
+        trip_id: Some(run),
+        stop_id: None,
+        updated_at: at,
+        geom: None,
+        data: PositionData::NjtBus(NjtBusPositionData {
+            occupancy_status: Default::default(),
+        }),
+    };
+    let mut unknown = input.clone();
+    unknown.trips.clear();
+    unknown.positions.push(report("unknown"));
+    assert_eq!(owner.commit(unknown).unwrap().positions[0].trip_id, None);
+    for date in [run.partition_date, tomorrow] {
+        assert!(
+            owner
+                .load_run_samples_blocking(source, run.id, date, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let mut loser = input.trips[0].clone();
+    loser.0.vehicle_id = "aaa".into();
+    loser.0.updated_at -= jiff::SignedDuration::from_secs(1);
+    input.trips.push(loser);
+    input.positions = vec![report("aaa"), report("bus")];
+    for _ in 0..2 {
+        let accepted = owner.commit(input.clone()).unwrap();
+        assert_eq!(accepted.trips[0].vehicle_id, "bus");
+        for position in &accepted.positions {
+            assert_eq!(
+                position.trip_id,
+                (position.vehicle_id == "bus").then_some(run.id)
+            );
+        }
+        input.trips.reverse();
+        input.positions.reverse();
+    }
+    drop(owner);
+    let reopened = open();
+    for window in [None, Some((at, at))] {
+        let samples = reopened
+            .load_run_samples_blocking(source, run.id, run.partition_date, window)
+            .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].vehicle_id, "bus");
+        assert!(
+            reopened
+                .load_run_samples_blocking(source, run.id, tomorrow, window)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

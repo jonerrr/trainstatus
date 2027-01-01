@@ -47,10 +47,7 @@ pub trait SourceSpec: Clone + Debug + PartialEq {
     fn trip_into_edge(data: Self::Trip) -> TripData;
     fn position_from_edge(data: PositionData) -> Result<Self::Position>;
     fn position_into_edge(data: Self::Position) -> PositionData;
-    fn sample_from_observation(
-        observation: &Observation<Self>,
-        trip: Option<&Self::Trip>,
-    ) -> Self::Sample;
+    fn sample_from_observation(observation: &Observation<Self>, trip: &Self::Trip) -> Self::Sample;
     fn sample_from_edge(data: SampleData) -> Result<Self::Sample>;
     fn sample_into_edge(data: Self::Sample) -> SampleData;
     fn series_from_edge(series: SourceSampleSeries) -> Result<Arc<SampleSeries<Self>>>;
@@ -66,12 +63,9 @@ pub struct MtaSubway;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NjtBus;
 
-fn mta_bus_sample(
-    observation: &Observation<MtaBus>,
-    trip: Option<&MtaBusData>,
-) -> MtaBusSampleData {
+fn mta_bus_sample(observation: &Observation<MtaBus>, trip: &MtaBusData) -> MtaBusSampleData {
     MtaBusSampleData {
-        deviation: trip.and_then(|data| data.deviation),
+        deviation: trip.deviation,
         bearing: observation.data.bearing,
         passengers: observation.data.passengers,
         capacity: observation.data.capacity,
@@ -82,7 +76,7 @@ fn mta_bus_sample(
 
 fn mta_subway_sample(
     observation: &Observation<MtaSubway>,
-    _trip: Option<&MtaSubwayTripData>,
+    _trip: &MtaSubwayTripData,
 ) -> MtaSubwaySampleData {
     MtaSubwaySampleData {
         assigned: observation.data.assigned,
@@ -94,12 +88,9 @@ fn mta_subway_sample(
     }
 }
 
-fn njt_bus_sample(
-    observation: &Observation<NjtBus>,
-    trip: Option<&NjtBusData>,
-) -> NjtBusSampleData {
+fn njt_bus_sample(observation: &Observation<NjtBus>, trip: &NjtBusData) -> NjtBusSampleData {
     NjtBusSampleData {
-        deviation: trip.and_then(|data| data.deviation),
+        deviation: trip.deviation,
         occupancy_status: observation.data.occupancy_status,
     }
 }
@@ -143,7 +134,7 @@ macro_rules! source_spec {
             }
             fn sample_from_observation(
                 observation: &Observation<Self>,
-                trip: Option<&Self::Trip>,
+                trip: &Self::Trip,
             ) -> Self::Sample {
                 $sample_fn(observation, trip)
             }

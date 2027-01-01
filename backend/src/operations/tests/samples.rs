@@ -35,6 +35,7 @@ impl Replay {
         occupancy_status: OccupancyStatus,
         deviation: Option<i32>,
     ) {
+        self.trip.vehicle_id = vehicle.into();
         self.trip.data = TripData::NjtBus(NjtBusData {
             deviation,
             headsign: "Terminus".into(),

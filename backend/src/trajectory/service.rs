@@ -9,7 +9,7 @@ use super::{
     cache::TrajectoryCache,
     calculator::compute_trajectory,
     derive::TrajectoryDeriver,
-    history::load_historical_inputs,
+    history::historical_inputs,
     render_units::build_trip_render,
     shape_store,
     types::{HotSnapshot, TrajectoryConfig, TrajectoryShape},
@@ -160,9 +160,11 @@ impl TrajectoryService {
         at: Timestamp,
         now: Timestamp,
     ) -> anyhow::Result<Arc<HotSnapshot>> {
-        let inputs = load_historical_inputs(&self.history, &self.cache, source, at).await?;
+        let retained = self.history.load_trajectories(source, at).await?;
+        let cache = Arc::clone(&self.cache);
         let root = self.shape_root.clone();
         let snapshot = tokio::task::spawn_blocking(move || -> anyhow::Result<Arc<HotSnapshot>> {
+            let inputs = historical_inputs(retained, &cache, source, at);
             let config = TrajectoryConfig::for_source(source);
             let mut trips = Vec::with_capacity(inputs.len());
             for (snapshot, shape_geom) in inputs {
